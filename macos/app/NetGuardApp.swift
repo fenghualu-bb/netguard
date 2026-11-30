@@ -629,6 +629,21 @@ func cgStateName(_ state: String?) -> String {
     }
 }
 
+/// NetGuard's own appearance: "system" follows macOS, "light" / "dark" override it for this app only.
+/// Stored in the user's defaults (no administrator rights involved).
+let appearanceKey = "appearance"
+let appearanceChoices: [(String, String, String)] = [
+    ("system", "跟随系统", "circle.lefthalf.filled"), ("light", "浅色", "sun.max"), ("dark", "深色", "moon"),
+]
+
+func applyAppearance(_ choice: String) {
+    switch choice {
+    case "light": NSApp.appearance = NSAppearance(named: .aqua)
+    case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+    default: NSApp.appearance = nil
+    }
+}
+
 /// A colour with its own light and dark value (the 枫叶AI site's palette).
 func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
     func ns(_ hex: UInt32) -> NSColor {
@@ -1685,6 +1700,7 @@ struct WhitelistView: View {
 struct MaintenanceView: View {
     @ObservedObject var model: Model
     @Binding var showWizard: Bool
+    @AppStorage(appearanceKey) private var appearance = "system"
 
     var body: some View {
         let s = model.status
@@ -1693,6 +1709,17 @@ struct MaintenanceView: View {
         let check = s?.directCheck
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                SettingsGroup(title: "外观") {
+                    SettingRow(title: "界面外观", detail: "只改变 NetGuard 自己，不影响系统和其他程序。", last: true) {
+                        Picker("", selection: $appearance) {
+                            ForEach(appearanceChoices, id: \.0) { choice in
+                                Text(choice.1).tag(choice.0)
+                            }
+                        }
+                        .labelsHidden().pickerStyle(.segmented).frame(width: 230)
+                        .onChange(of: appearance) { applyAppearance($0) }
+                    }
+                }
                 SettingsGroup(title: "保护设置") {
                     let enabled = s?.wantedKillswitch == true
                     SettingRow(title: "断网保护", detail: enabled ? (s?.killswitchComplete == true ? "规则完整" : "规则不完整") : "未开启") {
@@ -1839,6 +1866,7 @@ struct VerificationView: View {
 struct WorkbenchView: View {
     @ObservedObject var model: Model
     @State private var showWizard = false
+    @AppStorage(appearanceKey) private var appearance = "system"
 
     var body: some View {
         HStack(spacing: 0) {
@@ -1908,16 +1936,39 @@ struct WorkbenchView: View {
                 LeafTrio(size: 11)
                 Text("枫叶AI 出品").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                if let version = model.status?.version {
-                    Text(version).font(.caption2).foregroundStyle(.tertiary)
-                }
+                appearanceMenu
             }
             .padding(.horizontal, 10).padding(.top, 10)
+            if let version = model.status?.version {
+                Text("版本 " + version).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 10)
+            }
         }
         .padding(.horizontal, 10).padding(.top, 44).padding(.bottom, 16)
         .frame(width: 196)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(sidebarFill)
+    }
+
+    /// One-click light / dark switch, the same setting as 维护设置 → 外观.
+    private var appearanceMenu: some View {
+        let current = appearanceChoices.first { $0.0 == appearance } ?? appearanceChoices[0]
+        return Menu {
+            ForEach(appearanceChoices, id: \.0) { choice in
+                Button {
+                    appearance = choice.0
+                    applyAppearance(choice.0)
+                } label: {
+                    Label(choice.1, systemImage: appearance == choice.0 ? "checkmark" : choice.2)
+                }
+            }
+        } label: {
+            Image(systemName: current.2).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("界面外观：" + current.1)
+        .accessibilityLabel("界面外观")
     }
 
     /// The overall state, always visible whichever page is open.
@@ -2086,6 +2137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var refresh: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        applyAppearance(UserDefaults.standard.string(forKey: appearanceKey) ?? "system")
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
         menu.delegate = self
