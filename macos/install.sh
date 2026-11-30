@@ -176,12 +176,31 @@ start_menu_agent() {
     return 1
 }
 
+# Every running copy of the menu app must go before the bundle is replaced: the launchd one, and
+# any the user opened from Finder (bootout does not touch those, and they would keep running the
+# old binary next to the new one: two menu bar icons). bootout first so launchd does not restart it.
+stop_menu_app() {
+    local target="gui/$USER_UID/$AGENT_LABEL" i
+    launchctl bootout "$target" 2>/dev/null || true
+    for i in $(seq 1 50); do
+        launchctl print "$target" >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    pkill -TERM -f "^$APP/Contents/MacOS/NetGuard\$" 2>/dev/null || true
+    for i in $(seq 1 30); do
+        pgrep -f "^$APP/Contents/MacOS/NetGuard\$" >/dev/null 2>&1 || return 0
+        sleep 0.1
+    done
+    pkill -KILL -f "^$APP/Contents/MacOS/NetGuard\$" 2>/dev/null || true
+}
+
 if [ "$BUILD_APP" -eq 1 ]; then
     say "在本机编译菜单栏/工作台 NetGuard.app（本地编译无需签名，Gatekeeper 不拦截）"
     BUILD="$(mktemp -d /tmp/netguard-build.XXXXXX)"
     if xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
             -o "$BUILD/NetGuard" "$SRC/app/NetGuardApp.swift" \
             -framework AppKit -framework SwiftUI 2>"$BUILD/swiftc.log"; then
+        if [ "$CI_MODE" -eq 0 ]; then stop_menu_app; fi
         rm -rf "$APP"
         install -d -o root -g wheel -m 755 "$APP" "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
         install -o root -g wheel -m 755 "$BUILD/NetGuard" "$APP/Contents/MacOS/NetGuard"
