@@ -1,4 +1,4 @@
-// NetGuard for macOS — menu bar icon and workbench window (layout mirrors the Windows workbench).
+// NetGuard for macOS — menu bar icon and workbench window.
 // Built on the user's Mac by install.sh:  xcrun swiftc -O -swift-version 5 -parse-as-library NetGuardApp.swift
 // The app runs as the normal user and only READS /Library/NetGuard/status.json and events.jsonl.
 // Every change goes through /Library/NetGuard/bin/netguard behind the macOS administrator prompt
@@ -69,6 +69,8 @@ struct NGObs: Decodable {
     var egress_ok: Bool?
     var claude_egress: String?
     var claude_egress_ok: Bool?
+    var egress_why: String?
+    var claude_egress_why: String?
     var core: NGCore?
     var tun: String?
     var route: String?
@@ -269,11 +271,44 @@ func shellQuote(_ s: String) -> String {
     return sh.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 }
 
+enum WorkbenchPage: String, CaseIterable, Identifiable {
+    case overview = "概览"
+    case records = "保护记录"
+    case whitelist = "出口白名单"
+    case maintenance = "维护设置"
+
+    var id: Self { self }
+    var subtitle: String {
+        switch self {
+        case .overview: return "Claude 的出口、规则和进程，一屏看清"
+        case .records: return "每次触发、解除和设置变更"
+        case .whitelist: return "只有这些出口 IP 能让 Claude 联网"
+        case .maintenance: return "保护策略、检查与维护工具"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .overview: return "shield"
+        case .records: return "list.bullet.rectangle"
+        case .whitelist: return "list.bullet"
+        case .maintenance: return "gearshape"
+        }
+    }
+}
+
+struct VerificationResult: Identifiable {
+    let id = UUID()
+    let passed: Bool
+    let output: String
+}
+
 final class Model: ObservableObject {
     @Published var status: NGStatus?
     @Published var decodeError: String?
     @Published var events: [NGEvent] = []
     @Published var busy = false
+    @Published var page: WorkbenchPage = .overview
+    @Published var verification: VerificationResult?
     private var timer: Timer?
     /// Last cleanup already shown, so a restart of the menu app never replays an old alert.
     private var lastCleanupSeen = UserDefaults.standard.double(forKey: "lastCleanupSeen")
@@ -334,7 +369,7 @@ final class Model: ObservableObject {
         if s.guardInfo?.lockdown == true { return .bad }
         if s.wantedKillswitch == true && s.killswitchComplete != true { return .bad }
         if s.wantedKillswitch != true { return .off }
-        if s.realip == true { return .warn }
+        if s.realip == true || s.claudeBlock == true || s.guardInfo?.enabled == false { return .warn }
         if !(s.guardInfo?.last_findings ?? []).isEmpty { return .warn }
         if s.observations?.egress_ok != true || s.observations?.claude_egress_ok != true { return .warn }
         return .ok
@@ -352,12 +387,37 @@ final class Model: ObservableObject {
         if s.wantedKillswitch == true && s.killswitchComplete != true { return "断网保护不完整！" }
         if s.wantedKillswitch != true { return "断网保护未开启" }
         if s.realip == true { return "真实 IP 模式：Claude 已隔离" }
+        if s.claudeBlock == true { return "Claude 已隔离" }
+        if s.guardInfo?.enabled == false { return "自动防护已关闭" }
         let f = s.guardInfo?.last_findings ?? []
         if !f.isEmpty { return "有异常：" + f.joined(separator: "；") }
         if s.observations?.egress_ok != true || s.observations?.claude_egress_ok != true {
             return "出口待核实：探测未通过，不能据此判定整机断网"
         }
         return "当前检查通过（未做断线测试）"
+    }
+
+    var summaryTitle: String {
+        if proxyOffIsolation && age < 60 { return "代理已断开，Claude 已隔离" }
+        if overall == .bad && status?.guardInfo?.lockdown == true { return "Claude 已锁定" }
+        if overall == .warn {
+            if status?.realip == true { return "真实 IP 模式" }
+            if status?.claudeBlock == true { return "Claude 已隔离" }
+            if status?.guardInfo?.enabled == false { return "自动防护已关闭" }
+        }
+        switch overall {
+        case .ok: return "当前检查通过"
+        case .warn: return "保护需要关注"
+        case .bad: return "断网保护规则不完整"
+        case .off: return "断网保护未开启"
+        case .stale: return "状态暂不可用"
+        }
+    }
+
+    func verify() {
+        admin(["verify"]) { passed, output in
+            self.verification = VerificationResult(passed: passed, output: output)
+        }
     }
 
     // NETGUARD_LOCAL_RELEASE_V1
@@ -386,6 +446,7 @@ final class Model: ObservableObject {
 
     /// Runs a program as the logged-in user (no administrator rights).
     func runProcess(_ exe: String, _ args: [String], done: ((Bool, String) -> Void)? = nil) {
+        guard !busy else { return }
         busy = true
         DispatchQueue.global().async {
             let p = Process()
@@ -437,6 +498,16 @@ final class Model: ObservableObject {
     func update() {
         if confirm("立即检查并更新 NetGuard？", "只会安装 main 上 CI 全部通过的版本（跳过 24 小时等待）。安装后自动自检，失败会自动恢复原版本。") {
             admin(["update", "now"])
+        }
+    }
+
+    func changeKillswitch(_ enabled: Bool) {
+        if enabled {
+            if confirm("开启断网保护？", "会先预检代理和出口，加载规则后再次自检。任一项失败会自动恢复。请先关闭浏览器和 Claude。") {
+                admin(["enable"])
+            }
+        } else if confirm("关闭断网保护？", "关闭后代理一旦断开，流量可能经真实 IP 发出；同时会解除 Claude 的锁定与隔离（不做检查）。") {
+            admin(["disable"])
         }
     }
 
@@ -558,18 +629,175 @@ func cgStateName(_ state: String?) -> String {
     }
 }
 
-let panelFill = Color(nsColor: .controlBackgroundColor)
-let panelStroke = Color(nsColor: .separatorColor).opacity(0.6)
+/// A colour with its own light and dark value (the 枫叶AI site's palette).
+func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
+    func ns(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+    return Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? ns(dark) : ns(light)
+    })
+}
+
+let panelFill = adaptive(0xFFFFFF, 0x1F1F23)     // cards
+let pageFill = adaptive(0xF4F4F2, 0x0E0E10)      // behind the cards
+let sidebarFill = adaptive(0xFFFFFF, 0x18181B)
+let inkFill = adaptive(0x1A1A1A, 0xF4F4F5)       // the site's black buttons
+let inkText = adaptive(0xFFFFFF, 0x111113)
+let hairline = adaptive(0xE9E9E6, 0x2C2C31)
+let panelStroke = hairline
+
+// MARK: Design system
+// One card style, one brand gradient and one icon badge, shared by every page.
+
+enum NGStyle {
+    static let radius: CGFloat = 20
+    // 枫叶AI: maple, orange, amber and the trunk.
+    static let maple = Color(red: 226 / 255, green: 69 / 255, blue: 47 / 255)
+    static let orange = Color(red: 240 / 255, green: 138 / 255, blue: 46 / 255)
+    static let amber = Color(red: 247 / 255, green: 197 / 255, blue: 72 / 255)
+    static let gold = Color(red: 214 / 255, green: 158 / 255, blue: 28 / 255)  // amber dark enough for symbols
+    static let trunk = adaptive(0x5B4031, 0xA9846C)
+    static let brand = LinearGradient(colors: [maple, orange], startPoint: .top, endPoint: .bottom)
+}
+
+/// The 枫叶AI leaf (leaf.svg): five petals, a centre and the stem, in a 100 × 100 box.
+struct MapleLeaf: Shape {
+    func path(in rect: CGRect) -> Path {
+        let k = min(rect.width, rect.height) / 100
+        let place = CGAffineTransform(translationX: rect.midX - 50 * k, y: rect.midY - 50 * k).scaledBy(x: k, y: k)
+        // rotation, then the two control points and the length of each petal
+        let petals: [(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (-80, 12.3, 10.0, 11.1, 28.8, 40), (-38, 13.0, 12.5, 11.7, 36.0, 50), (-8, 13.7, 14.0, 12.3, 40.3, 56),
+            (22, 13.0, 12.8, 11.7, 36.7, 51), (52, 11.7, 10.2, 10.5, 29.5, 41),
+        ]
+        var path = Path()
+        for (angle, a, b, c, d, length) in petals {
+            var petal = Path()
+            petal.move(to: .zero)
+            petal.addCurve(to: CGPoint(x: 0, y: -length), control1: CGPoint(x: a, y: -b), control2: CGPoint(x: c, y: -d))
+            petal.addCurve(to: .zero, control1: CGPoint(x: -c, y: -d), control2: CGPoint(x: -a, y: -b))
+            petal.closeSubpath()
+            let t = CGAffineTransform(rotationAngle: angle * .pi / 180)
+                .concatenating(CGAffineTransform(translationX: 50, y: 62)).concatenating(place)
+            path.addPath(petal.applying(t))
+        }
+        path.addEllipse(in: CGRect(x: 34, y: 46, width: 32, height: 32).applying(place))
+        path.addRoundedRect(in: CGRect(x: 47.5, y: 73.5, width: 5, height: 25).applying(place),
+                            cornerSize: CGSize(width: 2.5 * k, height: 2.5 * k))
+        return path
+    }
+}
+
+/// Black capsule, like the buttons on the 枫叶AI site.
+struct InkButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(inkText)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(Capsule().fill(inkFill))
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
+    }
+}
+
+/// Quiet capsule for secondary actions.
+struct PillButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 13).padding(.vertical, 7)
+            .background(Capsule().fill(configuration.isPressed ? hairline : panelFill))
+            .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
+            .opacity(enabled ? 1 : 0.4)
+    }
+}
+
+struct CardStyle: ViewModifier {
+    var radius: CGFloat = NGStyle.radius
+    var tint: Color? = nil
+    @Environment(\.colorScheme) private var scheme
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background(shape.fill(panelFill))
+            .background(shape.fill(tint?.opacity(scheme == .dark ? 0.16 : 0.08) ?? .clear).allowsHitTesting(false), alignment: .center)
+            .overlay(shape.fill(tint?.opacity(scheme == .dark ? 0.10 : 0.06) ?? .clear).allowsHitTesting(false))
+            .overlay(shape.strokeBorder(tint?.opacity(0.35) ?? hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(scheme == .dark ? 0 : 0.04), radius: 8, x: 0, y: 4)
+    }
+}
+
+extension View {
+    func card(radius: CGFloat = NGStyle.radius, tint: Color? = nil) -> some View {
+        modifier(CardStyle(radius: radius, tint: tint))
+    }
+}
+
+/// An SF Symbol on a tinted rounded square.
+struct IconBadge: View {
+    let symbol: String
+    var color: Color = NGStyle.orange
+    var size: CGFloat = 28
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.46, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+/// The NetGuard mark: the 枫叶AI maple leaf.
+struct BrandMark: View {
+    var size: CGFloat = 34
+    var body: some View {
+        MapleLeaf()
+            .fill(NGStyle.brand)
+            .frame(width: size, height: size)
+            .shadow(color: NGStyle.maple.opacity(0.25), radius: 5, y: 2)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Three small leaves in the brand colours.
+struct LeafTrio: View {
+    var size: CGFloat = 12
+    var body: some View {
+        HStack(spacing: -2) {
+            MapleLeaf().fill(NGStyle.maple).frame(width: size, height: size).rotationEffect(.degrees(-14))
+            MapleLeaf().fill(NGStyle.orange).frame(width: size, height: size)
+            MapleLeaf().fill(NGStyle.amber).frame(width: size, height: size).rotationEffect(.degrees(14))
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// A small coloured capsule: "白名单内", "已放行".
+struct Chip: View {
+    let text: String
+    let tone: Tone
+    var body: some View {
+        Label { Text(text) } icon: { Image(systemName: tone.symbol) }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tone.color)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(Capsule().fill(tone.color.opacity(0.13)))
+    }
+}
 
 struct Panel<Content: View>: View {
-    var padding: CGFloat = 14
+    var padding: CGFloat = 16
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 8) { content }
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10).fill(panelFill))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(panelStroke, lineWidth: 0.5))
+            .card()
     }
 }
 
@@ -607,68 +835,247 @@ struct Line: View {
 
 // MARK: Overview
 
-struct StatusBanner: View {
-    @ObservedObject var model: Model
+func copyText(_ text: String) {
+    let pasteboard = NSPasteboard.general
+    pasteboard.clearContents()
+    pasteboard.setString(text, forType: .string)
+}
+
+struct SectionHeading: View {
+    let title: String
+    let icon: String
+
     var body: some View {
-        let s = model.status
-        let g = s?.guardInfo
-        let o = s?.observations
-        let color = model.overall.swiftColor
-        let proxyOff = o?.proxy_down_direct == true
-        HStack(alignment: .center, spacing: 14) {
-            Image(systemName: model.overall.symbol)
-                .font(.system(size: 36, weight: .medium))
-                .foregroundStyle(color)
-                .frame(width: 44)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(model.headline).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                Text("上次检查 \(fmtTime(g?.last_check)) · 用时 \(String(format: "%.1f", g?.duration ?? 0)) 秒 · NetGuard \(s?.version ?? "?")")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 12)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(proxyOff ? "代理" : "当前出口").font(.caption).foregroundStyle(.secondary)
-                Text(proxyOff ? "已断开" : (o?.egress ?? "未取得"))
-                    .font(.system(.title3, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(proxyOff ? Color.orange : (o?.egress_ok == true ? Color.green : Color.red))
-                    .textSelection(.enabled)
-            }
-        }
-        .padding(16)
-        .background(RoundedRectangle(cornerRadius: 12).fill(color.opacity(0.10)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(color.opacity(0.35), lineWidth: 1))
+        Label(title, systemImage: icon)
+            .font(.headline)
+            .labelStyle(.titleAndIcon)
     }
 }
 
-struct ChainTile: View {
-    let icon: String
+extension Overall {
+    /// The one-word state above the hero title.
+    var word: String {
+        switch self {
+        case .ok: return "受保护"
+        case .warn: return "需要关注"
+        case .bad: return "已拦截"
+        case .off: return "未开启"
+        case .stale: return "状态未知"
+        }
+    }
+}
+
+/// The top of the overview: one glance says whether Claude is safe to use.
+struct HeroCard: View {
+    @ObservedObject var model: Model
+    @State private var pulse = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let color = model.overall.swiftColor
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 22) {
+                orb(color)
+                titles(color)
+                Spacer(minLength: 16)
+                exitBlock.fixedSize()
+            }
+            HStack(alignment: .center, spacing: 18) {
+                orb(color)
+                VStack(alignment: .leading, spacing: 14) {
+                    titles(color)
+                    exitBlock
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 24).padding(.vertical, 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ZStack {
+                panelFill
+                LinearGradient(colors: [color.opacity(scheme == .dark ? 0.30 : 0.17), color.opacity(0.02)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(colors: [color.opacity(scheme == .dark ? 0.25 : 0.14), .clear],
+                               center: UnitPoint(x: 0.08, y: 0.5), startRadius: 0, endRadius: 260)
+                // The 枫叶AI leaf as a watermark, tinted by the state.
+                GeometryReader { geo in
+                    MapleLeaf()
+                        .fill(color.opacity(scheme == .dark ? 0.10 : 0.08))
+                        .frame(width: 260, height: 260)
+                        .rotationEffect(.degrees(-16))
+                        .position(x: geo.size.width * 0.66, y: geo.size.height * 0.62)
+                }
+            }
+        )
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(color.opacity(0.28), lineWidth: 1))
+        .shadow(color: color.opacity(scheme == .dark ? 0.20 : 0.14), radius: 18, x: 0, y: 8)
+        .onAppear {
+            guard !reduceMotion, model.overall == .ok else { return }
+            withAnimation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true)) { pulse = true }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func orb(_ color: Color) -> some View {
+        ZStack {
+            ForEach(0..<3) { i in
+                Circle()
+                    .strokeBorder(color.opacity(0.30 - Double(i) * 0.09), lineWidth: 1.2)
+                    .frame(width: 74 + CGFloat(i) * 20, height: 74 + CGFloat(i) * 20)
+                    .scaleEffect(pulse ? 1.05 : 0.97)
+            }
+            Circle()
+                .fill(LinearGradient(colors: [color.opacity(0.95), color.opacity(0.72)], startPoint: .top, endPoint: .bottom))
+                .frame(width: 60, height: 60)
+                .shadow(color: color.opacity(0.55), radius: 12, y: 4)
+            Image(systemName: model.overall.symbol)
+                .font(.system(size: 27, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 118, height: 118)
+        .accessibilityHidden(true)
+    }
+
+    private func titles(_ color: Color) -> some View {
+        let g = model.status?.guardInfo
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(model.overall.word)
+                .font(.caption.weight(.heavy)).tracking(2)
+                .foregroundStyle(color)
+            Text(model.summaryTitle)
+                .font(.system(size: 30, weight: .bold))
+                .fixedSize(horizontal: false, vertical: true)
+            if model.overall == .stale {
+                Text(model.headline).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: g?.enabled == true ? "bolt.shield" : "pause.circle")
+                    Text(g?.enabled == true ? "自动防护开启" : "自动防护关闭")
+                    if let t = g?.last_check {
+                        Text("·")
+                        Text("最近检查 \(fmtTime(t))").monospacedDigit()
+                    }
+                }
+                .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var exitBlock: some View {
+        let o = model.status?.observations
+        if model.overall != .stale {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("当前出口").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                if o?.proxy_down_direct == true {
+                    Text("代理已断开").font(.system(size: 21, weight: .semibold, design: .rounded))
+                    Chip(text: "Claude 已隔离", tone: .warn)
+                } else if let ip = o?.egress {
+                    HStack(spacing: 6) {
+                        Text(ip).font(.system(size: 21, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+                        Button { copyText(ip) } label: { Image(systemName: "doc.on.doc") }
+                            .buttonStyle(.borderless).foregroundStyle(.secondary)
+                            .help("复制出口 IP").accessibilityLabel("复制出口 IP")
+                    }
+                    Chip(text: o?.egress_ok == true ? "在白名单内" : "不在白名单", tone: tone(o?.egress_ok))
+                } else {
+                    Text("未取得").font(.system(size: 21, weight: .semibold, design: .rounded))
+                    Chip(text: o?.egress_why ?? "等待检查", tone: .warn)
+                }
+            }
+        }
+    }
+}
+
+struct ChainNode {
+    let symbol: String
     let title: String
-    let value: String
     let detail: String
     let tone: Tone
+}
+
+/// The protection chain as connected nodes; the broken link changes colour.
+struct ChainView: View {
+    let nodes: [ChainNode]
+    private let dot: CGFloat = 46
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: icon).foregroundStyle(.secondary)
-                Text(title).font(.subheadline).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                Image(systemName: tone.symbol).foregroundStyle(tone.color)
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(nodes.enumerated()), id: \.offset) { index, node in
+                VStack(spacing: 7) {
+                    ZStack {
+                        Circle().fill(node.tone.color.opacity(0.13))
+                        Circle().strokeBorder(node.tone.color.opacity(0.5), lineWidth: 1.5)
+                        Image(systemName: node.symbol)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(node.tone.color)
+                    }
+                    .frame(width: dot, height: dot)
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: node.tone.symbol)
+                            .font(.system(size: 14, weight: .bold))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, node.tone.color)
+                            .background(Circle().fill(panelFill).padding(-2))
+                            .offset(x: 3, y: 3)
+                    }
+                    Text(node.title).font(.callout.weight(.semibold)).lineLimit(1)
+                    Text(node.detail).font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 4)
+                .overlay(alignment: .topLeading) {
+                    if index < nodes.count - 1 {
+                        let ok = node.tone == .ok && nodes[index + 1].tone == .ok
+                        GeometryReader { geo in
+                            Path { path in
+                                path.move(to: CGPoint(x: geo.size.width / 2 + dot / 2 + 6, y: dot / 2))
+                                path.addLine(to: CGPoint(x: geo.size.width * 1.5 - dot / 2 - 6, y: dot / 2))
+                            }
+                            .stroke(ok ? Color.green.opacity(0.65) : Color.secondary.opacity(0.35),
+                                    style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: ok ? [] : [4, 4]))
+                        }
+                    }
+                }
+                .accessibilityElement(children: .combine)
             }
-            Text(value).font(.headline).lineLimit(1).minimumScaleFactor(0.75)
-            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(panelFill))
-        .overlay(RoundedRectangle(cornerRadius: 10)
-            .strokeBorder(tone == .ok || tone == .neutral ? panelStroke : tone.color.opacity(0.6),
-                          lineWidth: tone == .ok || tone == .neutral ? 0.5 : 1.2))
+        .padding(.top, 2)
     }
 }
 
-/// A collapsible section: a one-line summary when closed, aligned rows when open.
+/// A number with a label, for the row under the chain.
+struct StatTile: View {
+    let symbol: String
+    let label: String
+    let value: String
+    var note: String = ""
+    var color: Color = NGStyle.orange
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            IconBadge(symbol: symbol, color: color, size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(value).font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                if !note.isEmpty {
+                    Text(note).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct DetailSection<Content: View>: View {
     let icon: String
     let title: String
@@ -684,7 +1091,7 @@ struct DetailSection<Content: View>: View {
                 HStack(spacing: 8) {
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                    Image(systemName: icon).foregroundStyle(.secondary).frame(width: 18)
+                    IconBadge(symbol: icon, size: 26)
                     Text(title).font(.headline)
                     Spacer(minLength: 12)
                     if summaryTone != .neutral {
@@ -695,15 +1102,14 @@ struct DetailSection<Content: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.horizontal, 14).padding(.vertical, 11)
+            .padding(.horizontal, 14).padding(.vertical, 10)
             if expanded {
                 Divider().padding(.horizontal, 14)
                 VStack(alignment: .leading, spacing: 7) { content }
                     .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14)
             }
         }
-        .background(RoundedRectangle(cornerRadius: 10).fill(panelFill))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(panelStroke, lineWidth: 0.5))
+        .card()
     }
 }
 
@@ -745,7 +1151,6 @@ struct ProcessTable: View {
 
 struct OverviewView: View {
     @ObservedObject var model: Model
-    @Binding var showWizard: Bool
     @AppStorage("ov.exit") private var openExit = false
     @AppStorage("ov.rules") private var openRules = false
     @AppStorage("ov.cg") private var openCG = false
@@ -763,66 +1168,60 @@ struct OverviewView: View {
         let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun
         // Same rule as the daemon: only a mode read as rule/direct is wrong; unreadable is "待核实".
         let modeOK = s?.requireGlobalMode != true || !["rule", "direct"].contains(o?.flclash?.mode ?? "")
-        let exitOK = o?.egress_ok == true && o?.claude_egress_ok == true
         let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
         let cgOK = cg?.fresh == true && cg?.protection_enabled != false && cg?.helper_loaded == true
             && cg?.cli_hooked != false && cg?.app_path_ok != false && cg?.cli_path_ok != false
         let isolated = s?.claudeBlock == true
         let attention = attentionItems(s)
 
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    StatusBanner(model: model)
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
-                        ChainTile(icon: "network", title: "代理",
-                                  value: proxyOff ? "已断开" : (proxyOK ? "TUN \(o?.tun ?? "")" : "未就绪"),
-                                  detail: proxyOff ? "直连模式：其他程序用真实 IP" : "FlClash \(modeName(o?.flclash?.mode))模式",
-                                  tone: proxyOff ? .warn : (proxyOK && modeOK ? .ok : .bad))
-                        ChainTile(icon: "globe", title: "出口",
-                                  value: proxyOff ? "不探测" : (o?.egress ?? "未取得"),
-                                  detail: proxyOff ? "代理断开时不探测真实出口" : (exitOK ? "两个出口都在白名单" : "出口不在白名单或未取得"),
-                                  tone: proxyOff ? .neutral : (exitOK ? .ok : .bad))
-                        ChainTile(icon: "lock.shield", title: "断网保护",
-                                  value: s?.wantedKillswitch == true ? (rulesOK ? "已开启" : "不完整") : "未开启",
-                                  detail: direct ? "代理断开时允许直连" : "代理断开时整机断网",
-                                  tone: s?.wantedKillswitch == true ? (rulesOK ? .ok : .bad) : .warn)
-                        ChainTile(icon: "checkmark.seal", title: "ClaudeGuard",
-                                  value: cg?.fresh == true ? cgStateName(cg?.state) : "未运行",
-                                  detail: cgOK ? "保护、助手、钩子都正常" : "有一项未就绪，展开下方查看",
-                                  tone: s?.requireClaudeguard == false ? .neutral : (cgOK ? .ok : .bad))
-                        ChainTile(icon: "sparkle", title: "Claude",
-                                  value: isolated ? "已隔离" : (c?.main_running == true ? "运行中" : "未运行"),
-                                  detail: isolated ? "打开会被立即结束" : "相关进程 \(plain(c?.count)) 个",
-                                  tone: isolated ? .warn : .ok)
-                    }
-
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HeroCard(model: model)
+                if model.overall != .stale {
                     if !attention.isEmpty {
-                        Panel {
-                            Label("需要注意", systemImage: "exclamationmark.triangle.fill")
-                                .font(.headline).foregroundStyle(model.overall == .bad ? Color.red : Color.orange)
-                            ForEach(Array(attention.enumerated()), id: \.offset) { _, item in
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text("•").foregroundStyle(.secondary)
+                        let tint = model.overall == .bad ? Color.red : Color.orange
+                        HStack(alignment: .top, spacing: 12) {
+                            IconBadge(symbol: "exclamationmark.triangle.fill", color: tint, size: 30)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("需要处理").font(.headline)
+                                ForEach(attention, id: \.self) { item in
                                     Text(item).font(.callout).fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
                                 }
                             }
+                            Spacer(minLength: 0)
                         }
+                        .padding(16)
+                        .card(tint: tint)
                     }
 
-                    DetailSection(icon: "arrow.left.arrow.right", title: "出口与代理",
-                                  summary: proxyOff ? "代理已断开" : "\(o?.egress ?? "未取得") · \(modeName(o?.flclash?.mode))",
-                                  summaryTone: proxyOff ? .warn : (exitOK && proxyOK && modeOK ? .ok : .bad), expanded: $openExit) {
-                        if proxyOff {
-                            Line(label: "普通流量", value: "代理已断开，其他程序直连（不探测真实出口）")
-                            Line(label: "claude.ai", value: "Claude 已隔离，Anthropic 网段只能经代理访问")
-                        } else {
-                            Line(label: "普通流量", value: o?.egress ?? "未取得", ok: o?.egress_ok)
-                            Line(label: "claude.ai", value: o?.claude_egress ?? "未取得", ok: o?.claude_egress_ok)
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack {
+                            Text("防护链路").font(.headline)
+                            Spacer()
+                            Text("任一环节异常，Claude 都会被隔离").font(.caption).foregroundStyle(.secondary)
                         }
-                        Line(label: "白名单", value: (s?.whitelist ?? []).isEmpty ? "空" : (s?.whitelist ?? []).joined(separator: "、"))
-                        Divider()
+                        ChainView(nodes: chain(s, proxyOff: proxyOff, proxyOK: proxyOK && modeOK, rulesOK: rulesOK, cgOK: cgOK))
+                    }
+                    .padding(18)
+                    .card()
+
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
+                        StatTile(symbol: "list.bullet.rectangle", label: "白名单出口", value: "\((s?.whitelist ?? []).count)",
+                                 note: (s?.whitelist ?? []).isEmpty ? "未设置" : "只放行这些 IP", color: NGStyle.orange)
+                        StatTile(symbol: "sparkle", label: "Claude 相关进程", value: plain(c?.count),
+                                 note: c?.main_running == true ? "桌面版运行中" : "桌面版未运行", color: NGStyle.maple)
+                        StatTile(symbol: "lock.shield", label: "断网规则", value: s?.wantedKillswitch == true ? plain(i?.rule_count) : "—",
+                                 note: s?.wantedKillswitch == true ? (direct ? "断代理时允许直连" : "断代理时整机断网") : "未开启",
+                                 color: NGStyle.trunk)
+                        StatTile(symbol: "bolt.shield", label: "累计触发保护", value: plain(g?.triggers),
+                                 note: "最近：\(fmtTime(s?.lastEvent?.ts))", color: NGStyle.gold)
+                    }
+
+                    Text("运行详情").font(.headline).padding(.top, 4)
+                    DetailSection(icon: "arrow.left.arrow.right", title: "FlClash 连接",
+                                  summary: proxyOff ? "代理已断开" : modeName(o?.flclash?.mode),
+                                  summaryTone: proxyOff ? .warn : (proxyOK && modeOK ? .ok : .bad), expanded: $openExit) {
                         Line(label: "FlClash", value: "界面\(o?.flclash_ui == true ? "运行中" : "未运行") · 内核\(o?.core?.running == true ? (o?.core?.privileged == true ? "已授权（root）" : "未授权") : "未运行")",
                              ok: o?.core?.privileged == true)
                         Line(label: "TUN 网卡", value: o?.tun ?? "未连接", ok: proxyOff ? nil : o?.tun != nil)
@@ -883,36 +1282,37 @@ struct OverviewView: View {
                         }
                     }
 
-                    Text("绿色只表示当前检查通过；停代理、睡眠唤醒、切换网络需按验收清单在真机上验证。")
-                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 2)
                 }
-                .padding(16)
             }
-            Divider()
-            HStack(spacing: 8) {
-                if s?.wantedKillswitch == true {
-                    Button("关闭断网保护") {
-                        if confirm("关闭断网保护？", "关闭后代理一旦断开，流量可能经真实 IP 发出；同时会解除 Claude 的锁定与隔离（不做检查）。") {
-                            model.admin(["disable"])
-                        }
-                    }
-                } else {
-                    Button("开启断网保护") {
-                        if confirm("开启断网保护？", "会先预检（FlClash TUN、内核授权、出口白名单），加载规则后自检；任一失败会自动恢复，不会让你断网。建议先关闭浏览器和 Claude。") {
-                            model.admin(["enable"])
-                        }
-                    }
-                }
-                Button(s?.realip == true ? "退出真实 IP 模式…" : "真实 IP 模式…") { showWizard = true }
-                Spacer()
-                if model.busy { ProgressView().controlSize(.small) }
-                if g?.lockdown == true {
-                    Button("解除锁定") { model.releaseWithoutPassword() }.buttonStyle(.borderedProminent)
-                }
-                Button("刷新状态") { model.refreshStatus() }.keyboardShortcut("r")
-            }
-            .padding(.horizontal, 16).padding(.vertical, 10)
+            .padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 24)
+            .frame(maxWidth: 1080)
+            .frame(maxWidth: .infinity)
         }
+    }
+
+    private func chain(_ s: NGStatus?, proxyOff: Bool, proxyOK: Bool, rulesOK: Bool, cgOK: Bool) -> [ChainNode] {
+        let o = s?.observations
+        let exitOK = o?.egress_ok == true && o?.claude_egress_ok == true
+        let lockdown = s?.guardInfo?.lockdown == true
+        let isolated = s?.claudeBlock == true
+        return [
+            ChainNode(symbol: "laptopcomputer", title: "本机", detail: "所有流量", tone: .ok),
+            ChainNode(symbol: "point.3.connected.trianglepath.dotted", title: "FlClash",
+                      detail: proxyOff ? "代理已断开" : (proxyOK ? "TUN \(o?.tun ?? "") · \(modeName(o?.flclash?.mode))" : "链路未就绪"),
+                      tone: proxyOff ? .warn : (proxyOK ? .ok : .bad)),
+            ChainNode(symbol: "lock.shield", title: "断网保护",
+                      detail: rulesOK ? "\(plain(s?.integrity?.rule_count)) 条规则完整" : (s?.wantedKillswitch == true ? "规则不完整" : "未开启"),
+                      tone: rulesOK ? .ok : (s?.wantedKillswitch == true ? .bad : .warn)),
+            ChainNode(symbol: "globe", title: "出口 IP",
+                      detail: proxyOff ? "暂停检测" : (o?.egress ?? (o?.egress_why ?? "未取得")),
+                      tone: proxyOff ? .neutral : (o?.egress == nil || o?.claude_egress == nil ? .warn : (exitOK ? .ok : .bad))),
+            ChainNode(symbol: "checkmark.seal", title: "ClaudeGuard",
+                      detail: s?.requireClaudeguard == false ? "未要求" : (cgOK ? cgStateName(o?.claudeguard?.state) : "有异常"),
+                      tone: s?.requireClaudeguard == false ? .neutral : (cgOK ? .ok : .warn)),
+            ChainNode(symbol: "sparkle", title: "Claude",
+                      detail: lockdown ? "已锁定" : (isolated ? "已隔离" : "可以使用"),
+                      tone: lockdown ? .bad : (isolated ? .warn : (model.overall == .ok ? .ok : .warn))),
+        ]
     }
 
     /// Only what needs the user's eyes; empty when everything is fine.
@@ -922,10 +1322,13 @@ struct OverviewView: View {
         if model.proxyOffIsolation {
             out.append("代理已断开：Claude 被隔离，浏览器等其他程序正在用真实 IP 上网。重新打开 FlClash 后，检查通过会自动解除。")
         } else if s.guardInfo?.lockdown == true {
-            out += (s.guardInfo?.reasons ?? []).map { "锁定原因：" + $0 }
-            out.append("问题解决后点右下角“解除锁定”；解除前会重新做全部检查。")
+            out += (s.guardInfo?.reasons ?? []).map { "触发锁定时：" + $0 }
+            out.append("解决原因后，点顶部“解除锁定”重新检查。")
         } else {
             out += s.guardInfo?.last_findings ?? []
+            if out.isEmpty && (s.observations?.egress_ok != true || s.observations?.claude_egress_ok != true) {
+                out.append("至少一个出口未通过核验，请查看当前出口。")
+            }
         }
         if s.wantedKillswitch == true && s.killswitchComplete != true { out.append("断网保护规则不完整。") }
         if let others = s.observations?.exempt_others, !others.isEmpty {
@@ -1009,7 +1412,7 @@ struct WizardStep<Content: View>: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(panelFill))
+        .background(RoundedRectangle(cornerRadius: 12).fill(panelFill))
     }
 }
 
@@ -1018,57 +1421,106 @@ struct WizardStep<Content: View>: View {
 struct RecordsView: View {
     @ObservedObject var model: Model
     @AppStorage("records.filter") private var filter = "important"
+    @State private var query = ""
     var body: some View {
+        let events = filtered
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Picker("", selection: $filter) {
+            HStack(spacing: 10) {
+                Picker("记录筛选", selection: $filter) {
                     Text("重要").tag("important")
                     Text("全部").tag("all")
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 160)
-                Text("\(filtered.count) 条").font(.callout).foregroundStyle(.secondary)
-                Spacer()
-                Button("打开完整日志") { NSWorkspace.shared.open(URL(fileURLWithPath: ngRoot + "/netguard.log")) }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 130)
+                Text("\(events.count) 条").font(.caption).foregroundStyle(.secondary)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                TextField("搜索记录", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 230)
+                Button { NSWorkspace.shared.open(URL(fileURLWithPath: ngRoot + "/netguard.log")) } label: {
+                    Label("完整日志", systemImage: "doc.text").labelStyle(.iconOnly)
+                }
+                .help("打开完整日志")
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            Divider()
-            List {
-                ForEach(Array(filtered.enumerated()), id: \.offset) { _, e in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Circle().fill(color(e.severity)).frame(width: 8, height: 8)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(fmtTime(e.ts)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-                                Text(eventNames[e.type ?? ""] ?? (e.type ?? "?"))
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 6).padding(.vertical, 1)
-                                    .background(Capsule().fill(color(e.severity).opacity(0.15)))
-                            }
-                            Text(e.summary ?? "").font(.callout).fixedSize(horizontal: false, vertical: true)
-                            ForEach(Array((e.reasons ?? []).enumerated()), id: \.offset) { _, r in
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("原因：\(r.text ?? "")（\(r.level ?? "")风险）").font(.caption.weight(.medium))
-                                    if let why = r.why, !why.isEmpty, why != r.text {
-                                        Text(why).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                                .fixedSize(horizontal: false, vertical: true)
-                            }
+            .padding(.horizontal, 24).padding(.bottom, 6)
+            if events.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: query.isEmpty ? "list.bullet.rectangle" : "magnifyingglass")
+                        .font(.title2).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text(query.isEmpty ? "暂无保护记录" : "没有匹配的记录").font(.headline)
+                    if !query.isEmpty { Button("清除搜索") { query = "" } }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(events.enumerated()), id: \.offset) { index, e in
+                            timelineRow(e, first: index == 0, last: index == events.count - 1)
                         }
                     }
-                    .padding(.vertical, 4)
-                    .textSelection(.enabled)
+                    .padding(.horizontal, 24).padding(.vertical, 14)
+                    .frame(maxWidth: 1080, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
             }
-            .listStyle(.inset)
         }
     }
 
+    private func timelineRow(_ e: NGEvent, first: Bool, last: Bool) -> some View {
+        let tint = color(e.severity)
+        let stamp = fmtTime(e.ts).split(separator: " ")
+        return HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(stamp.last.map(String.init) ?? "").font(.system(.callout, design: .monospaced).weight(.medium))
+                Text(stamp.first.map(String.init) ?? "").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+            }
+            .frame(width: 76, alignment: .trailing)
+            .padding(.top, 14)
+            VStack(spacing: 0) {
+                Rectangle().fill(first ? Color.clear : Color.secondary.opacity(0.25)).frame(width: 2, height: 18)
+                Circle().fill(tint).frame(width: 11, height: 11)
+                    .overlay(Circle().stroke(tint.opacity(0.25), lineWidth: 4))
+                Rectangle().fill(last ? Color.clear : Color.secondary.opacity(0.25)).frame(width: 2)
+                    .frame(maxHeight: .infinity)
+            }
+            .frame(width: 16)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(eventNames[e.type ?? ""] ?? (e.type ?? "?"))
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Capsule().fill(tint.opacity(0.14)))
+                Text(e.summary ?? "").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                ForEach(Array((e.reasons ?? []).enumerated()), id: \.offset) { _, r in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text([r.text, r.level.map { $0 + "风险" }].compactMap { $0 }.joined(separator: " · ")).font(.caption.weight(.semibold))
+                        if let why = r.why, !why.isEmpty, why != r.text {
+                            Text(why).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .card(radius: 12)
+            .padding(.vertical, 5)
+            .textSelection(.enabled)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     var filtered: [NGEvent] {
-        if filter == "all" { return model.events }
         let keep: Set<String> = ["trigger", "release", "release_refused", "rollback", "recover", "rules_restored",
                                  "config", "dns_relaxed", "exempt", "isolate", "unisolate", "cleanup", "anthropic_moved"]
-        return model.events.filter { keep.contains($0.type ?? "") }
+        let selected = filter == "all" ? model.events : model.events.filter { keep.contains($0.type ?? "") }
+        let word = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !word.isEmpty else { return selected }
+        return selected.filter { event in
+            let fields = [event.summary, event.type, eventNames[event.type ?? ""], event.severity, fmtTime(event.ts)]
+            let reasons = (event.reasons ?? []).flatMap { [$0.text, $0.why] }
+            return (fields + reasons).contains { $0?.localizedCaseInsensitiveContains(word) == true }
+        }
     }
 
     func color(_ s: String?) -> Color {
@@ -1088,11 +1540,10 @@ struct SettingsGroup<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.headline).padding(.leading, 4)
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.leading, 4)
             VStack(alignment: .leading, spacing: 0) { content }
-                .padding(.horizontal, 14).padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 10).fill(panelFill))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(panelStroke, lineWidth: 0.5))
+                .padding(.horizontal, 16).padding(.vertical, 4)
+                .card()
         }
     }
 }
@@ -1121,10 +1572,101 @@ struct SettingRow<Control: View>: View {
     }
 }
 
-struct MaintenanceView: View {
+struct WhitelistView: View {
     @ObservedObject var model: Model
     @State private var newIP = ""
-    @State private var verifyOutput = ""
+
+    private var entry: String { newIP.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        let status = model.status
+        let current = model.overall == .stale ? nil : status?.observations
+        let list = status?.whitelist ?? []
+        let common = current?.egress == current?.claude_egress ? current?.egress : nil
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Panel {
+                    SectionHeading(title: "添加节点出口", icon: "plus.circle")
+                    Text("填入已确认属于代理节点的出口 IP 或 CIDR 网段。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("节点出口 IP 或网段", text: $newIP)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit(add)
+                        Button("添加", action: add)
+                            .buttonStyle(InkButtonStyle())
+                            .disabled(entry.isEmpty)
+                    }.padding(.top, 5)
+                    HStack {
+                        if let common {
+                            Button("填入当前出口") { newIP = common }
+                                .help("普通流量和 claude.ai 均检测到 \(common)")
+                        }
+                        Spacer(minLength: 0)
+                        Button("从 ClaudeGuard 导入") { model.admin(["whitelist", "import-claudeguard"]) }
+                    }.padding(.top, 3)
+                }
+
+                Panel {
+                    HStack {
+                        SectionHeading(title: "已保存的出口", icon: "list.bullet")
+                        Spacer()
+                        Text("\(list.count) 项").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if list.isEmpty {
+                        Text(status == nil ? "暂时无法读取白名单。" : "白名单为空。开启断网保护和解除锁定前，需要至少一个出口。")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .padding(.vertical, 10)
+                    }
+                    ForEach(list, id: \.self) { address in
+                        Divider()
+                        let inUse = address == current?.egress || address == current?.claude_egress
+                        HStack(alignment: .center, spacing: 12) {
+                            IconBadge(symbol: address.contains("/") ? "square.grid.3x3" : "globe",
+                                      color: inUse ? .green : NGStyle.orange, size: 30)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(address).font(.system(.body, design: .monospaced).weight(.medium)).textSelection(.enabled)
+                                Text(inUse ? "正在使用 · " + matchLabel(address, current) : (address.contains("/") ? "网段" : "单个出口"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if inUse { Chip(text: "当前出口", tone: .ok) }
+                            Spacer(minLength: 0)
+                            Button { copyText(address) } label: { Image(systemName: "doc.on.doc") }
+                                .buttonStyle(.borderless).help("复制 \(address)")
+                                .accessibilityLabel("复制 \(address)")
+                            Button("删除…") {
+                                if confirm("从白名单删除 \(address)？", "如果当前使用这个出口，删除后 NetGuard 会触发保护。断网保护开启时不能删除最后一项。") {
+                                    model.admin(["whitelist", "remove", address])
+                                }
+                            }
+                        }.padding(.vertical, 4)
+                    }
+                }
+            }
+            .padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 24)
+            .frame(maxWidth: 1080)
+            .frame(maxWidth: .infinity)
+        }
+        .disabled(model.busy)
+    }
+
+    private func matchLabel(_ address: String, _ current: NGObs?) -> String {
+        let matches = [(current?.egress, "普通流量"), (current?.claude_egress, "claude.ai")]
+        return matches.compactMap { $0.0 == address ? $0.1 : nil }.joined(separator: " · ")
+    }
+
+    private func add() {
+        guard !entry.isEmpty, !model.busy else { return }
+        model.admin(["whitelist", "add", entry]) { ok, text in
+            if ok { newIP = "" }
+            showResult(ok, text)
+        }
+    }
+}
+
+struct MaintenanceView: View {
+    @ObservedObject var model: Model
+    @Binding var showWizard: Bool
 
     var body: some View {
         let s = model.status
@@ -1134,6 +1676,13 @@ struct MaintenanceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SettingsGroup(title: "保护设置") {
+                    let enabled = s?.wantedKillswitch == true
+                    SettingRow(title: "断网保护", detail: enabled ? (s?.killswitchComplete == true ? "规则完整" : "规则不完整") : "未开启") {
+                        Button(enabled ? "关闭…" : "开启…") { model.changeKillswitch(!enabled) }
+                    }
+                    SettingRow(title: "真实 IP 模式", detail: s?.realip == true ? "Claude 已隔离" : "临时用真实 IP 联网前，先隔离 Claude。") {
+                        Button(s?.realip == true ? "退出…" : "打开向导…") { showWizard = true }
+                    }
                     SettingRow(title: "代理断开时",
                                detail: direct ? "浏览器等程序用真实 IP 上网；Claude 立即隔离，Anthropic 网段和 Claude 的其他 \(plain(s?.directBlock)) 个地址只能经代理访问；代理恢复且检查通过后自动解除。" : "整台电脑只剩局域网可用，任何程序都不会用真实 IP 联网。") {
                         Picker("", selection: Binding(get: { direct ? "direct" : "block" }, set: { setProxyDown($0) })) {
@@ -1166,60 +1715,11 @@ struct MaintenanceView: View {
                     }
                 }
 
-                SettingsGroup(title: "出口白名单") {
-                    let wl = s?.whitelist ?? []
-                    if wl.isEmpty {
-                        Text("白名单为空：断网保护和解除锁定都会被拒绝。").foregroundStyle(.orange).padding(.vertical, 10)
-                        Divider()
-                    }
-                    ForEach(wl, id: \.self) { ip in
-                        VStack(spacing: 0) {
-                            HStack {
-                                Text(ip).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                                Spacer()
-                                Button("删除") {
-                                    if confirm("从白名单删除 \(ip)？", "删除后，出口为该 IP 时会被判定为不在白名单。断网保护开启时不能删除最后一个。") {
-                                        model.admin(["whitelist", "remove", ip])
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 8)
-                            Divider()
-                        }
-                    }
-                    HStack {
-                        TextField("节点出口 IP 或网段", text: $newIP).textFieldStyle(.roundedBorder).frame(width: 220)
-                        Button("添加") {
-                            model.admin(["whitelist", "add", newIP.trimmingCharacters(in: .whitespaces)]) { ok, text in
-                                if ok { newIP = "" }
-                                showResult(ok, text)
-                            }
-                        }.disabled(newIP.trimmingCharacters(in: .whitespaces).isEmpty)
-                        Spacer()
-                        Button("从 ClaudeGuard 导入") { model.admin(["whitelist", "import-claudeguard"]) }
-                    }
-                    .padding(.vertical, 10)
-                }
-
                 SettingsGroup(title: "检查") {
-                    SettingRow(title: "完整自检", detail: direct ? "核对出口、规则、DNS、拦截表是否真正生效、ClaudeGuard。" : "核对出口、规则、DNS、直连是否真正被拦、ClaudeGuard。") {
-                        Button("运行") { model.admin(["verify"]) { _, text in verifyOutput = text } }
-                    }
-                    if !verifyOutput.isEmpty {
-                        ScrollView {
-                            Text(verifyOutput).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 220)
-                        .padding(8)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-                        .padding(.bottom, 10)
-                        Divider()
-                    }
                     SettingRow(title: "断线演练", detail: direct ? "只用于“整机断网”模式；直连模式请按验收清单手动验证。" : "自动退出 FlClash 约 45 秒，验证直连被拦并锁定 Claude，再自动恢复（约 1–4 分钟）。", last: true) {
                         Button("运行…") {
                             if confirm("运行断线演练？", "NetGuard 会自己退出 FlClash，断开约 45 秒，验证直连被拦截、锁定 Claude，然后重新打开 FlClash。期间整机只能访问局域网；3 分钟内网络未恢复会自动紧急恢复。请先保存工作、关闭浏览器和 Claude。") {
-                                model.admin(["drill"]) { ok, text in verifyOutput = text; showResult(ok, text) }
+                                model.admin(["drill"])
                             }
                         }
                         .disabled(direct)
@@ -1254,8 +1754,11 @@ struct MaintenanceView: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 24)
+            .frame(maxWidth: 1080)
+            .frame(maxWidth: .infinity)
         }
+        .disabled(model.busy)
     }
 
     func setProxyDown(_ value: String) {
@@ -1271,17 +1774,203 @@ struct MaintenanceView: View {
     }
 }
 
+struct VerificationView: View {
+    let result: VerificationResult
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let lines = result.output.split(whereSeparator: \.isNewline).map(String.init)
+        let passed = lines.filter { $0.hasPrefix("✅") }.count
+        let failed = lines.filter { $0.hasPrefix("❌") }.count
+        let title = result.passed ? "完整自检通过" : (failed > 0 ? "有 \(failed) 项需要处理" : "自检未完成")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: result.passed ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    .font(.title2).foregroundStyle(result.passed ? Color.green : Color.orange)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.title2.weight(.semibold))
+                    if passed > 0 { Text("\(passed) 项通过").foregroundStyle(.secondary) }
+                }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 9) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.callout).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: .infinity)
+            .background(panelFill, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(panelStroke))
+            HStack {
+                Button("复制结果") { copyText(result.output) }
+                    .disabled(result.output.isEmpty)
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 530, height: 430)
+    }
+}
+
 struct WorkbenchView: View {
     @ObservedObject var model: Model
     @State private var showWizard = false
+
     var body: some View {
-        TabView {
-            OverviewView(model: model, showWizard: $showWizard).tabItem { Text("概览") }
-            RecordsView(model: model).tabItem { Text("保护记录") }
-            MaintenanceView(model: model).tabItem { Text("维护") }
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle().fill(hairline).frame(width: 1)
+            VStack(spacing: 0) {
+                header
+                switch model.page {
+                case .overview:
+                    OverviewView(model: model)
+                case .records:
+                    RecordsView(model: model)
+                case .whitelist:
+                    WhitelistView(model: model)
+                case .maintenance:
+                    MaintenanceView(model: model, showWizard: $showWizard)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(pageFill)
         }
-        .frame(minWidth: 760, minHeight: 640)
+        .frame(minWidth: 660, minHeight: 480)
         .sheet(isPresented: $showWizard) { RealIpWizard(model: model, isPresented: $showWizard) }
+        .sheet(item: $model.verification) { VerificationView(result: $0) }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                BrandMark(size: 36)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("NetGuard").font(.system(size: 17, weight: .bold))
+                    (Text("枫叶") + Text("AI").fontWeight(.heavy) + Text(" · 出口守护"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8).padding(.bottom, 18)
+
+            ForEach(WorkbenchPage.allCases) { page in
+                let selected = model.page == page
+                Button { model.page = page } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: page.icon)
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 18).accessibilityHidden(true)
+                        Text(page.rawValue)
+                        Spacer(minLength: 0)
+                        if page == .records, model.status?.guardInfo?.lockdown == true {
+                            Circle().fill(Color.red).frame(width: 7, height: 7)
+                        }
+                    }
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background {
+                        if selected { Capsule().fill(inkFill) }
+                    }
+                    .contentShape(Rectangle())
+                    .foregroundStyle(selected ? inkText : Color.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+
+            Spacer(minLength: 0)
+            statusPill
+            HStack(spacing: 6) {
+                LeafTrio(size: 11)
+                Text("枫叶AI 出品").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if let version = model.status?.version {
+                    Text(version).font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 10).padding(.top, 10)
+        }
+        .padding(.horizontal, 10).padding(.top, 44).padding(.bottom, 16)
+        .frame(width: 196)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(sidebarFill)
+    }
+
+    /// The overall state, always visible whichever page is open.
+    private var statusPill: some View {
+        let color = model.overall.swiftColor
+        return HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 8, height: 8)
+                .shadow(color: color.opacity(0.7), radius: 3)
+            Text(model.overall.word).font(.caption.weight(.semibold))
+            Spacer(minLength: 0)
+            Image(systemName: model.overall.symbol).font(.caption).foregroundStyle(color)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Capsule().fill(color.opacity(0.12)))
+        .overlay(Capsule().strokeBorder(color.opacity(0.25)))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var header: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                pageTitle
+                Spacer(minLength: 8)
+                actions
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                pageTitle
+                actions
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 24).padding(.top, 30).padding(.bottom, 14)
+    }
+
+    private var pageTitle: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(model.page.rawValue)
+                .font(.system(size: 26, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+            Text(model.page.subtitle).font(.callout).foregroundStyle(.secondary)
+        }
+        .fixedSize()
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if model.busy {
+                ProgressView().controlSize(.small).accessibilityLabel("操作进行中")
+            }
+            Button { model.refreshStatus() } label: {
+                Label("刷新状态", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+            }
+            .buttonStyle(PillButtonStyle())
+            .help("刷新状态")
+            .keyboardShortcut("r")
+
+            Button("完整自检…") { model.verify() }
+                .buttonStyle(PillButtonStyle())
+                .disabled(model.busy)
+            if model.status?.guardInfo?.lockdown == true {
+                Button("解除锁定") { model.releaseWithoutPassword() }
+                    .buttonStyle(InkButtonStyle())
+                    .disabled(model.busy)
+                    .help("重新检查出口、代理和保护规则后解除锁定")
+            } else if model.overall == .off {
+                Button("开启保护…") { model.changeKillswitch(true) }
+                    .buttonStyle(InkButtonStyle())
+                    .disabled(model.busy)
+            }
+        }
+        .fixedSize()
     }
 }
 
@@ -1316,40 +2005,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.reload()
         menu.removeAllItems()
         let s = model.status
-        let head = NSMenuItem(title: model.headline, action: nil, keyEquivalent: "")
-        head.isEnabled = false
+        let head = NSMenuItem(title: model.summaryTitle, action: nil, keyEquivalent: "")
+        head.image = NSImage(systemSymbolName: model.overall.symbol, accessibilityDescription: nil)
         menu.addItem(head)
-        let o = s?.observations
-        for line in [
-            "出口：\(o?.egress ?? "未取得")\(o?.egress_ok == true ? " ✓" : " ✗")   claude.ai：\(o?.claude_egress ?? "未取得")\(o?.claude_egress_ok == true ? " ✓" : " ✗")",
-            "内核：\(o?.core?.running == true ? (o?.core?.privileged == true ? "已授权" : "未授权") : "未运行")   TUN：\(o?.tun ?? "未连接")   模式：\(modeName(o?.flclash?.mode))",
-        ] {
-            let i = NSMenuItem(title: line, action: nil, keyEquivalent: "")
-            i.isEnabled = false
-            menu.addItem(i)
+        if model.overall == .stale {
+            menu.addItem(withTitle: model.headline, action: nil, keyEquivalent: "")
+        } else if let o = s?.observations {
+            if o.proxy_down_direct == true {
+                menu.addItem(withTitle: "其他程序可直连；Claude 已隔离", action: nil, keyEquivalent: "")
+            } else {
+                for (title, ip, allowed) in [
+                    ("普通流量", o.egress, o.egress_ok), ("claude.ai", o.claude_egress, o.claude_egress_ok)
+                ] {
+                    let state = ip == nil ? "待验证" : (allowed == true ? "已放行" : "未放行")
+                    menu.addItem(withTitle: "\(title)   \(ip ?? "未取得") · \(state)", action: nil, keyEquivalent: "")
+                }
+            }
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "打开工作台…", action: #selector(openWorkbench), keyEquivalent: "w").target = self
-        if s?.wantedKillswitch == true {
-            menu.addItem(withTitle: "关闭断网保护…", action: #selector(disableKillswitch), keyEquivalent: "").target = self
-        } else {
-            menu.addItem(withTitle: "开启断网保护…", action: #selector(enableKillswitch), keyEquivalent: "").target = self
-        }
+        addMenuItem("打开工作台…", action: #selector(openOverview), key: "w", to: menu)
         if s?.guardInfo?.lockdown == true {
-            menu.addItem(withTitle: "解除锁定…", action: #selector(releaseLockdown), keyEquivalent: "").target = self
+            addMenuItem("解除锁定…", action: #selector(releaseLockdown), to: menu)
         }
-        menu.addItem(withTitle: "刷新状态", action: #selector(refreshNow), keyEquivalent: "r").target = self
+        addMenuItem("完整自检…", action: #selector(verifyNow), to: menu)
+        addMenuItem("出口白名单…", action: #selector(openWhitelist), to: menu)
+        addMenuItem("保护记录…", action: #selector(openRecords), to: menu)
+        addMenuItem("刷新状态", action: #selector(refreshNow), key: "r", to: menu)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "紧急恢复（移除断网规则）…", action: #selector(recoverNow), keyEquivalent: "").target = self
+
+        let operations = NSMenu()
+        if s?.wantedKillswitch == true {
+            addMenuItem("关闭断网保护…", action: #selector(disableKillswitch), to: operations)
+        } else {
+            addMenuItem("开启断网保护…", action: #selector(enableKillswitch), to: operations)
+        }
+        addMenuItem("紧急恢复（移除断网规则）…", action: #selector(recoverNow), to: operations)
+        let group = NSMenuItem(title: "保护操作", action: nil, keyEquivalent: "")
+        group.submenu = operations
+        menu.addItem(group)
         menu.addItem(withTitle: "退出菜单栏图标", action: #selector(quitApp), keyEquivalent: "q").target = self
     }
 
-    @objc func openWorkbench() {
+    private func addMenuItem(_ title: String, action: Selector, key: String = "", to menu: NSMenu) {
+        menu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+    }
+
+    @objc func openOverview() { show(.overview) }
+    @objc func openWhitelist() { show(.whitelist) }
+    @objc func openRecords() { show(.records) }
+
+    private func show(_ page: WorkbenchPage) {
+        model.page = page
+        openWorkbench()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        openWorkbench()
+        return true
+    }
+
+    func openWorkbench() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 760),
-                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                             backing: .buffered, defer: false)
             w.title = "NetGuard 工作台"
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            w.isMovableByWindowBackground = true
             w.isReleasedWhenClosed = false
+            w.contentMinSize = NSSize(width: 660, height: 480)
             w.contentView = NSHostingView(rootView: WorkbenchView(model: model))
             w.center()
             window = w
@@ -1358,16 +2083,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    @objc func enableKillswitch() {
-        if confirm("开启断网保护？", "会先预检，加载规则后自检；任一失败会自动恢复，不会让你断网。建议先关闭浏览器和 Claude。") {
-            model.admin(["enable"])
-        }
+    @objc func verifyNow() {
+        openWorkbench()
+        model.verify()
     }
-    @objc func disableKillswitch() {
-        if confirm("关闭断网保护？", "关闭后代理一旦断开，流量可能经真实 IP 发出；同时会解除锁定与隔离（不做检查）。") {
-            model.admin(["disable"])
-        }
-    }
+    @objc func enableKillswitch() { model.changeKillswitch(true) }
+    @objc func disableKillswitch() { model.changeKillswitch(false) }
     @objc func releaseLockdown() { model.releaseWithoutPassword() }
     @objc func refreshNow() { model.refreshStatus() }
     @objc func recoverNow() {

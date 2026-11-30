@@ -413,6 +413,10 @@ class Service:
         return True
 
     # ------------------------------------------------------------------ observation
+    @staticmethod
+    def because(why):
+        return "（%s）" % why if why else ""
+
     def observe(self, state, integ=None, require=False):
         f = []
         obs = {"checked_at": int(self.clock())}
@@ -439,15 +443,19 @@ class Service:
             ip = self.probes.egress(cfg["check_url"])
             obs["egress"] = ip
             obs["egress_ok"] = config.ip_in_whitelist(ip, wl)
+            why = self.probes.why.get("egress") if not ip else None
+            obs["egress_why"] = why
             if require and not ip:
-                f.append(events.finding("egress", "普通出口未取得，保持锁定"))
+                f.append(events.finding("egress", "普通出口未取得%s，保持锁定" % self.because(why)))
             if ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
             cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=bool(state.get("claude_block")))
             obs["claude_egress"] = cip
             obs["claude_egress_ok"] = config.ip_in_whitelist(cip, wl)
+            cwhy = self.probes.why.get("claude") if not cip else None
+            obs["claude_egress_why"] = cwhy
             if require and not cip:
-                f.append(events.finding("egress_claude", "claude.ai 出口未取得，保持锁定"))
+                f.append(events.finding("egress_claude", "claude.ai 出口未取得%s，保持锁定" % self.because(cwhy)))
             if cip and wl and not obs["claude_egress_ok"]:
                 f.append(events.finding("egress_claude", "claude.ai 出口 %s 不在白名单" % cip))
         cores = self.probes.find_core()

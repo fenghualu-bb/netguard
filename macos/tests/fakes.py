@@ -145,6 +145,7 @@ class FakeProbes:
         self.cfg = cfg
         self.egress_ip = "203.0.113.10"
         self.claude_ip = "203.0.113.10"
+        self.why = {}
         self.cores = [{"pid": 50, "uid": 0, "gid": 20, "comm": "/Applications/FlClash.app/Contents/MacOS/FlClashCore",
                        "privileged": True}]
         self.tun = "utun5"

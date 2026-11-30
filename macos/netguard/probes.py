@@ -86,10 +86,26 @@ def parse_etime(text):
     return days * 86400 + h * 3600 + m * 60 + s
 
 
+# curl exit codes -> why an exit could not be read. Only the code is used: curl's own
+# error text can contain a proxy URL with credentials, so it is never shown or logged.
+CURL_REASONS = {
+    5: "代理地址无法解析", 6: "域名无法解析", 7: "连接被拒绝", 28: "超时", 35: "TLS 握手失败",
+    52: "对方没有返回内容", 56: "连接被中途断开", 97: "代理握手失败",
+}
+
+
+def curl_reason(result):
+    """Plain-language reason a trace request failed (None = it succeeded)."""
+    if result.returncode == 0:
+        return None if parse_trace(result.stdout) else "返回的不是检测页（可能被网站拦截）"
+    return CURL_REASONS.get(result.returncode, "请求失败（curl %s）" % result.returncode)
+
+
 class Probes:
     def __init__(self, cfg, runner=util.run):
         self.cfg = cfg
         self.runner = runner
+        self.why = {}  # "egress" / "claude" -> reason of the last failed read, absent when it worked
 
     # ---- processes ----
     def processes(self):
@@ -181,7 +197,14 @@ class Probes:
     def egress(self, url, max_time=8):
         result = self.runner([paths.CURL, "-s", "--noproxy", "*", "--max-time", str(max_time), url],
                              timeout=max_time + 4)
+        self._note("claude" if "claude" in url else "egress", curl_reason(result))
         return parse_trace(result.stdout) if result.returncode == 0 else None
+
+    def _note(self, kind, reason):
+        if reason:
+            self.why[kind] = reason
+        else:
+            self.why.pop(kind, None)
 
     def isolated_proxy(self):
         proxies = self.isolated_proxies()
@@ -260,12 +283,18 @@ class Probes:
         """
         if not isolated:
             return self.egress(url, max_time=max_time)
-        for proxy in self.isolated_proxies()[:4]:  # e.g. the mixed port and the controller port
+        proxies = self.isolated_proxies()[:4]  # e.g. the mixed port and the controller port
+        reasons = []
+        for proxy in proxies:
             result = self.runner([paths.CURL, "-q", "-s", "--socks5-hostname", proxy,
                                   "--noproxy", "", "--max-time", str(max_time), url], timeout=max_time + 4)
             ip = parse_trace(result.stdout) if result.returncode == 0 else None
             if ip:
+                self._note("claude", None)
                 return ip
+            reasons.append(curl_reason(result))
+        self._note("claude", "经 FlClash 本机代理：" + "、".join(dict.fromkeys(reasons)) if reasons
+                   else "找不到已授权的 FlClash 本机代理端口")
         return None
 
     def direct_bypass(self, interface, target):

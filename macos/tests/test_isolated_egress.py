@@ -203,3 +203,46 @@ class CorePortDiscoveryTests(unittest.TestCase):
         self.assertEqual(tried, ['127.0.0.1:7890'])  # sorted: 7890 before 9090; LAN address ignored
         self.assertFalse(any('192.168.1.5' in ' '.join(c) for c in self.calls if c[0] == paths.CURL))
 
+
+
+class EgressReasonTests(unittest.TestCase):
+    def probes(self, *results):
+        queue = list(results)
+        p = Probes(config.validate({}), runner=lambda *a, **k: queue.pop(0))
+        return p
+
+    def test_curl_codes_become_plain_reasons_without_curl_text(self):
+        from types import SimpleNamespace as R
+        p = self.probes(R(returncode=56, stdout="", stderr="proxy http://user:secret@host failed"))
+        self.assertIsNone(p.egress("https://www.cloudflare.com/cdn-cgi/trace"))
+        self.assertEqual(p.why, {"egress": "连接被中途断开"})
+        self.assertNotIn("secret", str(p.why))
+
+    def test_blocked_page_and_recovery(self):
+        from types import SimpleNamespace as R
+        p = self.probes(R(returncode=0, stdout="<html>Access denied</html>", stderr=""),
+                        R(returncode=0, stdout="ip=203.0.113.9\n", stderr=""))
+        url = "https://claude.ai/cdn-cgi/trace"
+        self.assertIsNone(p.egress(url))
+        self.assertIn("拦截", p.why["claude"])
+        self.assertEqual(p.egress(url), "203.0.113.9")
+        self.assertEqual(p.why, {})
+
+    def test_isolated_check_names_the_proxy_failure(self):
+        from types import SimpleNamespace as R
+        p = self.probes(R(returncode=28, stdout="", stderr=""), R(returncode=28, stdout="", stderr=""))
+        p.isolated_proxies = lambda: ["127.0.0.1:7890", "127.0.0.1:7891"]
+        self.assertIsNone(p.claude_egress("https://claude.ai/cdn-cgi/trace", isolated=True))
+        self.assertEqual(p.why["claude"], "经 FlClash 本机代理：超时")
+        p.isolated_proxies = lambda: []
+        p.claude_egress("https://claude.ai/cdn-cgi/trace", isolated=True)
+        self.assertIn("找不到", p.why["claude"])
+
+    def test_release_refusal_carries_the_reason(self):
+        from fakes import make_service
+        svc, pf, pr, clock, kills, _ = make_service(self)
+        pr.claude_ip = None
+        pr.why = {"claude": "连接被中途断开"}
+        findings, obs = svc.observe(svc.read_state(), require=True)
+        self.assertEqual(obs["claude_egress_why"], "连接被中途断开")
+        self.assertIn("claude.ai 出口未取得（连接被中途断开），保持锁定", [x["text"] for x in findings])
