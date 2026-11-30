@@ -153,6 +153,29 @@ fi
 say "安装紧急恢复入口：$RECOVER_CMD"
 install -o root -g wheel -m 755 "$SRC/scripts/recover.command" "$RECOVER_CMD"
 
+# bootout returns before the old agent is gone; a bootstrap issued meanwhile fails ("Input/output
+# error"). Wait for it to leave, retry, then confirm the menu app is really running.
+start_menu_agent() {
+    local target="gui/$USER_UID/$AGENT_LABEL" i
+    launchctl bootout "$target" 2>/dev/null || true
+    for i in $(seq 1 50); do
+        launchctl print "$target" >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    for i in 1 2 3 4 5; do
+        if launchctl bootstrap "gui/$USER_UID" "$AGENT" 2>/dev/null; then break; fi
+        if launchctl print "$target" >/dev/null 2>&1; then
+            launchctl kickstart -k "$target" 2>/dev/null && break
+        fi
+        sleep 1
+    done
+    for i in $(seq 1 30); do
+        launchctl print "$target" 2>/dev/null | grep -q "state = running" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
 if [ "$BUILD_APP" -eq 1 ]; then
     say "在本机编译菜单栏/工作台 NetGuard.app（本地编译无需签名，Gatekeeper 不拦截）"
     BUILD="$(mktemp -d /tmp/netguard-build.XXXXXX)"
@@ -163,6 +186,7 @@ if [ "$BUILD_APP" -eq 1 ]; then
         install -d -o root -g wheel -m 755 "$APP" "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
         install -o root -g wheel -m 755 "$BUILD/NetGuard" "$APP/Contents/MacOS/NetGuard"
         install -o root -g wheel -m 644 "$SRC/app/Info.plist" "$APP/Contents/Info.plist"
+        install -o root -g wheel -m 644 "$SRC/app/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
         # Hardened runtime: DYLD_INSERT_LIBRARIES cannot load foreign code into the app. The local
         # release interface (netguard-control) accepts requests only from this signed app.
         codesign --force --options runtime --sign - "$APP" >/dev/null 2>&1 || \
@@ -171,9 +195,7 @@ if [ "$BUILD_APP" -eq 1 ]; then
         install -d -o "$USER_NAME" -m 755 "$USER_HOME/Library/LaunchAgents"
         install -o "$USER_NAME" -m 644 "$SRC/launchd/$AGENT_LABEL.plist" "$AGENT"
         if [ "$CI_MODE" -eq 0 ]; then
-            launchctl bootout "gui/$USER_UID/$AGENT_LABEL" 2>/dev/null || true
-            launchctl bootstrap "gui/$USER_UID" "$AGENT" 2>/dev/null || \
-                warn "菜单栏程序未能自动启动；可以在“应用程序”里打开 NetGuard。"
+            start_menu_agent || warn "菜单栏程序未能自动启动；可以在“应用程序”里打开 NetGuard（下次登录也会自动启动）。"
         fi
         rm -rf "$BUILD"
     else

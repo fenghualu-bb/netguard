@@ -683,9 +683,19 @@ struct MapleLeaf: Shape {
                 .concatenating(CGAffineTransform(translationX: 50, y: 62)).concatenating(place)
             path.addPath(petal.applying(t))
         }
-        path.addEllipse(in: CGRect(x: 34, y: 46, width: 32, height: 32).applying(place))
-        path.addRoundedRect(in: CGRect(x: 47.5, y: 73.5, width: 5, height: 25).applying(place),
-                            cornerSize: CGSize(width: 2.5 * k, height: 2.5 * k))
+        // The centre and the stem are drawn in the petals' direction: with the default non-zero
+        // fill, a sub-path wound the other way would punch holes where the pieces overlap.
+        var centre = Path()
+        centre.addArc(center: CGPoint(x: 50, y: 62), radius: 16, startAngle: .degrees(90), endAngle: .degrees(-270),
+                      clockwise: true)
+        path.addPath(centre.applying(place))
+        var stem = Path()
+        stem.move(to: CGPoint(x: 47.5, y: 70))
+        stem.addLine(to: CGPoint(x: 47.5, y: 96))
+        stem.addArc(center: CGPoint(x: 50, y: 96), radius: 2.5, startAngle: .degrees(180), endAngle: .degrees(0), clockwise: true)
+        stem.addLine(to: CGPoint(x: 52.5, y: 70))
+        stem.closeSubpath()
+        path.addPath(stem.applying(place))
         return path
     }
 }
@@ -991,6 +1001,39 @@ struct HeroCard: View {
     }
 }
 
+/// The protection chain shown in the workbench and in the menu; same rules as the overview's details.
+func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
+    let o = s?.observations
+    let cg = o?.claudeguard
+    let proxyOff = o?.proxy_down_direct == true
+    let modeOK = s?.requireGlobalMode != true || !["rule", "direct"].contains(o?.flclash?.mode ?? "")
+    let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun && modeOK
+    let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
+    let cgOK = cg?.fresh == true && cg?.protection_enabled != false && cg?.helper_loaded == true
+        && cg?.cli_hooked != false && cg?.app_path_ok != false && cg?.cli_path_ok != false
+    let exitOK = o?.egress_ok == true && o?.claude_egress_ok == true
+    let lockdown = s?.guardInfo?.lockdown == true
+    let isolated = s?.claudeBlock == true
+    return [
+        ChainNode(symbol: "laptopcomputer", title: "本机", detail: "所有流量", tone: .ok),
+        ChainNode(symbol: "point.3.connected.trianglepath.dotted", title: "FlClash",
+                  detail: proxyOff ? "代理已断开" : (proxyOK ? "TUN \(o?.tun ?? "") · \(modeName(o?.flclash?.mode))" : "链路未就绪"),
+                  tone: proxyOff ? .warn : (proxyOK ? .ok : .bad)),
+        ChainNode(symbol: "lock.shield", title: "断网保护",
+                  detail: rulesOK ? "\(plain(s?.integrity?.rule_count)) 条规则完整" : (s?.wantedKillswitch == true ? "规则不完整" : "未开启"),
+                  tone: rulesOK ? .ok : (s?.wantedKillswitch == true ? .bad : .warn)),
+        ChainNode(symbol: "globe", title: "出口 IP",
+                  detail: proxyOff ? "暂停检测" : (o?.egress ?? (o?.egress_why ?? "未取得")),
+                  tone: proxyOff ? .neutral : (o?.egress == nil || o?.claude_egress == nil ? .warn : (exitOK ? .ok : .bad))),
+        ChainNode(symbol: "checkmark.seal", title: "ClaudeGuard",
+                  detail: s?.requireClaudeguard == false ? "未要求" : (cgOK ? cgStateName(cg?.state) : "有异常"),
+                  tone: s?.requireClaudeguard == false ? .neutral : (cgOK ? .ok : .warn)),
+        ChainNode(symbol: "sparkle", title: "Claude",
+                  detail: lockdown ? "已锁定" : (isolated ? "已隔离" : "可以使用"),
+                  tone: lockdown ? .bad : (isolated ? .warn : (overall == .ok ? .ok : .warn))),
+    ]
+}
+
 struct ChainNode {
     let symbol: String
     let title: String
@@ -1201,7 +1244,7 @@ struct OverviewView: View {
                             Spacer()
                             Text("任一环节异常，Claude 都会被隔离").font(.caption).foregroundStyle(.secondary)
                         }
-                        ChainView(nodes: chain(s, proxyOff: proxyOff, proxyOK: proxyOK && modeOK, rulesOK: rulesOK, cgOK: cgOK))
+                        ChainView(nodes: chainNodes(s, overall: model.overall))
                     }
                     .padding(18)
                     .card()
@@ -1288,31 +1331,6 @@ struct OverviewView: View {
             .frame(maxWidth: 1080)
             .frame(maxWidth: .infinity)
         }
-    }
-
-    private func chain(_ s: NGStatus?, proxyOff: Bool, proxyOK: Bool, rulesOK: Bool, cgOK: Bool) -> [ChainNode] {
-        let o = s?.observations
-        let exitOK = o?.egress_ok == true && o?.claude_egress_ok == true
-        let lockdown = s?.guardInfo?.lockdown == true
-        let isolated = s?.claudeBlock == true
-        return [
-            ChainNode(symbol: "laptopcomputer", title: "本机", detail: "所有流量", tone: .ok),
-            ChainNode(symbol: "point.3.connected.trianglepath.dotted", title: "FlClash",
-                      detail: proxyOff ? "代理已断开" : (proxyOK ? "TUN \(o?.tun ?? "") · \(modeName(o?.flclash?.mode))" : "链路未就绪"),
-                      tone: proxyOff ? .warn : (proxyOK ? .ok : .bad)),
-            ChainNode(symbol: "lock.shield", title: "断网保护",
-                      detail: rulesOK ? "\(plain(s?.integrity?.rule_count)) 条规则完整" : (s?.wantedKillswitch == true ? "规则不完整" : "未开启"),
-                      tone: rulesOK ? .ok : (s?.wantedKillswitch == true ? .bad : .warn)),
-            ChainNode(symbol: "globe", title: "出口 IP",
-                      detail: proxyOff ? "暂停检测" : (o?.egress ?? (o?.egress_why ?? "未取得")),
-                      tone: proxyOff ? .neutral : (o?.egress == nil || o?.claude_egress == nil ? .warn : (exitOK ? .ok : .bad))),
-            ChainNode(symbol: "checkmark.seal", title: "ClaudeGuard",
-                      detail: s?.requireClaudeguard == false ? "未要求" : (cgOK ? cgStateName(o?.claudeguard?.state) : "有异常"),
-                      tone: s?.requireClaudeguard == false ? .neutral : (cgOK ? .ok : .warn)),
-            ChainNode(symbol: "sparkle", title: "Claude",
-                      detail: lockdown ? "已锁定" : (isolated ? "已隔离" : "可以使用"),
-                      tone: lockdown ? .bad : (isolated ? .warn : (model.overall == .ok ? .ok : .warn))),
-        ]
     }
 
     /// Only what needs the user's eyes; empty when everything is fine.
@@ -1974,6 +1992,91 @@ struct WorkbenchView: View {
     }
 }
 
+// MARK: Menu bar
+
+/// The card at the top of the menu bar dropdown.
+struct MenuHeader: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let color = model.overall.swiftColor
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        VStack(alignment: .leading, spacing: 11) {
+            titleRow(color)
+            detail
+            if model.overall != .stale { chainBar }
+        }
+        .padding(14)
+        .frame(width: 292, alignment: .leading)
+        .background(shape.fill(color.opacity(0.10)))
+        .overlay(shape.strokeBorder(color.opacity(0.22)))
+        .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 4)
+    }
+
+    private func titleRow(_ color: Color) -> some View {
+        HStack(spacing: 11) {
+            ZStack {
+                Circle().fill(LinearGradient(colors: [color, color.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+                Image(systemName: model.overall.symbol).font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
+            }
+            .frame(width: 38, height: 38)
+            .shadow(color: color.opacity(0.4), radius: 5, y: 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.overall.word).font(.caption2.weight(.heavy)).tracking(1.5).foregroundStyle(color)
+                Text(model.summaryTitle).font(.system(size: 14, weight: .bold)).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            BrandMark(size: 22)
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        let o = model.status?.observations
+        if model.overall == .stale {
+            Text(model.headline).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else if o?.proxy_down_direct == true {
+            Text("代理已断开：其他程序可直连，Claude 已隔离").font(.caption).foregroundStyle(.secondary)
+        } else {
+            VStack(spacing: 5) {
+                exitLine("普通流量", o?.egress, o?.egress_ok, o?.egress_why)
+                exitLine("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why)
+            }
+        }
+    }
+
+    private var nodes: [ChainNode] { chainNodes(model.status, overall: model.overall) }
+
+    private var chainSummary: String {
+        let all = nodes
+        let bad = all.filter { $0.tone != .ok }.map { $0.title }
+        let head = "防护链路 \(all.count - bad.count)/\(all.count) 正常"
+        return bad.isEmpty ? head : head + " · " + bad.joined(separator: "、") + " 需关注"
+    }
+
+    private var chainBar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 3) {
+                ForEach(Array(nodes.enumerated()), id: \.offset) { _, n in
+                    Capsule().fill(n.tone.color).frame(height: 5).help(n.title + "：" + n.detail)
+                }
+            }
+            Text(chainSummary).font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private func exitLine(_ title: String, _ ip: String?, _ ok: Bool?, _ why: String?) -> some View {
+        let t: Tone = ip == nil ? .warn : tone(ok)
+        return HStack(spacing: 6) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 6)
+            Text(ip ?? (why ?? "未取得")).font(.system(.caption, design: ip == nil ? .default : .monospaced).weight(.semibold))
+                .lineLimit(1)
+            Image(systemName: t.symbol).font(.caption).foregroundStyle(t.color)
+        }
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -2005,49 +2108,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.reload()
         menu.removeAllItems()
         let s = model.status
-        let head = NSMenuItem(title: model.summaryTitle, action: nil, keyEquivalent: "")
-        head.image = NSImage(systemSymbolName: model.overall.symbol, accessibilityDescription: nil)
-        menu.addItem(head)
-        if model.overall == .stale {
-            menu.addItem(withTitle: model.headline, action: nil, keyEquivalent: "")
-        } else if let o = s?.observations {
-            if o.proxy_down_direct == true {
-                menu.addItem(withTitle: "其他程序可直连；Claude 已隔离", action: nil, keyEquivalent: "")
-            } else {
-                for (title, ip, allowed) in [
-                    ("普通流量", o.egress, o.egress_ok), ("claude.ai", o.claude_egress, o.claude_egress_ok)
-                ] {
-                    let state = ip == nil ? "待验证" : (allowed == true ? "已放行" : "未放行")
-                    menu.addItem(withTitle: "\(title)   \(ip ?? "未取得") · \(state)", action: nil, keyEquivalent: "")
-                }
-            }
-        }
+        let header = NSMenuItem()
+        let host = NSHostingView(rootView: MenuHeader(model: model))
+        host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        header.view = host
+        menu.addItem(header)
         menu.addItem(.separator())
-        addMenuItem("打开工作台…", action: #selector(openOverview), key: "w", to: menu)
+        addMenuItem("打开工作台…", symbol: "macwindow", action: #selector(openOverview), key: "w", to: menu)
         if s?.guardInfo?.lockdown == true {
-            addMenuItem("解除锁定…", action: #selector(releaseLockdown), to: menu)
+            addMenuItem("解除锁定…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
-        addMenuItem("完整自检…", action: #selector(verifyNow), to: menu)
-        addMenuItem("出口白名单…", action: #selector(openWhitelist), to: menu)
-        addMenuItem("保护记录…", action: #selector(openRecords), to: menu)
-        addMenuItem("刷新状态", action: #selector(refreshNow), key: "r", to: menu)
+        addMenuItem("完整自检…", symbol: "checklist", action: #selector(verifyNow), to: menu)
+        addMenuItem("出口白名单…", symbol: "list.bullet", action: #selector(openWhitelist), to: menu)
+        addMenuItem("保护记录…", symbol: "list.bullet.rectangle", action: #selector(openRecords), to: menu)
+        addMenuItem("刷新状态", symbol: "arrow.clockwise", action: #selector(refreshNow), key: "r", to: menu)
         menu.addItem(.separator())
 
         let operations = NSMenu()
         if s?.wantedKillswitch == true {
-            addMenuItem("关闭断网保护…", action: #selector(disableKillswitch), to: operations)
+            addMenuItem("关闭断网保护…", symbol: "shield.slash", action: #selector(disableKillswitch), to: operations)
         } else {
-            addMenuItem("开启断网保护…", action: #selector(enableKillswitch), to: operations)
+            addMenuItem("开启断网保护…", symbol: "lock.shield", action: #selector(enableKillswitch), to: operations)
         }
-        addMenuItem("紧急恢复（移除断网规则）…", action: #selector(recoverNow), to: operations)
+        addMenuItem("紧急恢复（移除断网规则）…", symbol: "cross.case", action: #selector(recoverNow), to: operations)
         let group = NSMenuItem(title: "保护操作", action: nil, keyEquivalent: "")
+        group.image = NSImage(systemSymbolName: "shield.lefthalf.filled", accessibilityDescription: nil)
         group.submenu = operations
         menu.addItem(group)
-        menu.addItem(withTitle: "退出菜单栏图标", action: #selector(quitApp), keyEquivalent: "q").target = self
+        addMenuItem("退出菜单栏图标", symbol: "power", action: #selector(quitApp), key: "q", to: menu)
+        menu.addItem(.separator())
+        let sign = NSMenuItem(title: "枫叶AI · NetGuard \(s?.version ?? "")", action: nil, keyEquivalent: "")
+        sign.isEnabled = false
+        menu.addItem(sign)
     }
 
-    private func addMenuItem(_ title: String, action: Selector, key: String = "", to menu: NSMenu) {
-        menu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+    private func addMenuItem(_ title: String, symbol: String, action: Selector, key: String = "", to menu: NSMenu,
+                             tint: NSColor? = nil) {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        item.target = self
+        if var image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            if let tint {
+                image = image.withSymbolConfiguration(.init(paletteColors: [tint])) ?? image
+            }
+            item.image = image
+        }
     }
 
     @objc func openOverview() { show(.overview) }
