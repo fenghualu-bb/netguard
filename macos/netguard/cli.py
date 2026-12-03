@@ -49,7 +49,12 @@ def print_status(status, out=print):
         obs.get("egress"), "✓" if obs.get("egress_ok") else "✗",
         obs.get("claude_egress"), "✓" if obs.get("claude_egress_ok") else "✗"))
     fl = obs.get("flclash") or {}
-    out("  FlClash：界面%s 内核%s   TUN：%s（路由 %s）   模式：%s" % (
+    if obs.get("claude_egress_why"):
+        out("    claude.ai 核验：" + obs["claude_egress_why"])
+    if guard.get("lockdown") and not status.get("wanted_killswitch"):
+        out("    无法解除：断网保护未开启")
+    out("  %s：界面%s 内核%s   TUN：%s（路由 %s）   模式：%s" % (
+        fl.get("client") or ("代理" if fl.get("ambiguous") else "FlClash"),
         "✓" if obs.get("flclash_ui") else "✗",
         ("✓ root 授权" if core.get("privileged") else "✓ 未授权") if core.get("running") else "✗",
         obs.get("tun") or "未连接", obs.get("route") or "?",

@@ -443,10 +443,12 @@ class WatchTests(unittest.TestCase):
             clock.advance(10)
         self.assertFalse(svc.read_guard()["lockdown"])
         self.assertEqual(types().count("grace"), 1)
+        pr.tun = "utun5"  # Never probe claude.ai until the TUN path is available.
         pr.claude_ip = "192.0.2.77"
         svc.tick()
         svc.tick()
         self.assertTrue(svc.read_guard()["lockdown"])
+        self.assertIn("egress_claude", svc.read_guard()["reason_codes"])
 
     def test_no_console_user_is_grace(self):
         svc, pf, pr, clock, kills, _ = self.enabled_service()
