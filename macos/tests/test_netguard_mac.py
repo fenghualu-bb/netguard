@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import unittest
+from unittest import mock
 
 from fakes import HERE, make_service, use_temp_root
 
@@ -1035,6 +1036,83 @@ class WhitelistAndStatusTests(unittest.TestCase):
         self.assertTrue(st["active_killswitch"])
         with open(paths.STATUS, encoding="utf-8") as stream:
             self.assertEqual(json.load(stream)["observations"]["tun"], "utun5")
+
+
+class ClaudeGuardWhitelistSyncTests(unittest.TestCase):
+    address = "203.0.113.10"
+
+    def setup_sync(self):
+        svc, pf, pr, *_ = make_service(self)
+        home = os.path.join(os.path.dirname(paths.CONFIG), "console-user")
+        cfg_path = os.path.join(home, ".config", "claudeguard", "config.json")
+        os.makedirs(os.path.dirname(cfg_path))
+        config.save(svc.cfg)
+        service.util.write_json(cfg_path, {"allowed_ips": [], "protection_enabled": True})
+        pr.user_home = lambda user: home
+        pr.isolated_proxy = lambda: "127.0.0.1:7890"
+        pr.egress = mock.Mock(return_value=self.address)
+        pr.socks_trace = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "ip=%s\n" % self.address, ""))
+        return svc, pf, pr, cfg_path
+
+    def test_sync_runs_the_upstream_cli_as_desktop_user_after_two_pairs(self):
+        svc, pf, pr, _ = self.setup_sync()
+        with mock.patch("netguard.service.util.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+                mock.patch("netguard.service.config.claudeguard_whitelist", return_value=[self.address]):
+            svc.whitelist("sync-claudeguard", self.address, out=lambda *_: None)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:6], ["/usr/bin/sudo", "-n", "-H", "-u", "alice", "--"])
+        self.assertEqual(argv[-2:], ["add-ip", self.address])
+        self.assertEqual(pr.egress.call_count, 2)
+        self.assertEqual(pr.socks_trace.call_count, 2)
+        self.assertEqual(pr.egress.call_args.kwargs["interface"], "utun5")
+        self.assertEqual(svc.cfg["whitelist"], [self.address])
+        self.assertFalse(svc.read_state()["killswitch"])
+
+    def test_different_or_missing_proxy_exit_never_writes_whitelist(self):
+        svc, pf, pr, _ = self.setup_sync()
+        for response in (subprocess.CompletedProcess([], 0, "ip=198.51.100.2\n", ""),
+                         subprocess.CompletedProcess([], 28, "", "")):
+            pr.socks_trace.return_value = response
+            with mock.patch("netguard.service.util.run") as run:
+                with self.assertRaisesRegex(UserError, "未同步"):
+                    svc.whitelist("sync-claudeguard", self.address)
+                run.assert_not_called()
+
+    def test_whitelist_sync_rejects_cidrs_and_missing_netguard_entries(self):
+        svc, pf, pr, _ = self.setup_sync()
+        for entry in ("203.0.113.0/24", "198.51.100.2"):
+            with self.assertRaises(UserError):
+                svc.whitelist("sync-claudeguard", entry)
+        pr.egress.assert_not_called()
+
+    def test_tun_change_mid_proof_never_writes_whitelist(self):
+        svc, pf, pr, _ = self.setup_sync()
+
+        def moved(*args):
+            pr.tun = "utun8"
+            return subprocess.CompletedProcess([], 0, "ip=%s\n" % self.address, "")
+
+        pr.socks_trace.side_effect = moved
+        with mock.patch("netguard.service.util.run") as run:
+            with self.assertRaisesRegex(UserError, "发生变化"):
+                svc.whitelist("sync-claudeguard", self.address)
+            run.assert_not_called()
+
+    def test_status_distinguishes_the_two_whitelist_reasons(self):
+        from netguard.cli import print_status
+        lines = []
+        print_status({"require_claudeguard": True, "observations": {
+            "egress": self.address, "egress_ok": True,
+            "claudeguard": {"fresh": True, "ordinary_exit_allowed": False,
+                            "observed_exit_allowed": False, "ip": "198.51.100.2"}}}, out=lines.append)
+        self.assertTrue(any(self.address in line and "已在 NetGuard 白名单" in line for line in lines))
+        self.assertTrue(any("198.51.100.2" in line and "单独测到的出口" in line for line in lines))
+
+    def test_strict_checks_detect_netguard_only_exit_even_when_guard_says_allowed(self):
+        svc, _, pr, *_ = make_service(self)
+        pr.cg.update(state="allowed", ordinary_exit_allowed=False)
+        findings, _ = svc.observe(svc.read_state(), require=True)
+        self.assertTrue(any(f["key"] == "guard_egress" and "尚未加入 ClaudeGuard" in f["text"] for f in findings))
 
 
 class WhitelistGuardTests(unittest.TestCase):

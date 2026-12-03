@@ -79,6 +79,10 @@ def print_status(status, out=print):
             ("运行中（%s）" % cg.get("state")) if cg.get("fresh") else "未运行或状态过期",
             "关" if cg.get("protection_enabled") is False else "开",
             "✓" if cg.get("helper_loaded") else "✗", "✓" if cg.get("cli_hooked") else "✗"))
+        if cg.get("fresh") and obs.get("egress_ok") and cg.get("ordinary_exit_allowed") is False:
+            out("    白名单差异：普通出口 %s 已在 NetGuard 白名单，但未加入 ClaudeGuard" % obs["egress"])
+        if cg.get("fresh") and cg.get("observed_exit_allowed") is False and cg.get("ip") != obs.get("egress"):
+            out("    ClaudeGuard 单独测到的出口 %s 不在其白名单" % cg["ip"])
     if obs.get("exempt_others"):
         out("  注意：%s 与 FlClash 内核共用放行身份联网" % "、".join(obs["exempt_others"]))
     if guard.get("grace_until") and guard["grace_until"] > time.time():
@@ -114,7 +118,7 @@ def main(argv=None):
     ev = sub.add_parser("events", help="显示保护记录")
     ev.add_argument("-n", type=int, default=30)
     wl = sub.add_parser("whitelist", help="白名单")
-    wl.add_argument("op", choices=["list", "add", "remove", "import-claudeguard"])
+    wl.add_argument("op", choices=["list", "add", "remove", "import-claudeguard", "sync-claudeguard"])
     wl.add_argument("value", nargs="?")
     sub.add_parser("version")
     sub.add_parser("init-config", help="（安装用）没有配置时写入默认配置，并尝试导入 ClaudeGuard 白名单")
@@ -197,8 +201,8 @@ def main(argv=None):
             svc.tick()
             return print_status(svc.write_status())
         elif command == "whitelist":
-            if args.op in ("add", "remove") and not args.value:
-                raise UserError("请给出 IP 或网段")
+            if args.op in ("add", "remove", "sync-claudeguard") and not args.value:
+                raise UserError("请给出要操作的地址")
             svc.whitelist(args.op, args.value)
         elif command == "proxy-down":
             svc.set_proxy_down(args.policy)

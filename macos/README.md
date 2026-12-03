@@ -137,6 +137,9 @@ ClaudeGuard 和规则完整性检查保持不变，有一项不通过就保持�
 
 白名单修改（工作台或 `netguard whitelist`）在 10 秒内被后台读取，不需要重启后台。断网保护开启时，
 不能删除最后一个白名单 IP；白名单若被清空（例如手工编辑 config.json），后台会立即锁定 Claude。
+工作台会提示普通出口只在 NetGuard 白名单的情况。「核验并同步此 IP」只接受 NetGuard 已列为单独地址的 IP，
+确认 TUN 和当前代理的本机端口各两次返回该 IP 后，才调用 ClaudeGuard 的官方命令添加这一个地址。
+同步前请确认该 IP 是你要授权的节点出口。同步不会改变断网策略或解除锁定。
 
 本地接口为 `/Library/NetGuard/control.sock`（仅桌面用户可访问，模式 0600），由 root 的
 `com.netguard.control` LaunchDaemon 提供，程序位于 root 所有的安装目录。

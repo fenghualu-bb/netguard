@@ -175,6 +175,20 @@ def save(cfg, path=None):
     return clean
 
 
+def claudeguard_entries(data):
+    """Return None for unreadable lists and [] for an explicitly empty list."""
+    entries = data.get("allowed_ips") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return None
+    out = []
+    for entry in entries:
+        try:
+            out.append(normalize_whitelist_entry(entry))
+        except ConfigError:
+            continue
+    return sorted(set(out))
+
+
 def claudeguard_whitelist(user):
     """allowed_ips from the console user's ClaudeGuard config, if any."""
     import pwd
@@ -182,14 +196,8 @@ def claudeguard_whitelist(user):
         home = pwd.getpwnam(user).pw_dir
     except (KeyError, TypeError):
         return []
-    data = util.read_json(os.path.join(home, ".config", "claudeguard", "config.json"), {}) or {}
-    out = []
-    for entry in data.get("allowed_ips", []) if isinstance(data, dict) else []:
-        try:
-            out.append(normalize_whitelist_entry(entry))
-        except ConfigError:
-            continue
-    return sorted(set(out))
+    data = util.read_json(os.path.join(home, ".config", "claudeguard", "config.json"), None)
+    return claudeguard_entries(data) or []
 
 
 def dumps_redacted(cfg):

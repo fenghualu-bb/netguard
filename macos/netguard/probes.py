@@ -8,7 +8,7 @@ import socket
 import stat
 import time
 
-from . import control, paths, procs, util
+from . import config, control, paths, procs, util
 
 
 def parse_ps(output):
@@ -251,9 +251,11 @@ class Probes:
         return found
 
     # ---- network checks ----
-    def egress(self, url, max_time=8):
-        result = self.runner([paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", str(max_time), url],
-                             timeout=max_time + 4)
+    def egress(self, url, max_time=8, interface=None):
+        args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", str(max_time)]
+        if interface:
+            args += ["--interface", interface, "--proxy", "", "--fail"]
+        result = self.runner(args + [url], timeout=max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
         return parse_trace(result.stdout) if result.returncode == 0 else None
 
@@ -504,8 +506,9 @@ class Probes:
                     return int(time.time() - elapsed)
         return None
 
-    def user_home(self):
-        user = self.console_user()
+    def user_home(self, user=None):
+        if user is None:
+            user = self.console_user()
         if not user:
             return None
         import pwd
@@ -604,7 +607,7 @@ class Probes:
             return {}
         return {"network_" + key: data[key] for key in ("ok", "blocked") if type(data.get(key)) is bool}
 
-    def claudeguard(self):
+    def claudeguard(self, ordinary_exit=None):
         info = {"installed": False, "fresh": False, "age": None, "state": None, "error": None,
                 "ip": None, "protection_enabled": None, "helper_loaded": None,
                 "cli_hooked": None, "cli_links": [], "app_path": None, "app_path_ok": None,
@@ -630,6 +633,16 @@ class Probes:
         cfg = util.read_json(os.path.join(home, ".config", "claudeguard", "config.json"), {}) or {}
         # ClaudeGuard v2 has a second "proxy" mode with its own sing-box tunnel; v1 has no key.
         info["mode"] = cfg.get("connection_mode", "vpn") if isinstance(cfg, dict) else None
+        entries = config.claudeguard_entries(cfg)
+        if entries is not None:
+            if ordinary_exit:
+                info["ordinary_exit_allowed"] = config.ip_in_whitelist(ordinary_exit, entries)
+            try:
+                address = str(ipaddress.ip_address(info["ip"]))
+            except ValueError:
+                pass  # Offline, disabled or an old daemon may not report an IP.
+            else:
+                info["observed_exit_allowed"] = config.ip_in_whitelist(address, entries)
         info.update(self.claudeguard_enforcement())
         info.update(judge_claude_paths(cfg if isinstance(cfg, dict) else {}, home))
         return info

@@ -16,6 +16,7 @@ macOS-specific safety (the reason a previous attempt left the Mac offline):
 - `recover` (and the shell-only recover script) removes NetGuard's rules without network.
 """
 import copy
+import ipaddress
 import os
 import time
 
@@ -525,7 +526,7 @@ class Service:
                     f.append(events.finding("pf_bypass", "其他防火墙规则可能绕过断网保护（共 %d 条，第一条在 %s：%s）"
                                             % (len(permits), permits[0][0], permits[0][1][:120])))
         if cfg["require_claudeguard"]:
-            cg = self.probes.claudeguard()
+            cg = self.probes.claudeguard(obs.get("egress"))
             obs["claudeguard"] = cg
             if not cg["installed"] or not cg["fresh"]:
                 f.append(events.finding("guard_daemon", "ClaudeGuard 未运行或状态过期"))
@@ -537,7 +538,11 @@ class Service:
                     f.append(events.finding("guard_off", "ClaudeGuard 的保护被关闭"))
                 if cg.get("error"):
                     f.append(events.finding("guard_helper", "ClaudeGuard 执行出错：%s" % str(cg["error"])[:120]))
-                if require and (cg.get("network_blocked") is True or cg.get("network_ok") is False):
+                if require and cg.get("observed_exit_allowed") is False:
+                    f.append(events.finding("guard_egress", "ClaudeGuard 测到的出口 %s 不在其白名单，保持锁定" % cg["ip"]))
+                elif require and cg.get("ordinary_exit_allowed") is False:
+                    f.append(events.finding("guard_egress", "普通出口 %s 尚未加入 ClaudeGuard 白名单，保持锁定" % obs["egress"]))
+                elif require and (cg.get("network_blocked") is True or cg.get("network_ok") is False):
                     f.append(events.finding("guard_egress", "ClaudeGuard 的网络助手仍在拦截或未确认放行，保持锁定"))
                 elif require and cg.get("state") != "allowed":
                     f.append(events.finding("guard_egress", "ClaudeGuard 尚未放行 Claude（出口状态：%s），保持锁定"
@@ -1202,6 +1207,8 @@ class Service:
             for entry in self.cfg["whitelist"] or ["（白名单为空）"]:
                 out(entry)
             return
+        if op == "sync-claudeguard":
+            return self.sync_claudeguard_whitelist(value, out)
         with util.StateLock():
             cfg = config.load()
             wl = list(cfg["whitelist"])
@@ -1233,6 +1240,73 @@ class Service:
                    [events.finding("user", "用户修改白名单")])
         for entry in self.cfg["whitelist"] or ["（白名单为空）"]:
             out(entry)
+
+    def whitelist_probe_path(self):
+        """The authorized tunnel and its verified SOCKS listener, with a stable core identity."""
+        tun = self.probes.tun_interface()
+        if not tun or not tun.startswith("utun") or self.probes.route_interface() != tun:
+            raise UserError("未确认公网经过有效的 TUN，未同步。")
+        cores = self.probes.find_core()
+        if len(cores) != 1 or not cores[0]["privileged"] or self.probes.proxy_config(cores).get("mode") != "global":
+            raise UserError("未确认唯一且已授权的全局代理，未同步。")
+        proxy = self.probes.isolated_proxy()
+        if not proxy:
+            raise UserError("找不到由当前代理内核监听的本机代理端口，未同步。")
+        core = cores[0]
+        return tun, proxy, core["pid"], core.get("start")
+
+    def sync_claudeguard_whitelist(self, value, out):
+        """Copy one consciously chosen exact address only after both proxy paths agree twice."""
+        try:
+            ip = str(ipaddress.ip_address(value))
+        except ValueError as exc:
+            raise UserError("只接受单个 IP 地址。") from exc
+        if "%" in ip or ip not in self.cfg["whitelist"]:
+            raise UserError("此 IP 必须已作为单独地址保存在 NetGuard 白名单。")
+        user = self.probes.console_user()
+        home = self.probes.user_home(user) if user else None
+        cg = self.probes.claudeguard()
+        if not user or not home or self.probes.console_user() != user or \
+                not (cg["installed"] and cg["fresh"] and cg.get("protection_enabled") is True):
+            raise UserError("无法核实 ClaudeGuard 正在保护这个桌面用户，未同步。")
+        path = os.path.join(home, ".config", "claudeguard", "config.json")
+        initial_config = util.read_json(path, None)
+        entries = config.claudeguard_entries(initial_config)
+        if entries is None:
+            raise UserError("无法读取 ClaudeGuard 白名单，未同步。")
+        if config.ip_in_whitelist(ip, entries):
+            out("%s 已在 ClaudeGuard 白名单。" % ip)
+            return
+        if cg.get("mode") not in (None, "vpn") or initial_config.get("connection_mode", "vpn") != "vpn":
+            raise UserError("ClaudeGuard 当前未使用 VPN 模式，未同步。")
+
+        identity = self.whitelist_probe_path()
+        tun, proxy = identity[:2]
+        url = config.DEFAULTS["check_url"]
+        for _ in range(2):
+            tun_ip = self.probes.egress(url, interface=tun)
+            trace = self.probes.socks_trace(proxy, url, 8)
+            proxy_ip = probes_mod.parse_trace(trace.stdout) if trace.returncode == 0 else None
+            if tun_ip != ip or proxy_ip != ip:
+                raise UserError("出口核验未一致返回 %s（TUN：%s，本机代理：%s），未同步。"
+                                % (ip, tun_ip or "未取得", proxy_ip or "未取得"))
+            if self.whitelist_probe_path() != identity:
+                raise UserError("核验期间代理或 TUN 发生变化，未同步。")
+
+        with util.StateLock():
+            if self.whitelist_probe_path() != identity:
+                raise UserError("同步前代理或 TUN 发生变化，未同步。")
+            if self.probes.console_user() != user or ip not in config.load()["whitelist"]:
+                raise UserError("核验期间桌面用户或 NetGuard 白名单发生变化，未同步。")
+            if util.read_json(path, None) != initial_config:
+                raise UserError("核验期间 ClaudeGuard 配置发生变化，未同步。")
+            upstream = "/Library/Application Support/ClaudeGuard/Runtime/bin/claudeguard"
+            command = upstream if os.path.isfile(upstream) else os.path.join(home, ".local", "bin", "claudeguard")
+            result = util.run(["/usr/bin/sudo", "-n", "-H", "-u", user[0], "--", command, "add-ip", ip], timeout=15)
+            if result.returncode != 0 or ip not in config.claudeguard_whitelist(user[0]):
+                raise UserError("ClaudeGuard 白名单未能确认已加入 %s，请查看 ClaudeGuard 状态。" % ip)
+        events.add("config", "已核验并同步单个 IP 到 ClaudeGuard", [events.finding("user", "用户确认同步出口")])
+        out("已把 %s 同步到 ClaudeGuard。正常解锁仍需完整检查。" % ip)
 
     def verify(self, out=print):
         state = self.read_state()
@@ -1303,6 +1377,8 @@ class Service:
                 "状态 %s，%s 秒前更新" % (cg.get("state"), cg.get("age")))
             row(cg.get("protection_enabled") is not False, "ClaudeGuard 保护开启")
             row(cg.get("helper_loaded") is True, "ClaudeGuard root 网络助手在运行")
+            if cg.get("ordinary_exit_allowed") is not None:
+                row(cg["ordinary_exit_allowed"], "普通出口也在 ClaudeGuard 白名单", obs.get("egress") or "")
             row(cg.get("state") == "allowed" and cg.get("network_blocked") is not True and cg.get("network_ok") is not False,
                 "ClaudeGuard 已验证出口并放行 Claude",
                 "网络助手未放行" if cg.get("network_blocked") is True or cg.get("network_ok") is False else

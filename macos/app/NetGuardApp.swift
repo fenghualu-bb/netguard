@@ -59,6 +59,8 @@ struct NGClaudeGuard: Decodable {
     var helper_loaded: Bool?
     var network_ok: Bool?
     var network_blocked: Bool?
+    var ordinary_exit_allowed: Bool?
+    var observed_exit_allowed: Bool?
     var cli_hooked: Bool?
     var app_path: String?
     var app_path_ok: Bool?
@@ -84,6 +86,12 @@ struct NGObs: Decodable {
     var exempt_others: [String]?
     var proxy_up: Bool?
     var proxy_down_direct: Bool?
+
+    var exitMissingFromClaudeGuard: String? {
+        guard egress_ok == true, claudeguard?.fresh == true,
+              claudeguard?.ordinary_exit_allowed == false else { return nil }
+        return egress
+    }
 }
 
 struct NGClaudeProc: Decodable {
@@ -648,6 +656,8 @@ func claudeGuardStatus(_ s: NGStatus?) -> (text: String, tone: Tone) {
         return ("防护链路有异常", .bad)
     }
     if cg.network_ok == false { return ("网络助手无法确认放行", .bad) }
+    if cg.observed_exit_allowed == false, let ip = cg.ip { return ("实测出口 \(ip) 不在白名单", .warn) }
+    if s?.observations?.exitMissingFromClaudeGuard != nil { return ("普通出口白名单不一致", .warn) }
     if cg.network_blocked == true && cg.state == "allowed" { return ("网络助手正在拦截", .warn) }
     return (cgStateName(cg.state), cg.state == "allowed" ? .ok : .warn)
 }
@@ -1419,6 +1429,9 @@ struct OverviewView: View {
             out += exitIssues(s.observations)
             let cg = claudeGuardStatus(s)
             if cg.tone != .ok && cg.tone != .neutral { out.append("ClaudeGuard · " + cg.text + "。") }
+            if let ip = s.observations?.exitMissingFromClaudeGuard {
+                out.append("普通出口 \(ip) 已在 NetGuard 白名单，但未加入 ClaudeGuard。")
+            }
         }
         if s.wantedKillswitch == true && s.killswitchComplete != true { out.append("断网保护规则不完整。") }
         if let others = s.observations?.exempt_others, !others.isEmpty {
@@ -1695,6 +1708,22 @@ struct WhitelistView: View {
                         Spacer(minLength: 0)
                         Button("从 ClaudeGuard 导入") { model.admin(["whitelist", "import-claudeguard"]) }
                     }.padding(.top, 3)
+                }
+
+                if let candidate = current?.exitMissingFromClaudeGuard {
+                    Panel {
+                        SectionHeading(title: "两端白名单不一致", icon: "exclamationmark.shield")
+                        Text("普通出口 \(candidate) 已在 NetGuard 白名单，ClaudeGuard 仍未添加这个地址。")
+                            .font(.callout)
+                        if list.contains(candidate) {
+                            Button("核验并同步此 IP…") {
+                                if confirm("将 \(candidate) 同步到 ClaudeGuard？",
+                                           "只有 TUN 和本机代理各两次检测都返回这个地址，才会同步这一个 IP。") {
+                                    model.admin(["whitelist", "sync-claudeguard", candidate])
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Panel {
