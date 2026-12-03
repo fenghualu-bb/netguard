@@ -223,7 +223,7 @@ class FakeProbes:
     def login_time(self, uid):
         return self.login
 
-    def claudeguard(self):
+    def claudeguard(self, ordinary_exit=None):
         return dict(self.cg)
 
     def processes(self):
