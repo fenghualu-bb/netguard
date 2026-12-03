@@ -1,11 +1,14 @@
 """Read-only observations of the Mac. Every method is overridable in tests."""
+import http.client
 import ipaddress
 import json
 import os
 import re
+import socket
+import stat
 import time
 
-from . import paths, procs, util
+from . import control, paths, procs, util
 
 
 def parse_ps(output):
@@ -118,25 +121,79 @@ class Probes:
         return parse_ps_args(self.runner([paths.PS, "-axww", "-o", "pid=,args="]).stdout)
 
     FLCLASH_APP = "/Applications/FlClash.app/Contents/"
+    VERGE_CORE = "/Library/Application Support/clash-verge-service/cores/verge-mihomo"
+    VERGE_SERVICE = ("/Library/PrivilegedHelperTools/"
+                     "io.github.clash-verge-rev.clash-verge-rev.service.bundle/Contents/MacOS/clash-verge-service")
 
     def find_core(self):
-        """FlClash's core by name; if a FlClash update renamed it, any root program inside
-        FlClash.app other than the UI (only privileged ones can carry the kill-switch permit)."""
+        """Recognize FlClash and the service-managed Clash Verge core."""
         names = set(self.cfg["core_names"])
         rows = self.processes()
+        verge_parents = {row["pid"] for row in rows
+                         if row["uid"] == 0 and (row.get("path") or row["comm"]) == self.VERGE_SERVICE}
         cores = []
         for row in rows:
-            if os.path.basename(row["comm"]) in names:
-                row = dict(row)
-                row["privileged"] = row["uid"] == 0 and row["gid"] != 0
-                cores.append(row)
-        if not cores:
+            path = row.get("path") or row["comm"]
+            name = os.path.basename(path)
+            privileged = row["uid"] == 0 and row["gid"] != 0
+            if name == "verge-mihomo":
+                if path == self.VERGE_CORE and row.get("ppid") in verge_parents:
+                    cores.append(dict(row, privileged=privileged, proxy_client="Clash Verge"))
+            elif name in names:
+                cores.append(dict(row, privileged=privileged, proxy_client="FlClash"))
+        if not any(c["proxy_client"] == "FlClash" for c in cores):
             for row in rows:
                 path = row.get("path") or row["comm"]
-                if path.startswith(self.FLCLASH_APP) and os.path.basename(path) != "FlClash" and \
+                if path.startswith(self.FLCLASH_APP) and os.path.basename(path) not in ("FlClash", "verge-mihomo") and \
                         row["uid"] == 0 and row["gid"] != 0:
-                    cores.append(dict(row, privileged=True, renamed=True))
+                    cores.append(dict(row, privileged=True, renamed=True, proxy_client="FlClash"))
         return cores
+
+    def proxy_config(self, cores):
+        """Use the configuration of the running client. An ambiguous client is unsafe."""
+        clients = {core.get("proxy_client", "FlClash") for core in cores}
+        if len(clients) > 1:
+            return {"mode": None, "ambiguous": True}
+        if clients == {"Clash Verge"}:
+            return self.verge_config(cores)
+        return dict(self.flclash_config(), client="FlClash")
+
+    def verge_config(self, cores):
+        """Read live settings from the service socket only when its kernel peer is the core."""
+        result = {"client": "Clash Verge", "mode": None, "ports": []}
+        user = self.console_user()
+        if not user:
+            return result
+        path = "/var/run/clash-verge-service/users/%d/verge-mihomo.sock" % user[1]
+        pids = {core["pid"] for core in cores if core["privileged"]}
+        if not pids:
+            return result
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(2)
+                connection.connect(path)
+                # Darwin SOL_LOCAL / LOCAL_PEERPID. The socket pathname alone is user-writable.
+                if control.peer_pid(connection) not in pids:
+                    return result
+                connection.sendall(b"GET /configs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                with http.client.HTTPResponse(connection) as response:
+                    response.begin()
+                    if response.status != 200:
+                        return result
+                    body = response.read(65_537)
+                    if len(body) > 65_536:
+                        return result
+                    data = json.loads(body)
+        except (OSError, ValueError, http.client.HTTPException, control.ControlError):
+            return result
+        if not isinstance(data, dict):
+            return result
+        mode = data.get("mode")
+        ports = [data.get(key) for key in ("mixed-port", "socks-port")]
+        result.update(mode=mode if mode in ("global", "rule", "direct") else None,
+                      ports=[port for port in ports if type(port) is int and 1 <= port <= 65535],
+                      path=path, source="controller")
+        return result
 
     def flclash_version(self):
         import plistlib
@@ -195,7 +252,7 @@ class Probes:
 
     # ---- network checks ----
     def egress(self, url, max_time=8):
-        result = self.runner([paths.CURL, "-s", "--noproxy", "*", "--max-time", str(max_time), url],
+        result = self.runner([paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", str(max_time), url],
                              timeout=max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
         return parse_trace(result.stdout) if result.returncode == 0 else None
@@ -211,43 +268,62 @@ class Probes:
         return proxies[0] if proxies else None
 
     def isolated_proxies(self):
-        """SOCKS listeners owned by the authorized FlClash core ([] = fail closed).
+        """SOCKS listeners owned by the authorized proxy core ([] = fail closed).
 
-        Never trust a port from the desktop user's YAML without checking its actual
-        listener. Only loopback is used; no system proxy or firewall setting changes.
+        Treat advertised ports only as candidates; require actual root listener ownership.
         """
-        fl = self.flclash_config()
-        if fl.get("source") != "config.yaml" or not fl.get("path"):
+        cores = self.find_core()
+        pids = {c["pid"] for c in cores if c.get("privileged")}
+        if not pids:
             return []
+        current = self.proxy_config(cores)
+        if current.get("ambiguous"):
+            return []
+        if self.cfg["require_global_mode"] and current.get("mode") in ("direct", "rule"):
+            return []
+        if current["client"] == "Clash Verge":
+            if self.cfg["require_global_mode"] and current.get("mode") != "global":
+                return []
+            return self.verified_loopback_ports(current["ports"], pids)
+        ports = self.flclash_socks_ports(current)
+        if ports is None:
+            return []
+        verified = self.verified_loopback_ports(ports, pids)
+        if verified:
+            return verified
+        # The configured port may be 0 or stale. Only consider ports actually owned by the core.
+        remaining = [port for port in self.core_loopback_ports(pids) if port not in ports]
+        return self.verified_loopback_ports(remaining, pids)
+
+    def flclash_socks_ports(self, fl):
+        if fl.get("source") != "config.yaml" or not fl.get("path"):
+            return None
         try:
             with open(fl["path"], encoding="utf-8-sig") as stream:
                 text = stream.read(400_000)
         except (OSError, UnicodeError):
-            return []
+            return None
         ports = []
         for key in ("mixed-port", "socks-port"):
             values = re.findall(r"^" + key + r":([^\n]*)$", text, re.M)
             if len(values) > 1:
-                return []
+                return None
             if not values:
                 continue
             value = re.fullmatch(r"\s*(?:([0-9]+)|'([0-9]+)'|\"([0-9]+)\")\s*(?:#.*)?", values[0])
             if value is None:
-                return []
+                return None
             port = int(next(v for v in value.groups() if v is not None))
             if port == 0:
                 continue
             if not 1 <= port <= 65535:
-                return []
+                return None
             ports.append(port)
-        cores = {c["pid"] for c in self.find_core() if c.get("privileged")}
-        if not cores:
-            return []
-        if not ports:
-            # FlClash 0.9.4 replaces a mixed port of 0 at run time, so the file may not name it.
-            ports = self.core_loopback_ports(cores)
+        return ports
+
+    def verified_loopback_ports(self, ports, pids):
         verified = []
-        for port in ports:
+        for port in dict.fromkeys(ports):
             result = self.runner(["/usr/sbin/lsof", "-nP", "-a", "-iTCP:%d" % port,
                                   "-sTCP:LISTEN", "-Fpu"], timeout=10)
             if result.returncode != 0:
@@ -259,7 +335,7 @@ class Probes:
                     owners[current] = None
                 elif re.fullmatch(r"u[0-9]+", line) and current is not None:
                     owners[current] = int(line[1:])
-            if owners and all(pid in cores and uid == 0 for pid, uid in owners.items()):
+            if owners and all(pid in pids and uid == 0 for pid, uid in owners.items()):
                 verified.append("127.0.0.1:%d" % port)
         return verified
 
@@ -278,24 +354,37 @@ class Probes:
         """Check the same HTTPS endpoint without lifting Claude's isolation first.
 
         ng_claude blocks the domain's fake-ip while isolated. Use the existing,
-        verified FlClash SOCKS listener for this control-plane check only. Ordinary
+        verified SOCKS listener for this control-plane check only. Ordinary
         egress and all TUN/whitelist/guard checks remain independent requirements.
         """
         if not isolated:
             return self.egress(url, max_time=max_time)
-        proxies = self.isolated_proxies()[:4]  # e.g. the mixed port and the controller port
+        proxies = self.isolated_proxies()[:4]
         reasons = []
+        retry = None
         for proxy in proxies:
-            result = self.runner([paths.CURL, "-q", "-s", "--socks5-hostname", proxy,
-                                  "--noproxy", "", "--max-time", str(max_time), url], timeout=max_time + 4)
+            result = self.socks_trace(proxy, url, max_time)
             ip = parse_trace(result.stdout) if result.returncode == 0 else None
             if ip:
                 self._note("claude", None)
                 return ip
             reasons.append(curl_reason(result))
-        self._note("claude", "经 FlClash 本机代理：" + "、".join(dict.fromkeys(reasons)) if reasons
-                   else "找不到已授权的 FlClash 本机代理端口")
+            if retry is None and result.returncode in (28, 35, 52, 56):
+                retry = proxy
+        if retry is not None and retry in self.isolated_proxies():
+            result = self.socks_trace(retry, url, max_time)
+            ip = parse_trace(result.stdout) if result.returncode == 0 else None
+            if ip:
+                self._note("claude", None)
+                return ip
+            reasons.append(curl_reason(result))
+        self._note("claude", "经本机代理：" + "、".join(dict.fromkeys(reasons)) if reasons
+                   else "找不到已授权的本机代理端口")
         return None
+
+    def socks_trace(self, proxy, url, max_time):
+        return self.runner([paths.CURL, "-q", "-s", "--socks5-hostname", proxy,
+                            "--noproxy", "", "--max-time", str(max_time), url], timeout=max_time + 4)
 
     def direct_bypass(self, interface, target):
         """True if a connection pinned to a physical interface SUCCEEDS (= kill switch broken).
@@ -482,8 +571,11 @@ class Probes:
 
     # ---- programs that share the proxy core's pf exemption (uid 0 + user group) ----
     def exemption_users(self, core_gid, core_names):
+        verge_pids = {core["pid"] for core in self.find_core()
+                      if core.get("proxy_client") == "Clash Verge" and core["privileged"]}
         others = [r for r in self.processes()
-                  if r["uid"] == 0 and r["gid"] == core_gid and os.path.basename(r["comm"]) not in core_names]
+                  if r["uid"] == 0 and r["gid"] == core_gid and r["pid"] not in verge_pids
+                  and (os.path.basename(r["comm"]) not in core_names or os.path.basename(r["comm"]) == "verge-mihomo")]
         if not others:
             return []
         pids = ",".join(str(r["pid"]) for r in others)
@@ -497,6 +589,21 @@ class Probes:
         return sorted(names)
 
     # ---- ClaudeGuard (upstream macOS version) ----
+    @staticmethod
+    def claudeguard_enforcement():
+        path = "/Library/Application Support/ClaudeGuard/network-status.json"
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+                    return {}
+                data = json.loads(stream.read(65_537))
+        except (OSError, ValueError):
+            return {}  # ClaudeGuard v1 does not publish this snapshot.
+        if not isinstance(data, dict):
+            return {}
+        return {"network_" + key: data[key] for key in ("ok", "blocked") if type(data.get(key)) is bool}
+
     def claudeguard(self):
         info = {"installed": False, "fresh": False, "age": None, "state": None, "error": None,
                 "ip": None, "protection_enabled": None, "helper_loaded": None,
@@ -523,6 +630,7 @@ class Probes:
         cfg = util.read_json(os.path.join(home, ".config", "claudeguard", "config.json"), {}) or {}
         # ClaudeGuard v2 has a second "proxy" mode with its own sing-box tunnel; v1 has no key.
         info["mode"] = cfg.get("connection_mode", "vpn") if isinstance(cfg, dict) else None
+        info.update(self.claudeguard_enforcement())
         info.update(judge_claude_paths(cfg if isinstance(cfg, dict) else {}, home))
         return info
 

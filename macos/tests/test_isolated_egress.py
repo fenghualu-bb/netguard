@@ -3,6 +3,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from fakes import make_service
 from netguard import config, paths
@@ -98,7 +99,66 @@ class IsolatedProbeTests(unittest.TestCase):
                 self.curl_rc, self.curl_body = code, body
                 self.calls.clear()
                 self.assertIsNone(self.probe.claude_egress('https://claude.ai/', isolated=True))
-                self.assertEqual(len(self.calls), 2)
+                requests = [call for call in self.calls if call[0] == paths.CURL]
+                self.assertEqual(len(requests), 2 if code == 28 else 1)
+                self.assertTrue(all("--socks5-hostname" in call for call in requests))
+
+    def test_transient_tls_failure_retries_only_a_reverified_listener(self):
+        runner = self.run_fake
+        responses = iter([(35, ''), (0, 'ip=203.0.113.10\n')])
+
+        def run(argv, **kwargs):
+            if argv[0] == paths.CURL:
+                self.curl_rc, self.curl_body = next(responses)
+            return runner(argv, **kwargs)
+
+        self.probe.runner = run
+        self.assertEqual(self.probe.claude_egress('https://claude.ai/', isolated=True), '203.0.113.10')
+        self.assertEqual([call[0] for call in self.calls],
+                         ['/usr/sbin/lsof', paths.CURL, '/usr/sbin/lsof', paths.CURL])
+
+    def test_verge_uses_live_port_and_never_reads_flclash_yaml(self):
+        self.probe.find_core = lambda: [{'pid': 50, 'uid': 0, 'gid': 20, 'privileged': True,
+                                        'proxy_client': 'Clash Verge'}]
+        self.probe.flclash_config = mock.Mock(side_effect=AssertionError("stale FlClash config"))
+        self.probe.verge_config = lambda _: {'client': 'Clash Verge', 'mode': 'global', 'ports': [7897]}
+        self.assertEqual(self.probe.isolated_proxy(), '127.0.0.1:7897')
+        self.assertIn('-iTCP:7897', self.calls[0])
+        self.probe.verge_config = lambda _: {'client': 'Clash Verge', 'mode': 'rule', 'ports': [7897]}
+        self.calls.clear()
+        self.assertIsNone(self.probe.isolated_proxy())
+        self.assertEqual(self.calls, [])
+
+    def test_known_flclash_direct_mode_never_gets_a_socks_request(self):
+        self.probe.flclash_config = lambda: {'source': 'config.yaml', 'path': self.path, 'mode': 'direct'}
+        self.assertIsNone(self.probe.isolated_proxy())
+        self.assertEqual(self.calls, [])
+
+    def test_verge_controller_rejects_a_socket_with_another_peer(self):
+        self.probe.console_user = lambda: ('test', 501)
+        core = [{'pid': 50, 'privileged': True}]
+        with mock.patch('netguard.probes.socket.socket') as connect, \
+                mock.patch('netguard.probes.control.peer_pid', return_value=51):
+            connection = connect.return_value.__enter__.return_value
+            self.assertIsNone(self.probe.verge_config(core)['mode'])
+            connection.sendall.assert_not_called()
+
+    def test_stale_flclash_port_is_replaced_by_a_verified_core_listener(self):
+        self.write('mixed-port: 7890\n')
+
+        def run(argv, **kwargs):
+            self.calls.append(list(argv))
+            if '-iTCP:7890' in argv:
+                output = 'p70\nu501\n'
+            elif '-p' in argv:
+                output = 'p50\nn127.0.0.1:7891\n'
+            else:
+                self.assertIn('-iTCP:7891', argv)
+                output = 'p50\nu0\n'
+            return subprocess.CompletedProcess(argv, 0, output, '')
+
+        self.probe.runner = run
+        self.assertEqual(self.probe.isolated_proxy(), '127.0.0.1:7891')
 
 
 class IsolationReleaseRegressionTests(unittest.TestCase):
@@ -138,6 +198,43 @@ class IsolationReleaseRegressionTests(unittest.TestCase):
             self.assertTrue(svc.read_guard()['lockdown'])
             self.assertTrue(svc.read_state()['claude_block'])
             self.assertTrue(pf.table)
+
+    def test_successful_proxy_trace_does_not_override_claudeguard(self):
+        svc, pf, pr = self.setup_locked()
+        for info in ({"state": "offline"}, {"state": "allowed", "network_blocked": True}):
+            pr.cg.update(info)
+            with self.assertRaisesRegex(UserError, "ClaudeGuard"):
+                svc.release(out=lambda *_: None)
+            self.assertTrue(svc.read_guard()['lockdown'])
+            self.assertTrue(pf.table)
+
+    def test_release_refuses_when_tun_moves_during_the_trace(self):
+        svc, pf, pr = self.setup_locked()
+        check = pr.claude_egress
+
+        def trace(url, isolated=False):
+            ip = check(url, isolated=isolated)
+            pr.tun = "utun6"
+            return ip
+
+        pr.claude_egress = trace
+        with self.assertRaisesRegex(UserError, "TUN 或路由发生变化"):
+            svc.release(out=lambda *_: None)
+        self.assertTrue(svc.read_guard()['lockdown'])
+        self.assertTrue(pf.table)
+
+    def test_pauses_target_trace_when_locked_with_pf_off_or_missing_tun_route(self):
+        svc, _, pr, *_ = make_service(self)
+        pr.claude_egress = mock.Mock(side_effect=AssertionError("unexpected Claude request"))
+        state = svc.read_state()
+        state["claude_block"] = True
+        _, obs = svc.observe(state)
+        self.assertIn("断网保护未开启", obs["claude_egress_why"])
+        state["claude_block"] = False
+        pr.route = "en0"
+        _, obs = svc.observe(state)
+        self.assertIn("路由经过 TUN", obs["claude_egress_why"])
+        pr.claude_egress.assert_not_called()
 
     def test_proxy_success_does_not_bypass_other_release_checks(self):
         for failure in ('tun', 'ordinary', 'mode', 'helper', 'foreign_rule'):
@@ -230,10 +327,10 @@ class EgressReasonTests(unittest.TestCase):
 
     def test_isolated_check_names_the_proxy_failure(self):
         from types import SimpleNamespace as R
-        p = self.probes(R(returncode=28, stdout="", stderr=""), R(returncode=28, stdout="", stderr=""))
+        p = self.probes(*[R(returncode=28, stdout="", stderr="")] * 3)
         p.isolated_proxies = lambda: ["127.0.0.1:7890", "127.0.0.1:7891"]
         self.assertIsNone(p.claude_egress("https://claude.ai/cdn-cgi/trace", isolated=True))
-        self.assertEqual(p.why["claude"], "经 FlClash 本机代理：超时")
+        self.assertEqual(p.why["claude"], "经本机代理：超时")
         p.isolated_proxies = lambda: []
         p.claude_egress("https://claude.ai/cdn-cgi/trace", isolated=True)
         self.assertIn("找不到", p.why["claude"])

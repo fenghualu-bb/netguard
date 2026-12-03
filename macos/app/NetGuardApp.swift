@@ -44,6 +44,8 @@ struct NGFlClash: Decodable {
     var mode: String?
     var path: String?
     var mtime: Double?
+    var client: String?
+    var ambiguous: Bool?
 }
 
 struct NGClaudeGuard: Decodable {
@@ -55,6 +57,8 @@ struct NGClaudeGuard: Decodable {
     var error: String?
     var protection_enabled: Bool?
     var helper_loaded: Bool?
+    var network_ok: Bool?
+    var network_blocked: Bool?
     var cli_hooked: Bool?
     var app_path: String?
     var app_path_ok: Bool?
@@ -232,7 +236,7 @@ func modeName(_ m: String?) -> String {
     case "global": return "全局"
     case "rule": return "规则"
     case "direct": return "直连"
-    default: return "待核实（读不到 FlClash 配置）"
+    default: return "待核实"
     }
 }
 
@@ -372,6 +376,8 @@ final class Model: ObservableObject {
         if s.realip == true || s.claudeBlock == true || s.guardInfo?.enabled == false { return .warn }
         if !(s.guardInfo?.last_findings ?? []).isEmpty { return .warn }
         if s.observations?.egress_ok != true || s.observations?.claude_egress_ok != true { return .warn }
+        let guardStatus = claudeGuardStatus(s)
+        if guardStatus.tone != .ok && guardStatus.tone != .neutral { return .warn }
         return .ok
     }
 
@@ -391,9 +397,9 @@ final class Model: ObservableObject {
         if s.guardInfo?.enabled == false { return "自动防护已关闭" }
         let f = s.guardInfo?.last_findings ?? []
         if !f.isEmpty { return "有异常：" + f.joined(separator: "；") }
-        if s.observations?.egress_ok != true || s.observations?.claude_egress_ok != true {
-            return "出口待核实：探测未通过，不能据此判定整机断网"
-        }
+        if let issue = exitIssues(s.observations).first { return issue }
+        let guardStatus = claudeGuardStatus(s)
+        if guardStatus.tone != .ok && guardStatus.tone != .neutral { return "ClaudeGuard · " + guardStatus.text }
         return "当前检查通过（未做断线测试）"
     }
 
@@ -624,8 +630,38 @@ func cgStateName(_ state: String?) -> String {
     switch state {
     case "allowed": return "放行 Claude"
     case "blocked": return "已拦截 Claude"
-    case nil: return "?"
-    default: return state!
+    case "offline": return "出口未验证"
+    case "disabled": return "保护已关闭"
+    default: return "出口判定未知"
+    }
+}
+
+func claudeGuardStatus(_ s: NGStatus?) -> (text: String, tone: Tone) {
+    if s?.requireClaudeguard == false { return ("未要求", .neutral) }
+    guard let cg = s?.observations?.claudeguard, cg.fresh == true else {
+        return ("状态未更新", .warn)
+    }
+    if cg.protection_enabled == false || cg.state == "disabled" { return ("保护已关闭", .bad) }
+    if cg.protection_enabled != true { return ("保护状态待核实", .warn) }
+    if cg.helper_loaded != true || cg.error?.isEmpty == false
+        || cg.cli_hooked == false || cg.app_path_ok == false || cg.cli_path_ok == false {
+        return ("防护链路有异常", .bad)
+    }
+    if cg.network_ok == false { return ("网络助手无法确认放行", .bad) }
+    if cg.network_blocked == true && cg.state == "allowed" { return ("网络助手正在拦截", .warn) }
+    return (cgStateName(cg.state), cg.state == "allowed" ? .ok : .warn)
+}
+
+func exitIssues(_ o: NGObs?) -> [String] {
+    let checks = [
+        ("普通流量", o?.egress, o?.egress_ok, o?.egress_why),
+        ("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why),
+    ]
+    return checks.compactMap { name, ip, ok, reason in
+        if ok == true && ip != nil { return nil }
+        if let ip = ip, ok == false { return "\(name) 出口 \(ip) 不在白名单。" }
+        if let reason = reason, !reason.isEmpty { return "\(name) 出口未核验（\(reason)）。" }
+        return "\(name) 出口待核验。"
     }
 }
 
@@ -1019,19 +1055,38 @@ struct HeroCard: View {
 /// The protection chain shown in the workbench and in the menu; same rules as the overview's details.
 func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let o = s?.observations
-    let cg = o?.claudeguard
+    let cgStatus = claudeGuardStatus(s)
     let proxyOff = o?.proxy_down_direct == true
-    let modeOK = s?.requireGlobalMode != true || !["rule", "direct"].contains(o?.flclash?.mode ?? "")
+    let profile = o?.flclash
+    let proxyName = profile?.client ?? (profile?.ambiguous == true ? "代理" : "FlClash")
+    let modeOK = s?.requireGlobalMode != true || (profile?.client == "Clash Verge"
+        ? profile?.mode == "global" : !["rule", "direct"].contains(profile?.mode ?? ""))
     let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun && modeOK
     let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
-    let cgOK = cg?.fresh == true && cg?.protection_enabled != false && cg?.helper_loaded == true
-        && cg?.cli_hooked != false && cg?.app_path_ok != false && cg?.cli_path_ok != false
-    let exitOK = o?.egress_ok == true && o?.claude_egress_ok == true
-    let lockdown = s?.guardInfo?.lockdown == true
-    let isolated = s?.claudeBlock == true
+    let exitOK = o?.egress != nil && o?.claude_egress != nil
+        && o?.egress_ok == true && o?.claude_egress_ok == true
+    let claude: (text: String, tone: Tone)
+    if overall == .stale {
+        claude = ("状态待核实", .neutral)
+    } else if s?.guardInfo?.lockdown == true {
+        claude = ("已锁定", .bad)
+    } else if s?.claudeBlock == true {
+        claude = ("已隔离", .warn)
+    } else if s?.requireClaudeguard != false && o?.claudeguard?.fresh == true
+                && o?.claudeguard?.state == "blocked" {
+        claude = ("已受限", .warn)
+    } else if !exitOK || cgStatus.tone == .warn {
+        claude = ("出口待核验", .warn)
+    } else if overall == .ok && proxyOK && rulesOK && exitOK
+                && (cgStatus.tone == .ok || cgStatus.tone == .neutral)
+                && s?.guardInfo?.enabled == true && s?.guardInfo?.lockdown == false {
+        claude = ("防护检查通过", .ok)
+    } else {
+        claude = ("待确认", .warn)
+    }
     return [
         ChainNode(symbol: "laptopcomputer", title: "本机", detail: "所有流量", tone: .ok),
-        ChainNode(symbol: "point.3.connected.trianglepath.dotted", title: "FlClash",
+        ChainNode(symbol: "point.3.connected.trianglepath.dotted", title: proxyName,
                   detail: proxyOff ? "代理已断开" : (proxyOK ? "TUN \(o?.tun ?? "") · \(modeName(o?.flclash?.mode))" : "链路未就绪"),
                   tone: proxyOff ? .warn : (proxyOK ? .ok : .bad)),
         ChainNode(symbol: "lock.shield", title: "断网保护",
@@ -1041,11 +1096,9 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
                   detail: proxyOff ? "暂停检测" : (o?.egress ?? (o?.egress_why ?? "未取得")),
                   tone: proxyOff ? .neutral : (o?.egress == nil || o?.claude_egress == nil ? .warn : (exitOK ? .ok : .bad))),
         ChainNode(symbol: "checkmark.seal", title: "ClaudeGuard",
-                  detail: s?.requireClaudeguard == false ? "未要求" : (cgOK ? cgStateName(cg?.state) : "有异常"),
-                  tone: s?.requireClaudeguard == false ? .neutral : (cgOK ? .ok : .warn)),
+                  detail: cgStatus.text, tone: cgStatus.tone),
         ChainNode(symbol: "sparkle", title: "Claude",
-                  detail: lockdown ? "已锁定" : (isolated ? "已隔离" : "可以使用"),
-                  tone: lockdown ? .bad : (isolated ? .warn : (overall == .ok ? .ok : .warn))),
+                  detail: claude.text, tone: claude.tone),
     ]
 }
 
@@ -1221,14 +1274,14 @@ struct OverviewView: View {
         let i = s?.integrity
         let cg = o?.claudeguard
         let c = s?.claude
+        let proxyName = o?.flclash?.client ?? (o?.flclash?.ambiguous == true ? "代理" : "FlClash")
         let direct = s?.proxyDown == "direct"
         let proxyOff = o?.proxy_down_direct == true
         let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun
-        // Same rule as the daemon: only a mode read as rule/direct is wrong; unreadable is "待核实".
-        let modeOK = s?.requireGlobalMode != true || !["rule", "direct"].contains(o?.flclash?.mode ?? "")
+        let modeOK = s?.requireGlobalMode != true || (o?.flclash?.client == "Clash Verge"
+            ? o?.flclash?.mode == "global" : !["rule", "direct"].contains(o?.flclash?.mode ?? ""))
         let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
-        let cgOK = cg?.fresh == true && cg?.protection_enabled != false && cg?.helper_loaded == true
-            && cg?.cli_hooked != false && cg?.app_path_ok != false && cg?.cli_path_ok != false
+        let cgStatus = claudeGuardStatus(s)
         let isolated = s?.claudeBlock == true
         let attention = attentionItems(s)
 
@@ -1257,7 +1310,7 @@ struct OverviewView: View {
                         HStack {
                             Text("防护链路").font(.headline)
                             Spacer()
-                            Text("任一环节异常，Claude 都会被隔离").font(.caption).foregroundStyle(.secondary)
+                            Text("最近一次检查").font(.caption).foregroundStyle(.secondary)
                         }
                         ChainView(nodes: chainNodes(s, overall: model.overall))
                     }
@@ -1277,17 +1330,20 @@ struct OverviewView: View {
                     }
 
                     Text("运行详情").font(.headline).padding(.top, 4)
-                    DetailSection(icon: "arrow.left.arrow.right", title: "FlClash 连接",
+                    DetailSection(icon: "arrow.left.arrow.right", title: "\(proxyName) 连接",
                                   summary: proxyOff ? "代理已断开" : modeName(o?.flclash?.mode),
                                   summaryTone: proxyOff ? .warn : (proxyOK && modeOK ? .ok : .bad), expanded: $openExit) {
-                        Line(label: "FlClash", value: "界面\(o?.flclash_ui == true ? "运行中" : "未运行") · 内核\(o?.core?.running == true ? (o?.core?.privileged == true ? "已授权（root）" : "未授权") : "未运行")",
+                        Line(label: "代理内核", value: o?.flclash?.ambiguous == true ? "检测到多个代理" :
+                             (o?.core?.running == true ? (o?.core?.privileged == true ? "已授权（root）" : "未授权") : "未运行"),
                              ok: o?.core?.privileged == true)
                         Line(label: "TUN 网卡", value: o?.tun ?? "未连接", ok: proxyOff ? nil : o?.tun != nil)
                         Line(label: "流量路由", value: o?.route == nil ? "未知" : (o?.route == o?.tun ? "经过 TUN（\(o?.route ?? "")）" : "未经过 TUN（\(o?.route ?? "")）"),
                              ok: proxyOff ? nil : o?.tun != nil && o?.route == o?.tun)
                         Line(label: "代理模式", value: modeName(o?.flclash?.mode),
                              ok: s?.requireGlobalMode == true && o?.flclash?.mode != nil ? o?.flclash?.mode == "global" : nil)
-                        Line(label: "配置文件", value: "\(o?.flclash?.path ?? "未找到")（\(fmtTime(o?.flclash?.mtime))）")
+                        if proxyName != "Clash Verge" {
+                            Line(label: "配置文件", value: "\(o?.flclash?.path ?? "未找到")（\(fmtTime(o?.flclash?.mtime))）")
+                        }
                     }
 
                     DetailSection(icon: "lock.shield", title: "断网保护",
@@ -1312,8 +1368,7 @@ struct OverviewView: View {
                     }
 
                     DetailSection(icon: "checkmark.seal", title: "ClaudeGuard",
-                                  summary: cg?.fresh == true ? "运行中 · \(cgStateName(cg?.state))" : "未运行或状态过期",
-                                  summaryTone: s?.requireClaudeguard == false ? .neutral : (cgOK ? .ok : .bad), expanded: $openCG) {
+                                  summary: cgStatus.text, summaryTone: cgStatus.tone, expanded: $openCG) {
                         Line(label: "守护进程", value: cg?.fresh == true ? "运行中，保护\(cg?.protection_enabled == false ? "关闭" : "开启")" : "未运行或状态过期",
                              ok: cg?.fresh == true && cg?.protection_enabled != false)
                         Line(label: "出口判定", value: "\(cgStateName(cg?.state))（看到的出口 \(cg?.ip ?? "?")）", ok: cg?.state == "allowed")
@@ -1356,12 +1411,14 @@ struct OverviewView: View {
             out.append("代理已断开：Claude 被隔离，浏览器等其他程序正在用真实 IP 上网。重新打开 FlClash 后，检查通过会自动解除。")
         } else if s.guardInfo?.lockdown == true {
             out += (s.guardInfo?.reasons ?? []).map { "触发锁定时：" + $0 }
-            out.append("解决原因后，点顶部“解除锁定”重新检查。")
+            out.append(s.wantedKillswitch == true ? "解决原因后，点顶部“解除锁定”重新检查。" : "断网保护已关闭。正常解除锁定前，需要先恢复断网保护。")
         } else {
             out += s.guardInfo?.last_findings ?? []
-            if out.isEmpty && (s.observations?.egress_ok != true || s.observations?.claude_egress_ok != true) {
-                out.append("至少一个出口未通过核验，请查看当前出口。")
-            }
+        }
+        if !model.proxyOffIsolation {
+            out += exitIssues(s.observations)
+            let cg = claudeGuardStatus(s)
+            if cg.tone != .ok && cg.tone != .neutral { out.append("ClaudeGuard · " + cg.text + "。") }
         }
         if s.wantedKillswitch == true && s.killswitchComplete != true { out.append("断网保护规则不完整。") }
         if let others = s.observations?.exempt_others, !others.isEmpty {

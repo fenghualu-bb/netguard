@@ -118,6 +118,27 @@ class FlClashCoreDiscoveryTests(unittest.TestCase):
         self.assertEqual(self.rows((12, 0, 0, "/Applications/FlClash.app/Contents/MacOS/HelperService")), [])
 
 
+class ClashVergeCoreDiscoveryTests(unittest.TestCase):
+    def test_requires_exact_core_path_and_service_parent(self):
+        p = probes.Probes({"core_names": ["FlClashCore", "verge-mihomo"]})
+        service = {"pid": 40, "uid": 0, "gid": 20, "comm": p.VERGE_SERVICE}
+        verge = {"pid": 50, "ppid": 40, "uid": 0, "gid": 20, "comm": p.VERGE_CORE}
+        for candidate in (dict(verge, ppid=41), dict(verge, comm="/tmp/verge-mihomo")):
+            p.processes = lambda: [service, candidate]
+            self.assertEqual(p.find_core(), [])
+        p.processes = lambda: [service, verge]
+        core, = p.find_core()
+        self.assertTrue(core["privileged"])
+        self.assertEqual(core["proxy_client"], "Clash Verge")
+        p.processes = lambda: [service, dict(verge, gid=0)]
+        self.assertFalse(p.find_core()[0]["privileged"])
+
+    def test_two_clients_never_select_a_profile(self):
+        p = probes.Probes({"core_names": ["FlClashCore"]})
+        cores = [{"proxy_client": "FlClash"}, {"proxy_client": "Clash Verge"}]
+        self.assertTrue(p.proxy_config(cores)["ambiguous"])
+
+
 @unittest.skipUnless(CG_SRC, "set CG_SRC to a ClaudeGuard checkout")
 class ClaudeGuardSourceTests(unittest.TestCase):
     """Run against the actual upstream source tree."""

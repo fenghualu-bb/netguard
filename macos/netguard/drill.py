@@ -105,6 +105,9 @@ class Drill:
 
     # ---- the drill ----
     def preconditions(self):
+        cores = self.p.find_core()
+        if not cores or any(c.get("proxy_client", "FlClash") != "FlClash" for c in cores):
+            raise DrillAbort("自动断线演练仅支持 FlClash，当前代理未变更")
         state = self.svc.read_state()
         guard = self.svc.read_guard()
         integ = self.svc.pf.integrity(state.get("rules_fp"))

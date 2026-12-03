@@ -50,7 +50,7 @@ Windows 版 NetGuard 的 macOS 适配版：给 Claude 用的**断网保护（kil
 
 - macOS 13 及以上，Apple Silicon 或 Intel（目标机器：M2，macOS 15.x）
 - Xcode Command Line Tools：`xcode-select --install`。它提供 Python 3.9+ 和编译菜单栏程序用的 swiftc，不需要完整的 Xcode
-- **FlClash**，开启 **TUN** 并已授权内核（FlClash 会弹出密码框，把内核改成 root 所有的 setuid 程序），TUN 地址保持默认的 198.18.0.1/16，建议用全局模式，并设为**登录时启动**
+- **FlClash** 或使用服务模式的 **Clash Verge Rev**，开启 **TUN**，使用全局模式，并设为**登录时启动**。一次只运行一个代理内核。NetGuard 通过 Clash Verge 服务启动的内核和其本地控制连接核对实时模式，再核实探测端口归属。自动断线演练仍只支持 FlClash。
 - **ClaudeGuard**：上游 macOS 版（[ivblz/ClaudeGuard](https://github.com/ivblz/ClaudeGuard)；v1 为 MIT 许可，v2 起为 GPL-3.0），已加入白名单 IP
 
 ## 安装（每条 `sudo` 命令都由你本人在“终端”里运行）

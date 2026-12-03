@@ -449,31 +449,45 @@ class Service:
                 f.append(events.finding("egress", "普通出口未取得%s，保持锁定" % self.because(why)))
             if ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
-            cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=bool(state.get("claude_block")))
+            isolated = bool(state.get("claude_block"))
+            if isolated and not state.get("killswitch"):
+                cip, cwhy = None, "锁定期间断网保护未开启，暂停 Claude 出口核验"
+            elif not tun or route != tun or self.probes.route_interface() != tun:
+                cip, cwhy = None, "未确认公网路由经过 TUN，暂停 Claude 出口核验"
+            else:
+                cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=isolated)
+                cwhy = self.probes.why.get("claude") if not cip else None
             obs["claude_egress"] = cip
             obs["claude_egress_ok"] = config.ip_in_whitelist(cip, wl)
-            cwhy = self.probes.why.get("claude") if not cip else None
             obs["claude_egress_why"] = cwhy
             if require and not cip:
                 f.append(events.finding("egress_claude", "claude.ai 出口未取得%s，保持锁定" % self.because(cwhy)))
             if cip and wl and not obs["claude_egress_ok"]:
                 f.append(events.finding("egress_claude", "claude.ai 出口 %s 不在白名单" % cip))
         cores = self.probes.find_core()
-        obs["core"] = {"running": bool(cores), "privileged": any(c["privileged"] for c in cores),
-                       "uid": cores[0]["uid"] if cores else None, "gid": cores[0]["gid"] if cores else None}
-        version = self.probes.flclash_version()
+        fl = self.probes.proxy_config(cores)
+        client = fl.get("client") or "代理"
+        privileged = [core for core in cores if core["privileged"]]
+        core = next(iter(privileged or cores), {})
+        obs["core"] = {"running": bool(cores), "privileged": bool(privileged) and not fl.get("ambiguous", False),
+                       "uid": core.get("uid"), "gid": core.get("gid"), "client": fl.get("client")}
+        version = self.probes.flclash_version() if client == "FlClash" else None
         obs["flclash_version"] = version
         obs["core"]["renamed"] = any(c.get("renamed") for c in cores)
         # A FlClash update replaces the setuid core, so its TUN authorization is lost.
         reauth = bool(version and state.get("flclash_authorized_version")
                       and version != state.get("flclash_authorized_version"))
         obs["flclash_reauth"] = reauth and not obs["core"]["privileged"]
-        if not cores:
-            f.append(events.finding("core", "FlClash 内核未运行"))
+        if fl.get("ambiguous"):
+            f.append(events.finding("core", "同时检测到 FlClash 和 Clash Verge，无法确认当前代理"))
+        elif not cores:
+            f.append(events.finding("core", "未检测到受支持的代理内核（FlClash 或 Clash Verge）"))
         elif not obs["core"]["privileged"]:
-            f.append(events.finding("core", "FlClash 内核未获授权（TUN 未开启），断网保护会拦住它的流量" + (
+            f.append(events.finding("core", "%s 内核未获授权（TUN 未开启），断网保护会拦住它的流量" % client + (
                 "。FlClash 刚从 %s 更新到 %s，请在 FlClash 里重新开启 TUN 并按提示输入密码授权内核"
                 % (state.get("flclash_authorized_version"), version) if reauth else "")))
+        elif require and state.get("killswitch") and {c["gid"] for c in privileged} != {state.get("core_gid")}:
+            f.append(events.finding("core", "代理内核身份与当前断网规则不一致，保持锁定"))
         if direct_down:
             pass  # reported once as proxy_down above
         elif not tun:
@@ -482,13 +496,15 @@ class Service:
             f.append(events.finding("tun", "TUN 虚拟网卡未连接" + (
                 "（发现 %s 不在配置的 %s 内：FlClash 可能改了 TUN 地址，请核对 FlClash 的 TUN 设置或 config.json 的 tun_v4）"
                 % ("、".join("%s %s" % t for t in others[:3]), cfg["tun_v4"]) if others else "")))
-        elif route and route != tun:
+        elif (require or route) and route != tun:
             f.append(events.finding("tun", "TUN 已连接，但公网流量没有经过它（路由指向 %s）" % route))
-        obs["flclash_ui"] = self.probes.flclash_ui()
-        fl = self.probes.flclash_config()
+        obs["flclash_ui"] = self.probes.flclash_ui() if client == "FlClash" else bool(cores) and not fl.get("ambiguous")
         obs["flclash"] = fl
         if cfg["require_global_mode"] and fl.get("mode") in ("rule", "direct") and not direct_down:
-            f.append(events.finding("mode", "FlClash 是%s模式，不是全局模式" % {"rule": "规则", "direct": "直连"}[fl["mode"]]))
+            f.append(events.finding("mode", "%s 是%s模式，不是全局模式" % (
+                client, {"rule": "规则", "direct": "直连"}[fl["mode"]])))
+        elif cfg["require_global_mode"] and client == "Clash Verge" and fl.get("mode") != "global" and not direct_down:
+            f.append(events.finding("mode", "无法从 Clash Verge 正在运行的内核确认全局模式"))
         moved = (state.get("direct_check") or {}).get("moved") if self.direct_on(state) else None
         if moved:
             f.append(events.finding("anthropic_moved", "Claude 主站解析到 Anthropic 网段以外的地址：%s"
@@ -496,10 +512,12 @@ class Service:
         if state.get("killswitch") and integ is not None:
             obs["integrity"] = integ
             # As on Windows: a failed read is not proof of missing rules (shown in status only).
-            if not integ.get("complete") and not integ.get("read_error"):
+            if not integ.get("complete") and (require or not integ.get("read_error")):
                 f.append(events.finding("killswitch", "断网保护规则不完整" + (
                     "（pf 主规则集缺少 com.apple/* 锚点，可能开启了“互联网共享”）"
                     if integ.get("pf_enabled") and not integ.get("main_anchor_ref") else "")))
+            if require and integ.get("token_live") is not True:
+                f.append(events.finding("killswitch", "无法确认断网保护的 pf 启用引用有效"))
             if integ.get("complete"):
                 permits = self.foreign_permits(direct=bool(state.get("direct")), tunnel=tun)
                 obs["foreign_permits"] = ["%s：%s" % p for p in permits]
@@ -519,6 +537,11 @@ class Service:
                     f.append(events.finding("guard_off", "ClaudeGuard 的保护被关闭"))
                 if cg.get("error"):
                     f.append(events.finding("guard_helper", "ClaudeGuard 执行出错：%s" % str(cg["error"])[:120]))
+                if require and (cg.get("network_blocked") is True or cg.get("network_ok") is False):
+                    f.append(events.finding("guard_egress", "ClaudeGuard 的网络助手仍在拦截或未确认放行，保持锁定"))
+                elif require and cg.get("state") != "allowed":
+                    f.append(events.finding("guard_egress", "ClaudeGuard 尚未放行 Claude（出口状态：%s），保持锁定"
+                                            % {"offline": "未验证", "blocked": "已拦截"}.get(cg.get("state"), "未知")))
             if cg["installed"]:
                 if cg.get("helper_loaded") is False:
                     f.append(events.finding("guard_helper", "ClaudeGuard 的 root 网络助手（com.claudeguard.helper）未运行"))
@@ -535,6 +558,8 @@ class Service:
                                   % ("、".join(cg.get("app_installed") or []), cg.get("app_path")))
                 if broken:
                     f.append(events.finding("claude_path", "；".join(broken)))
+        if require and tun and not direct_down and (self.probes.tun_interface(), self.probes.route_interface()) != (tun, route):
+            f.append(events.finding("tun", "核验期间 TUN 或路由发生变化，保持锁定"))
         return f, obs
 
     def foreign_permits(self, direct=False, tunnel=None):
@@ -895,7 +920,12 @@ class Service:
         self._require_whitelist()
         cores = self.probes.find_core()
         if not cores:
-            raise UserError("FlClash 内核没有运行。请先打开 FlClash，开启 TUN 并确认能上网，再开启断网保护。")
+            raise UserError("受支持的代理内核没有运行。请开启 FlClash 或 Clash Verge 的 TUN，确认能上网再继续。")
+        current = self.probes.proxy_config(cores)
+        if current.get("ambiguous"):
+            raise UserError("同时检测到 FlClash 和 Clash Verge，拒绝开启断网保护。")
+        if self.cfg["require_global_mode"] and current.get("client") == "Clash Verge" and current.get("mode") != "global":
+            raise UserError("无法确认 Clash Verge 的实时全局模式，拒绝开启断网保护。")
         privileged = [c for c in cores if c["privileged"]]
         if not privileged:
             raise UserError("FlClash 内核没有以 root 运行（TUN 未授权）。请在 FlClash 里开启 TUN 并按提示输入密码授权内核；"
@@ -1089,8 +1119,7 @@ class Service:
                 out("当前没有自动防护锁定。")
                 return
             if not state["killswitch"]:
-                raise UserError("断网保护未开启，拒绝解除锁定（与 Windows 版相同）。先开启断网保护再解除；"
-                                "或用“关闭断网保护”，它会一并解除锁定但不做检查。")
+                raise UserError("断网保护未开启，拒绝解除锁定。请先恢复断网保护，再做完整核验。")
             integ = self.ensure_rules(state)
             findings, _ = self.observe(state, integ, require=True)
             if findings:
@@ -1220,13 +1249,20 @@ class Service:
         row(bool(self.cfg["whitelist"]), "白名单", "%d 项" % len(self.cfg["whitelist"]))
         row(obs["egress_ok"], "普通出口在白名单", str(obs["egress"]))
         row(obs["claude_egress_ok"], "claude.ai 出口在白名单", str(obs["claude_egress"]))
-        row(obs["core"]["running"] and obs["core"]["privileged"], "FlClash 内核以 root 运行（TUN 已授权）")
+        profile = obs.get("flclash") or {}
+        client = profile.get("client") or "代理"
+        row(obs["core"]["running"] and obs["core"]["privileged"], "%s 内核以 root 运行（TUN 已授权）" % client)
         row(bool(obs["tun"]), "TUN 网卡", str(obs["tun"]))
         row(bool(obs["tun"]) and obs.get("route") == obs["tun"], "公网流量经过 TUN", "路由接口 %s" % obs.get("route"))
-        mode = (obs.get("flclash") or {}).get("mode")
+        if state["killswitch"]:
+            mismatches = [item["text"] for item in findings if item["key"] in ("core", "tun")]
+            row(not mismatches, "当前代理与断网规则匹配", "；".join(mismatches))
+        mode = profile.get("mode")
         if self.cfg["require_global_mode"]:
             if mode in ("global", "rule", "direct"):
-                row(mode == "global", "FlClash 全局模式", {"global": "全局", "rule": "规则", "direct": "直连"}[mode])
+                row(mode == "global", "%s 全局模式" % client, {"global": "全局", "rule": "规则", "direct": "直连"}[mode])
+            elif client == "Clash Verge":
+                row(False, "Clash Verge 全局模式", "无法从正在运行的内核读取")
             else:
                 # Same rule as the watch: an unreadable FlClash config is not proof of a wrong
                 # mode (a FlClash update may move or reformat it), so it is reported, not failed.
@@ -1267,6 +1303,10 @@ class Service:
                 "状态 %s，%s 秒前更新" % (cg.get("state"), cg.get("age")))
             row(cg.get("protection_enabled") is not False, "ClaudeGuard 保护开启")
             row(cg.get("helper_loaded") is True, "ClaudeGuard root 网络助手在运行")
+            row(cg.get("state") == "allowed" and cg.get("network_blocked") is not True and cg.get("network_ok") is not False,
+                "ClaudeGuard 已验证出口并放行 Claude",
+                "网络助手未放行" if cg.get("network_blocked") is True or cg.get("network_ok") is False else
+                {"allowed": "已放行", "offline": "出口未验证", "blocked": "已拦截"}.get(cg.get("state"), "状态未知"))
             out("ℹ️ ClaudeGuard 兼容补丁：%s" % {"patched": "已应用", "original": "未应用（原版 61b61e1）",
                                                "unknown": "未知版本（ClaudeGuard 可能已升级）"}.get(cg.get("cg_patch"), "—"))
             row(cg.get("cli_hooked") is not False, "claude 命令经过 ClaudeGuard",
@@ -1281,4 +1321,4 @@ class Service:
         guard = self.read_guard()
         row(not guard["lockdown"], "没有自动防护锁定", "；".join(guard.get("reasons") or []))
         out("界面绿色只表示当前检查通过；真实停代理、睡眠唤醒、切换网络需另行验收（见 macos/ACCEPTANCE.md）。")
-        return all(rows)
+        return all(rows) and not findings

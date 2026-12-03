@@ -236,6 +236,12 @@ class FakeProbes:
         return {"mode": self.mode, "path": "/Users/alice/Library/Application Support/com.follow.clash/config.yaml",
                 "mtime": 1, "source": "config.yaml"}
 
+    def proxy_config(self, cores):
+        clients = {core.get("proxy_client", "FlClash") for core in cores}
+        if len(clients) > 1:
+            return {"mode": None, "ambiguous": True}
+        return dict(self.flclash_config(), client=next(iter(clients), "FlClash"))
+
     def route_interface(self, target="1.1.1.1"):
         return self.route if self.route is not None else self.tun
 
