@@ -164,6 +164,18 @@ ClaudeGuard 和规则完整性检查保持不变，有一项不通过就保持�
 4. 按地域返回不同地址的 CDN：代理断开时后台会用系统 DNS 再解析一次补进拦截表，但第一次解析前有一个很短的空档。
 5. 断线演练（`drill`）只用于整机断网模式；直连模式请按 ACCEPTANCE.md 第 21–23 项验收。
 
+## Claude 专用出口（可选）
+
+机场节点的出口 IP 由服务商决定，换线路、换节点都会变。默认设置下普通出口也必须在白名单，所以每变一次都会锁定 Claude。如果你只在意 Claude 的出口，可以让代理把 Claude 单独送到一个固定出口，其他流量照常走会变的节点：
+
+1. 在代理里新建一个只给 Claude 用的分组（例如住宅静态代理，用链式代理 `dialer-proxy` 接在机场节点后面），分组里不要放备用线路，这样它不通时 Claude 直接连不上，不会悄悄换出口。
+2. 把 `claude.ai`、`claude.com`、`anthropic.com`、`anthropic.ai`、`claudeusercontent.com`、`claude.usercontent.com` 和 Anthropic 官方网段的规则放在最前面，指向这个分组，代理切到**规则模式**。
+3. `config.json` 里设 `"exit_check": "claude"` 和 `"require_global_mode": false`，白名单只留 Claude 的固定出口。
+
+这样改之后断网保护不变：代理断开时照样隔离 Claude；发往 Anthropic 网段的流量不走 TUN 一律拒绝（规则写错把 Claude 分到 DIRECT 也连不上）。变化的是：普通出口不再锁定 Claude；`enable`、解除锁定和快速出口检查改看 claude.ai 的出口。
+
+`require_claudeguard` 设为 `false` 后 NetGuard 不再要求 ClaudeGuard。不装 ClaudeGuard 时少了它的两样东西：`/etc/hosts` 对列表外 Claude 子域名的兜底拦截，以及 `claude` 命令启动前的出口检查。NetGuard 的隔离和 Anthropic 网段拦截都不依赖 ClaudeGuard。
+
 ## 与 ClaudeExitGuard 的关系
 
 “Claude 退出监控”（ClaudeExitGuard）的识别和清理逻辑已经并入 NetGuard 后台：同一套识别引擎同时负责隔离和退出后清理，由 root 后台执行，不会被普通程序关掉，而且不会出现两个工具重复扫描。确认 NetGuard 新版工作正常（ACCEPTANCE.md 第 24 项）后，可以用 ClaudeExitGuard 自带的 `scripts/uninstall.sh` 卸载它，它的处理记录会保留。两者同时运行也不会互相误杀，只是重复做同一件事。
@@ -268,6 +280,7 @@ sudo bash /Library/NetGuard/uninstall.sh --purge  # 全部删除
 | `require_global_mode` | `true` | FlClash 不是全局模式时记为异常 |
 | `anthropic_v4` / `anthropic_v6` | 官方网段（2026-11-11 核对） | 来源：platform.claude.com/docs/en/api/ip-addresses |
 | `require_claudeguard` | `true` | ClaudeGuard 没在运行时报中危异常 |
+| `exit_check` | `"both"` | 哪些出口必须在白名单：`both` 普通出口和 claude.ai 出口都要；`claude` 只看 claude.ai 出口，普通出口只显示不核对（见“Claude 专用出口”） |
 | `proxy_down` | `"block"` | 代理断开时：`block` 整机断网；`direct` 允许直连且立即隔离 Claude（用 `netguard proxy-down` 切换，会自检） |
 | `claude_cleanup` | `"full"` | Claude 桌面版退出后：`full` 清理残留并结束单独运行的 Claude Code；`desktop` 只清理桌面版残留；`off` 不清理 |
 

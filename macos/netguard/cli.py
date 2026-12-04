@@ -46,7 +46,7 @@ def print_status(status, out=print):
     if guard.get("lockdown"):
         out("    锁定原因：" + "；".join(guard.get("reasons") or []))
     out("  普通出口：%s %s   claude.ai 出口：%s %s" % (
-        obs.get("egress"), "✓" if obs.get("egress_ok") else "✗",
+        obs.get("egress"), "（只显示，不核对）" if obs.get("egress_checked") is False else "✓" if obs.get("egress_ok") else "✗",
         obs.get("claude_egress"), "✓" if obs.get("claude_egress_ok") else "✗"))
     fl = obs.get("flclash") or {}
     if obs.get("claude_egress_why"):

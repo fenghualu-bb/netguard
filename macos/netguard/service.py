@@ -414,6 +414,18 @@ class Service:
         return True
 
     # ------------------------------------------------------------------ observation
+    def checks_ordinary_exit(self):
+        return self.cfg.get("exit_check", "both") != "claude"
+
+    def decisive_exit(self, max_time=None):
+        """(ip, label) of the exit that must be whitelisted outside a full check."""
+        if self.checks_ordinary_exit():
+            url, label = self.cfg["check_url"], "出口"
+        else:
+            url, label = self.cfg["claude_check_url"], "claude.ai 出口"
+        ip = self.probes.egress(url, max_time=max_time) if max_time else self.probes.egress(url)
+        return ip, label
+
     @staticmethod
     def because(why):
         return "（%s）" % why if why else ""
@@ -442,13 +454,17 @@ class Service:
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
         else:
             ip = self.probes.egress(cfg["check_url"])
+            ordinary = self.checks_ordinary_exit()
             obs["egress"] = ip
             obs["egress_ok"] = config.ip_in_whitelist(ip, wl)
+            obs["egress_checked"] = ordinary
             why = self.probes.why.get("egress") if not ip else None
             obs["egress_why"] = why
-            if require and not ip:
+            # exit_check "claude": the ordinary exit is informational (other traffic may use
+            # nodes whose address changes); only claude.ai's exit decides.
+            if ordinary and require and not ip:
                 f.append(events.finding("egress", "普通出口未取得%s，保持锁定" % self.because(why)))
-            if ip and wl and not obs["egress_ok"]:
+            if ordinary and ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
             isolated = bool(state.get("claude_block"))
             if isolated and not state.get("killswitch"):
@@ -819,6 +835,7 @@ class Service:
             "whitelist": self.cfg["whitelist"], "block_lan_dns": self.cfg["block_lan_dns"],
             "require_claudeguard": self.cfg["require_claudeguard"],
             "require_global_mode": self.cfg["require_global_mode"],
+            "exit_check": self.cfg["exit_check"],
             "last_event": last[-1] if last else None,
             "source": util.read_json(paths.SOURCE, None),
             "claude": self.claude_status(),
@@ -867,7 +884,7 @@ class Service:
             return False
         if self.direct_on(state) and not self.probes.tun_interface():
             return True  # direct mode: the proxy went away, isolate Claude now (ifconfig, ~1 ms)
-        ip = self.probes.egress(self.cfg["check_url"], max_time=2)
+        ip, _ = self.decisive_exit(max_time=2)
         return bool(ip) and not config.ip_in_whitelist(ip, wl)
 
     def watch(self, forever=True):
@@ -943,8 +960,11 @@ class Service:
         ip = self.probes.egress(self.cfg["check_url"])
         if not ip:
             raise UserError("当前无法通过代理联网，拒绝开启，以免整机断网。")
-        if not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
-            raise UserError("当前出口 %s 不在白名单，请先让 FlClash 回到正常节点再开启。" % ip)
+        decisive, label = (ip, "出口") if self.checks_ordinary_exit() else self.decisive_exit()
+        if not decisive:
+            raise UserError("当前取不到%s，拒绝开启。请确认代理里 Claude 的线路可用。" % label)
+        if not config.ip_in_whitelist(decisive, self.cfg["whitelist"]):
+            raise UserError("当前%s %s 不在白名单，请先让代理回到正常线路再开启。" % (label, decisive))
         return gids[0], ip
 
     def direct_canary(self):
@@ -973,8 +993,12 @@ class Service:
         ip = self.probes.egress(self.cfg["check_url"])
         if not ip:
             problems.append("开启后无法通过代理联网")
-        elif not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
-            problems.append("开启后出口 %s 不在白名单" % ip)
+        else:
+            decisive, label = (ip, "出口") if self.checks_ordinary_exit() else self.decisive_exit()
+            if not decisive:
+                problems.append("开启后取不到%s" % label)
+            elif not config.ip_in_whitelist(decisive, self.cfg["whitelist"]):
+                problems.append("开启后%s %s 不在白名单" % (label, decisive))
         if direct:
             physical, leaked = self.direct_canary()
             for iface in leaked:
@@ -1165,14 +1189,15 @@ class Service:
             ip = self.probes.egress(self.cfg["check_url"])
             cip = self.probes.claude_egress(self.cfg["claude_check_url"], isolated=bool(state.get("claude_block")))
             wl = self.cfg["whitelist"]
-            if not wl or not config.ip_in_whitelist(ip, wl) or not config.ip_in_whitelist(cip, wl):
+            ordinary_ok = config.ip_in_whitelist(ip, wl) if self.checks_ordinary_exit() else bool(ip)
+            if not wl or not ordinary_ok or not config.ip_in_whitelist(cip, wl):
                 raise UserError("出口尚未回到白名单（普通出口 %s，Claude 看到 %s），保持隔离。请先把 FlClash 切回正常模式。"
                                 % (ip, cip))
             state["claude_block"] = False
             self.refresh_rules(state)
-        events.add("unisolate", "已解除 Claude 隔离（出口 %s 已核实在白名单）" % ip,
+        events.add("unisolate", "已解除 Claude 隔离（Claude 出口 %s 已核实在白名单）" % cip,
                    [events.finding("user", "用户退出真实 IP 模式")])
-        out("已解除 Claude 隔离，出口 %s。" % ip)
+        out("已解除 Claude 隔离，Claude 出口 %s。" % cip)
 
     def recover(self, out=print):
         """Emergency: remove NetGuard's rules even if the lock is held by a stuck process."""
@@ -1321,7 +1346,10 @@ class Service:
             out("%s %s%s" % ("✅" if ok else "❌", label, ("：" + detail) if detail else ""))
 
         row(bool(self.cfg["whitelist"]), "白名单", "%d 项" % len(self.cfg["whitelist"]))
-        row(obs["egress_ok"], "普通出口在白名单", str(obs["egress"]))
+        if self.checks_ordinary_exit():
+            row(obs["egress_ok"], "普通出口在白名单", str(obs["egress"]))
+        else:
+            row(bool(obs["egress"]), "普通流量能经代理联网（出口只显示，不核对）", str(obs["egress"]))
         row(obs["claude_egress_ok"], "claude.ai 出口在白名单", str(obs["claude_egress"]))
         profile = obs.get("flclash") or {}
         client = profile.get("client") or "代理"

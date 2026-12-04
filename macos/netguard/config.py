@@ -45,6 +45,11 @@ DEFAULTS = {
     # "full" = also a stand-alone Claude Code, "desktop" = only Desktop's leftovers, "off".
     "claude_cleanup": "full",
     "require_claudeguard": True,
+    # Which exits must be in the whitelist. "both" = the ordinary exit and claude.ai's exit.
+    # "claude" = only claude.ai's exit; the ordinary exit is still shown but never locks Claude.
+    # Use "claude" when the proxy sends Claude to its own fixed exit (rule mode with a dedicated
+    # group) while other traffic uses nodes whose address changes.
+    "exit_check": "both",
     # Public addresses used only to prove that a direct physical-interface connection fails.
     "bypass_probe_targets": ["1.1.1.1", "1.0.0.1"],
 }
@@ -101,6 +106,8 @@ def validate(data):
         raise ConfigError('block_lan_dns 只能是 true、false 或 "auto"')
     if cfg["proxy_down"] not in ("block", "direct"):
         raise ConfigError('proxy_down 只能是 "block" 或 "direct"')
+    if cfg["exit_check"] not in ("both", "claude"):
+        raise ConfigError('exit_check 只能是 "both" 或 "claude"')
     if cfg["claude_cleanup"] not in ("full", "desktop", "off"):
         raise ConfigError('claude_cleanup 只能是 "full"、"desktop" 或 "off"')
     targets = []

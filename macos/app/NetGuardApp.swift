@@ -77,6 +77,8 @@ struct NGObs: Decodable {
     var claude_egress_ok: Bool?
     var egress_why: String?
     var claude_egress_why: String?
+    /// false when NetGuard only checks Claude's exit (exit_check "claude").
+    var egress_checked: Bool?
     var core: NGCore?
     var tun: String?
     var route: String?
@@ -86,6 +88,11 @@ struct NGObs: Decodable {
     var exempt_others: [String]?
     var proxy_up: Bool?
     var proxy_down_direct: Bool?
+
+    /// Whether the ordinary exit decides anything; false = shown for information only.
+    var ordinaryChecked: Bool { egress_checked != false }
+    /// The ordinary exit's verdict as the UI weighs it (passes when it is not checked).
+    var ordinaryOK: Bool? { ordinaryChecked ? egress_ok : true }
 
     var exitMissingFromClaudeGuard: String? {
         guard egress_ok == true, claudeguard?.fresh == true,
@@ -383,7 +390,7 @@ final class Model: ObservableObject {
         if s.wantedKillswitch != true { return .off }
         if s.realip == true || s.claudeBlock == true || s.guardInfo?.enabled == false { return .warn }
         if !(s.guardInfo?.last_findings ?? []).isEmpty { return .warn }
-        if s.observations?.egress_ok != true || s.observations?.claude_egress_ok != true { return .warn }
+        if s.observations?.ordinaryOK != true || s.observations?.claude_egress_ok != true { return .warn }
         let guardStatus = claudeGuardStatus(s)
         if guardStatus.tone != .ok && guardStatus.tone != .neutral { return .warn }
         return .ok
@@ -663,10 +670,10 @@ func claudeGuardStatus(_ s: NGStatus?) -> (text: String, tone: Tone) {
 }
 
 func exitIssues(_ o: NGObs?) -> [String] {
-    let checks = [
-        ("普通流量", o?.egress, o?.egress_ok, o?.egress_why),
-        ("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why),
-    ]
+    var checks = [("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why)]
+    if o?.ordinaryChecked != false {
+        checks.insert(("普通流量", o?.egress, o?.egress_ok, o?.egress_why), at: 0)
+    }
     return checks.compactMap { name, ip, ok, reason in
         if ok == true && ip != nil { return nil }
         if let ip = ip, ok == false { return "\(name) 出口 \(ip) 不在白名单。" }
@@ -1045,17 +1052,19 @@ struct HeroCard: View {
                 if o?.proxy_down_direct == true {
                     Text("代理已断开").font(.system(size: 21, weight: .semibold, design: .rounded))
                     Chip(text: "Claude 已隔离", tone: .warn)
-                } else if let ip = o?.egress {
+                } else if let ip = (o?.ordinaryChecked == false ? o?.claude_egress : o?.egress) {
                     HStack(spacing: 6) {
                         Text(ip).font(.system(size: 21, weight: .semibold, design: .monospaced)).textSelection(.enabled)
                         Button { copyText(ip) } label: { Image(systemName: "doc.on.doc") }
                             .buttonStyle(.borderless).foregroundStyle(.secondary)
                             .help("复制出口 IP").accessibilityLabel("复制出口 IP")
                     }
-                    Chip(text: o?.egress_ok == true ? "在白名单内" : "不在白名单", tone: tone(o?.egress_ok))
+                    let ok = o?.ordinaryChecked == false ? o?.claude_egress_ok : o?.egress_ok
+                    Chip(text: (ok == true ? "在白名单内" : "不在白名单")
+                         + (o?.ordinaryChecked == false ? " · Claude 专用出口" : ""), tone: tone(ok))
                 } else {
                     Text("未取得").font(.system(size: 21, weight: .semibold, design: .rounded))
-                    Chip(text: o?.egress_why ?? "等待检查", tone: .warn)
+                    Chip(text: (o?.ordinaryChecked == false ? o?.claude_egress_why : o?.egress_why) ?? "等待检查", tone: .warn)
                 }
             }
         }
@@ -1073,8 +1082,8 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
         ? profile?.mode == "global" : !["rule", "direct"].contains(profile?.mode ?? ""))
     let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun && modeOK
     let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
-    let exitOK = o?.egress != nil && o?.claude_egress != nil
-        && o?.egress_ok == true && o?.claude_egress_ok == true
+    let exitOK = (o?.ordinaryChecked == false || o?.egress != nil) && o?.claude_egress != nil
+        && o?.ordinaryOK == true && o?.claude_egress_ok == true
     let claude: (text: String, tone: Tone)
     if overall == .stale {
         claude = ("状态待核实", .neutral)
@@ -1474,7 +1483,7 @@ struct RealIpWizard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             WizardStep(number: 3, title: "核对出口并退出", done: false) {
-                Line(label: "普通出口", value: o?.egress ?? "未取得", ok: o?.egress_ok)
+                Line(label: "普通出口", value: o?.egress ?? "未取得", ok: o?.ordinaryChecked == false ? nil : o?.egress_ok)
                 Line(label: "claude.ai", value: o?.claude_egress ?? "未取得", ok: o?.claude_egress_ok)
                 HStack {
                     Spacer()
@@ -2176,7 +2185,7 @@ struct MenuHeader: View {
             Text("代理已断开：其他程序可直连，Claude 已隔离").font(.caption).foregroundStyle(.secondary)
         } else {
             VStack(spacing: 5) {
-                exitLine("普通流量", o?.egress, o?.egress_ok, o?.egress_why)
+                exitLine("普通流量", o?.egress, o?.ordinaryChecked == false ? nil : o?.egress_ok, o?.egress_why)
                 exitLine("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why)
             }
         }

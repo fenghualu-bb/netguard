@@ -26,7 +26,8 @@ stop only at the few points listed under "When to involve the user".
    it automatically; re-run it after reinstalling ClaudeGuard, then `claudeguard doctor`.
 4. Never use `disable`, `guard-off`, `recover`, DIRECT mode, `proxy-down direct`, `cleanup off`, a wider
    whitelist or a longer grace period to make a failure disappear. Switching `proxy-down` or `cleanup` is the
-   user's decision only. Diagnose read-only first (`netguard status`, `netguard events -n 50`,
+   user's decision only. So are `exit_check`, `require_global_mode` and `require_claudeguard` in
+   `config.json` (README "Claude 专用出口"): change them only when the user asked for that setup. Diagnose read-only first (`netguard status`, `netguard events -n 50`,
    `/Library/NetGuard/netguard.log`). Lift a lockdown only with `netguard release`.
 5. Never run `macos/ci/integration.sh` on the user's Mac (it is for disposable CI VMs only).
 6. Do not commit runtime files, node/subscription data, tokens or the user's IPs.
