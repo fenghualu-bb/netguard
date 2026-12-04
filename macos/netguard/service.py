@@ -1423,6 +1423,8 @@ class Service:
                 "ClaudeGuard 跟上了已安装的 Claude", "桌面版：%s；Claude Code：%s" % (
                     installed("app_installed", "app_path_ok"), installed("cli_installed", "cli_path_ok")))
         guard = self.read_guard()
-        row(not guard["lockdown"], "没有自动防护锁定", "；".join(guard.get("reasons") or []))
+        # Reasons are kept after a release for the record; show them only while still locked.
+        row(not guard["lockdown"], "没有自动防护锁定",
+            "；".join(guard.get("reasons") or []) if guard["lockdown"] else "")
         out("界面绿色只表示当前检查通过；真实停代理、睡眠唤醒、切换网络需另行验收（见 macos/ACCEPTANCE.md）。")
         return all(rows) and not findings

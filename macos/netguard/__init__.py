@@ -4,4 +4,4 @@ Runs on the stock macOS Command Line Tools Python (3.9+) with the standard
 library only. Root-owned code lives in /Library/NetGuard/lib.
 """
 
-VERSION = "1.3.7-mac"
+VERSION = "1.3.8-mac"

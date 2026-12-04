@@ -282,6 +282,16 @@ class SwitchAndVerifyTests(unittest.TestCase):
         self.assertFalse(svc.verify(out=lambda *_: None))
         self.assertEqual(pf.direct, AUX)  # canary always removed
 
+    def test_verify_hides_reasons_of_a_released_lockdown(self):
+        svc, pf, pr, clock, kills, notes = enabled(self)
+        guard = svc.read_guard()
+        guard.update(lockdown=False, reasons=["普通出口 192.0.2.9 不在白名单"])  # kept after release
+        svc.write_guard(guard)
+        lines = []
+        svc.verify(out=lines.append)
+        row = next(l for l in lines if "没有自动防护锁定" in l)
+        self.assertNotIn("192.0.2.9", row)
+
     def test_disable_leaves_no_table_behind(self):
         svc, pf, pr, clock, kills, notes = enabled(self)
         svc.disable(out=lambda *_: None)
