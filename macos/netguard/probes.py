@@ -97,6 +97,10 @@ CURL_REASONS = {
 }
 
 
+# curl exit codes worth one immediate retry: TLS handshake failed, empty reply, connection reset.
+QUICK_TRANSIENT = (35, 52, 56)
+
+
 def curl_reason(result):
     """Plain-language reason a trace request failed (None = it succeeded)."""
     if result.returncode == 0:
@@ -256,6 +260,12 @@ class Probes:
         if interface:
             args += ["--interface", interface, "--proxy", "", "--fail"]
         result = self.runner(args + [url], timeout=max_time + 4)
+        # A slow node now and then fails one TLS handshake or drops one connection. Try once
+        # more so a single hiccup is not reported as "exit not obtained" (and does not refuse
+        # enable or release). Not for timeouts (bounded check time), quick re-reads between full
+        # checks, or interface-pinned bypass tests.
+        if result.returncode in QUICK_TRANSIENT and not interface and max_time >= 5:
+            result = self.runner(args + [url], timeout=max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
         return parse_trace(result.stdout) if result.returncode == 0 else None
 

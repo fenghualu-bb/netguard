@@ -1084,6 +1084,10 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
     let exitOK = (o?.ordinaryChecked == false || o?.egress != nil) && o?.claude_egress != nil
         && o?.ordinaryOK == true && o?.claude_egress_ok == true
+    let claudeOnly = o?.ordinaryChecked == false
+    let shownExit = claudeOnly ? o?.claude_egress : o?.egress
+    let shownWhy = claudeOnly ? o?.claude_egress_why : o?.egress_why
+    let exitMissing = o?.claude_egress == nil || (!claudeOnly && o?.egress == nil)
     let claude: (text: String, tone: Tone)
     if overall == .stale {
         claude = ("状态待核实", .neutral)
@@ -1111,11 +1115,13 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
         ChainNode(symbol: "lock.shield", title: "断网保护",
                   detail: rulesOK ? "\(plain(s?.integrity?.rule_count)) 条规则完整" : (s?.wantedKillswitch == true ? "规则不完整" : "未开启"),
                   tone: rulesOK ? .ok : (s?.wantedKillswitch == true ? .bad : .warn)),
-        ChainNode(symbol: "globe", title: "出口 IP",
-                  detail: proxyOff ? "暂停检测" : (o?.egress ?? (o?.egress_why ?? "未取得")),
-                  tone: proxyOff ? .neutral : (o?.egress == nil || o?.claude_egress == nil ? .warn : (exitOK ? .ok : .bad))),
+        ChainNode(symbol: "globe", title: claudeOnly ? "Claude 出口" : "出口 IP",
+                  detail: proxyOff ? "暂停检测" : (shownExit ?? (shownWhy ?? "未取得")),
+                  tone: proxyOff ? .neutral : (exitMissing ? .warn : (exitOK ? .ok : .bad))),
+    ] + (s?.requireClaudeguard == false ? [] : [
         ChainNode(symbol: "checkmark.seal", title: "ClaudeGuard",
                   detail: cgStatus.text, tone: cgStatus.tone),
+    ]) + [
         ChainNode(symbol: "sparkle", title: "Claude",
                   detail: claude.text, tone: claude.tone),
     ]
@@ -1386,6 +1392,7 @@ struct OverviewView: View {
                         Line(label: "最近操作", value: "\(fmtTime(s?.lastEvent?.ts)) \(eventNames[s?.lastEvent?.type ?? ""] ?? (s?.lastEvent?.type ?? "—"))：\(s?.lastEvent?.summary ?? "")")
                     }
 
+                    if s?.requireClaudeguard != false {
                     DetailSection(icon: "checkmark.seal", title: "ClaudeGuard",
                                   summary: cgStatus.text, summaryTone: cgStatus.tone, expanded: $openCG) {
                         Line(label: "守护进程", value: cg?.fresh == true ? "运行中，保护\(cg?.protection_enabled == false ? "关闭" : "开启")" : "未运行或状态过期",
@@ -1398,6 +1405,7 @@ struct OverviewView: View {
                         Line(label: "Claude Code", value: cg?.cli_path_ok == nil ? "未安装" : (cg?.cli_path_ok == true ? "ClaudeGuard 已跟上" : "记录过期（维护页“修复 ClaudeGuard”）"), ok: cg?.cli_path_ok)
                         Line(label: "兼容补丁", value: cg?.cg_patch == "patched" ? "已应用" : (cg?.cg_patch == "original" ? "未应用" : (cg?.cg_patch == nil ? "—" : "未知版本")),
                              ok: cg?.cg_patch == nil ? nil : cg?.cg_patch == "patched")
+                    }
                     }
 
                     DetailSection(icon: "sparkle", title: "Claude 进程",
@@ -1694,7 +1702,8 @@ struct WhitelistView: View {
         let status = model.status
         let current = model.overall == .stale ? nil : status?.observations
         let list = status?.whitelist ?? []
-        let common = current?.egress == current?.claude_egress ? current?.egress : nil
+        let common = current?.ordinaryChecked == false ? current?.claude_egress
+            : (current?.egress == current?.claude_egress ? current?.egress : nil)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Panel {
@@ -1712,10 +1721,12 @@ struct WhitelistView: View {
                     HStack {
                         if let common {
                             Button("填入当前出口") { newIP = common }
-                                .help("普通流量和 claude.ai 均检测到 \(common)")
+                                .help(current?.ordinaryChecked == false ? "claude.ai 检测到 \(common)" : "普通流量和 claude.ai 均检测到 \(common)")
                         }
                         Spacer(minLength: 0)
-                        Button("从 ClaudeGuard 导入") { model.admin(["whitelist", "import-claudeguard"]) }
+                        if status?.requireClaudeguard != false {
+                            Button("从 ClaudeGuard 导入") { model.admin(["whitelist", "import-claudeguard"]) }
+                        }
                     }.padding(.top, 3)
                 }
 
@@ -1846,7 +1857,7 @@ struct MaintenanceView: View {
                         }
                         .labelsHidden().pickerStyle(.segmented).frame(width: 220)
                     }
-                    SettingRow(title: "自动防护", detail: "每 10 秒检查出口、规则、代理和 ClaudeGuard，异常时隔离 Claude。关闭不影响断网规则和现有锁定。", last: true) {
+                    SettingRow(title: "自动防护", detail: "每 10 秒检查出口、规则和代理（要求 ClaudeGuard 时也检查它），异常时隔离 Claude。关闭不影响断网规则和现有锁定。", last: true) {
                         Toggle("", isOn: Binding(get: { s?.guardInfo?.enabled == true }, set: { on in
                             if on { model.admin(["guard-on"]) }
                             else if confirm("关闭自动防护？", "不影响断网保护规则和现有锁定，但不再自动锁定 Claude。") { model.admin(["guard-off"]) }
@@ -1867,8 +1878,10 @@ struct MaintenanceView: View {
                 }
 
                 SettingsGroup(title: "维护工具") {
-                    SettingRow(title: "修复 ClaudeGuard", detail: "Claude 更新后显示“记录过期”时使用：应用兼容补丁，再运行 claudeguard doctor。") {
-                        Button("修复") { model.repairClaudeGuard() }
+                    if s?.requireClaudeguard != false {
+                        SettingRow(title: "修复 ClaudeGuard", detail: "Claude 更新后显示“记录过期”时使用：应用兼容补丁，再运行 claudeguard doctor。") {
+                            Button("修复") { model.repairClaudeGuard() }
+                        }
                     }
                     SettingRow(title: "自动更新", detail: model.updateText + "。装好或回滚都会通知你。") {
                         HStack(spacing: 8) {

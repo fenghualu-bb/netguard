@@ -310,10 +310,22 @@ class EgressReasonTests(unittest.TestCase):
 
     def test_curl_codes_become_plain_reasons_without_curl_text(self):
         from types import SimpleNamespace as R
-        p = self.probes(R(returncode=56, stdout="", stderr="proxy http://user:secret@host failed"))
+        p = self.probes(*[R(returncode=56, stdout="", stderr="proxy http://user:secret@host failed")] * 2)
         self.assertIsNone(p.egress("https://www.cloudflare.com/cdn-cgi/trace"))
         self.assertEqual(p.why, {"egress": "连接被中途断开"})
         self.assertNotIn("secret", str(p.why))
+
+    def test_one_quick_retry_for_a_transient_failure(self):
+        from types import SimpleNamespace as R
+        p = self.probes(R(returncode=35, stdout="", stderr=""), R(returncode=0, stdout="ip=203.0.113.9\n", stderr=""))
+        self.assertEqual(p.egress("https://claude.ai/cdn-cgi/trace"), "203.0.113.9")
+        self.assertEqual(p.why, {})
+
+    def test_no_retry_for_timeouts_fast_checks_or_bypass_tests(self):
+        from types import SimpleNamespace as R
+        for kwargs, code in (({}, 28), ({"max_time": 2}, 35), ({"interface": "en0"}, 35)):
+            p = self.probes(R(returncode=code, stdout="", stderr=""))  # a second call would fail: empty queue
+            self.assertIsNone(p.egress("https://www.cloudflare.com/cdn-cgi/trace", **kwargs))
 
     def test_blocked_page_and_recovery(self):
         from types import SimpleNamespace as R
