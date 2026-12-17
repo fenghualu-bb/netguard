@@ -62,6 +62,7 @@ class Service:
         self._claude_table = {"at": 0, "count": None}
         self._last_fast = 0
         self._fast_finding = None
+        self._quick_history = []  # daemon-local display data only, never an authorization source
         self._path_changed = False
         self._watch_error = None
         self._config_error = None
@@ -176,6 +177,7 @@ class Service:
             return False
         self._cfg_stamp = stamp
         self.cfg = cfg
+        self._quick_history.clear()
         self._config_error = None
         self.probes.cfg = cfg
         self.engine.cfg = cfg
@@ -829,6 +831,7 @@ class Service:
                                                 "duration", "check_error", "last_verified", "manual_required")},
             "confirm": CONFIRM, "interval": INTERVAL,
             "observations": guard.get("observations") or {},
+            "quick_checks": list(self._quick_history),
             "whitelist": self.cfg["whitelist"], "block_lan_dns": self.cfg["block_lan_dns"],
             "require_claudeguard": self.cfg["require_claudeguard"],
             "require_global_mode": self.cfg["require_global_mode"],
@@ -865,7 +868,7 @@ class Service:
             return previous
         return current
 
-    def _quick_claude(self, state, guard, tun):
+    def _quick_claude(self, state, guard, tun, stats):
         """A quick check can veto an existing grant. It can never renew it."""
         obs = guard["observations"]
         whitelist = self.cfg["whitelist"]
@@ -883,7 +886,7 @@ class Service:
             return same_path() and policy.fresh(guard["last_verified"], self.clock())
 
         try:
-            result = quick.check(attempt, whitelist, still_valid=still_valid)
+            result = quick.check(attempt, whitelist, still_valid=still_valid, stats=stats)
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
                 return events.finding("egress_claude", "快速核验发现 Claude 出口不在白名单")
@@ -928,7 +931,23 @@ class Service:
         if self.checks_ordinary_exit():
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
         elif state["killswitch"]:
-            self._fast_finding = self._quick_claude(state, guard, tun)
+            stats = {}
+            start = time.monotonic()
+            self._fast_finding = self._quick_claude(state, guard, tun, stats)
+            if self._fast_finding:
+                outcome = self._fast_finding["key"]
+            elif not guard["observations"].get("claude_egress"):
+                outcome = "full_check"
+            elif stats.get("missing"):
+                outcome = "confirmed"
+            else:
+                outcome = "matched"
+            self._quick_history.append({
+                "at": int(self.clock()), "ms": round((time.monotonic() - start) * 1000),
+                "attempts": stats.get("attempts", 0), "timeouts": stats.get("timeouts", 0),
+                "outcome": outcome,
+            })
+            self._quick_history = self._quick_history[-12:]
             # A missing observation has already withheld the grant. Confirm a
             # recovered path with a full check, never grant on a quick trace.
             return self._fast_finding is not None or not guard["observations"].get("claude_egress")

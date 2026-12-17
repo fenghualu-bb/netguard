@@ -304,6 +304,7 @@ def delay_test(external, capture):
     before = get('state')['flow_grant']['verified']
     owners = {row['pid'] for row in d.desktop()}
     d.require(owners, 'no Desktop before delay')
+    delayed_at = time.time()
     JITTER.touch(exist_ok=False)
     try:
         # Same real host, verified certificate, same FlClash core and exit.
@@ -318,18 +319,31 @@ def delay_test(external, capture):
             def attempt(deadline, stop):
                 sample = probe.quick_trace(url, tun, deadline, stop)
                 results.append(sample)
+                outcome = ('expected' if sample.ip == external else 'wrong') if sample.ip else (
+                    'timeout' if '超时' in sample.reason else 'changed' if sample.changed else 'missing')
+                print('OBS TUN trace', outcome, 'elapsed %.2fs' % (time.monotonic() - start), flush=True)
                 return sample
 
             start = time.monotonic()
             answer = quick.check(attempt, [external])
             elapsed = time.monotonic() - start
+            if answer.ip != external:
+                print('OBS delayed round', 'deadline' if '超时' in answer.reason else 'other',
+                      'locked', locked(), 'duration %.2fs' % elapsed, flush=True)
             d.require(answer.ip == external and len(results) == 2 and
                       any(s.reason == '超时' for s in results), 'unconfirmed delayed exit')
             d.require(protected(external) and get('state')['guard']['triggers'] == original and
                       owners.intersection(row['pid'] for row in d.desktop()), 'unnecessary lock or Desktop restart')
             print('PASS slow trace verified in %.2fs, Desktop stayed protected' % elapsed, flush=True)
-        d.require(get('state')['flow_grant']['verified'] > before and tunnel_up(),
-                  'no fresh daemon grant during delay')
+        def renewed():
+            d.require(not locked() and get('state')['guard']['triggers'] == original and
+                      owners.intersection(row['pid'] for row in d.desktop()), 'lock or restart while awaiting full check')
+            return (protected(external) and get('state')['flow_grant']['verified'] > before
+                    and any(row.get('outcome') == 'confirmed' and row.get('timeouts') == 1 and
+                            row.get('at', 0) >= delayed_at for row in get('status').get('quick_checks', [])))
+        d.wait(renewed, 25, 'fresh full grant and daemon retry during delay')
+        d.require(tunnel_up(), 'lost TUN during delay')
+        print('PASS daemon confirmed delayed trace with one timeout and a clean full grant', flush=True)
     finally:
         JITTER.unlink()
     d.online()

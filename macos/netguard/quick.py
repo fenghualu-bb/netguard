@@ -13,7 +13,7 @@ class Sample(NamedTuple):
     changed: bool = False
 
 
-def check(attempt, whitelist, *, still_valid=None, clock=time.monotonic, interval=2.0, stagger=1.0):
+def check(attempt, whitelist, *, still_valid=None, stats=None, clock=time.monotonic, interval=2.0, stagger=0.5):
     """Overlap a slow first request with one independent connection.
 
     No race-to-first-success: an out-of-policy observation on either connection
@@ -29,6 +29,8 @@ def check(attempt, whitelist, *, still_valid=None, clock=time.monotonic, interva
         return Sample(reason="、".join(reasons + ["核验超时"]))
 
     def launch(number, deadline):
+        if stats is not None:
+            stats["attempts"] = number
         def run():
             try:
                 sample = attempt(deadline, stop)
@@ -64,6 +66,10 @@ def check(attempt, whitelist, *, still_valid=None, clock=time.monotonic, interva
                 number, sample = replies.get(timeout=max(0, until - clock()))
             except queue.Empty:
                 continue
+            if stats is not None and not sample.ip:
+                stats["missing"] = True
+                if "超时" in sample.reason:
+                    stats["timeouts"] = stats.get("timeouts", 0) + 1
             if sample.ip and not config.ip_in_whitelist(sample.ip, whitelist):
                 return sample
             if sample.changed:

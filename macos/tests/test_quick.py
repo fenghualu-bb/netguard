@@ -197,6 +197,27 @@ class Enforcement(unittest.TestCase):
         self.assertFalse(self.s.fast_egress_due())
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.kills, [])
+        trace, = self.s.write_status()["quick_checks"]
+        self.assertEqual((trace["attempts"], trace["timeouts"], trace["outcome"]), (2, 1, "confirmed"))
+        self.assertEqual(set(trace), {"at", "ms", "outcome", "attempts", "timeouts"})
+        self.assertNotIn(GOOD, str(trace))
+
+    def test_recent_history_bounded_and_cannot_authorize_after_failure(self):
+        for _ in range(13):
+            self.clock.advance(4)
+            self.s.tick()
+            self.assertFalse(self.s.fast_egress_due())
+        history = self.s.write_status()["quick_checks"]
+        self.assertEqual(len(history), 12)
+        self.assertTrue(all(r["outcome"] == "matched" and r["attempts"] == 1 for r in history))
+        self.clock.advance(4)
+        self.p.quick_trace = mock.Mock(return_value=FAIL)
+        self.fail_closed("unverified")
+        status = self.s.write_status()
+        self.assertEqual(status["quick_checks"][-1]["outcome"], "unverified")
+        self.assertEqual(status["quick_checks"][-1]["timeouts"], 2)
+        self.assertEqual(status["phase"], "isolated")
+        self.assertIsNone(self.snapshot()["flow_grant"])
 
     def test_missing_full_result_needs_a_new_full_check_not_a_spurious_mismatch(self):
         self.p.claude_ip = None
