@@ -51,6 +51,37 @@ struct StatusTests {
         try expect(.stale, ["phase": "isolated", "claude_block": true, "updated_at": now - 31])
         try expect(.warn, guardChanges: ["enabled": NSNull()])
         try expect(.warn, guardChanges: ["lockdown": NSNull()])
+        let history: [[String: Any]] = [
+            ["at": now - 15, "ms": 720, "attempts": 1, "timeouts": 0, "outcome": "matched"],
+            ["at": now - 10, "ms": 2825, "attempts": 2, "timeouts": 1, "outcome": "confirmed"],
+            ["at": now - 5, "ms": 3950, "attempts": 2, "timeouts": 2, "outcome": "unverified"]
+        ]
+        let recovered: [String: Any] = ["proxy_up": true, "egress_checked": false,
+                                       "claude_egress": "203.0.113.8", "claude_egress_ok": true]
+        let isolated: [String: Any] = ["phase": "isolated", "claude_block": true, "observations": recovered,
+                                      "quick_checks": history]
+        let timeout: [String: Any] = ["lockdown": true, "reason_codes": ["unverified"],
+                                     "reasons": ["快速核验超时"], "last_verified": 0]
+        try expect(.bad, isolated, guardChanges: timeout)
+        precondition(model.lockCause == .timeout && model.badge == "预防性锁定")
+        precondition(model.resolution.contains("仍在隔离") && model.exitVerdict.tone == .neutral)
+        precondition(!model.exitVerdict.text.contains("不在白名单"))
+        precondition(model.status?.quick_checks?.map(\.label) == ["出口匹配", "波动后确认", "两次超时"])
+        try expect(.bad, isolated, guardChanges: ["lockdown": true, "reason_codes": ["unverified"]])
+        precondition(model.lockCause == .missing && !model.summaryTitle.contains("超时"))
+        try expect(.bad, isolated, guardChanges: ["lockdown": true, "reason_codes": ["unverified","egress_claude"]])
+        precondition(model.lockCause == .wrongExit && !model.canLaunchClaude)
+        try expect(.bad, ["phase": "degraded", "quick_checks": history], guardChanges: timeout)
+        precondition(model.exitVerdict.tone == .neutral && !model.resolution.contains("已匹配"))
+        try expect(.stale, ["phase": "isolated", "updated_at": now - 31, "quick_checks": history], guardChanges: timeout)
+        precondition(model.lockCause == nil && model.exitVerdict.tone == .neutral)
+        try expect(.ok, ["observations": recovered, "quick_checks": [history[1]]])
+        precondition(model.lockCause == nil && model.exitVerdict.tone == .ok)
+        try expect(.warn, ["phase": "unverified", "quick_checks": [history[1]]])
+        precondition(!model.canLaunchClaude)
+        let event = NGEvent(type: "trigger", reasons: [NGReason(code: "unverified", text: "超时")])
+        precondition(event.category == "出口核验超时")
+        precondition(NGEvent(type: "release").category == nil)
         print("Swift status checks passed")
     }
 }

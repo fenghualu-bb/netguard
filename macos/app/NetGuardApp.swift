@@ -179,6 +179,69 @@ struct NGEvent: Decodable {
     var severity: String?
     var summary: String?
     var reasons: [NGReason]?
+
+    var category: String? {
+        guard type == "trigger" else { return nil }
+        return LockCause(codes: reasons?.compactMap(\.code) ?? [], details: reasons?.compactMap(\.text) ?? []).title
+    }
+}
+
+/// Never infer a leak or an authorization from timing data.
+enum LockCause {
+    case wrongExit, proxy, timeout, missing, rules, other
+
+    init(codes: [String], details: [String]) {
+        let keys = Set(codes)
+        if !keys.isDisjoint(with: ["egress", "egress_claude"]) { self = .wrongExit }
+        else if !keys.isDisjoint(with: ["killswitch", "pf_bypass", "anthropic_moved"]) { self = .rules }
+        else if keys.contains("proxy_down") { self = .proxy }
+        else if keys == ["unverified"] {
+            self = details.contains(where: { $0.contains("超时") }) ? .timeout : .missing
+        } else { self = .other }
+    }
+
+    var title: String {
+        switch self {
+        case .wrongExit: return "出口不在白名单"
+        case .proxy: return "代理未就绪"
+        case .timeout: return "出口核验超时"
+        case .missing: return "出口未确认"
+        case .rules: return "防护规则异常"
+        case .other: return "保护条件未满足"
+        }
+    }
+}
+
+struct NGQuick: Decodable {
+    let at: Double
+    let ms: Int
+    let attempts: Int
+    let timeouts: Int
+    let outcome: String
+
+    var label: String {
+        switch outcome {
+        case "matched": return attempts == 2 ? "两次结果一致" : "出口匹配"
+        case "confirmed": return "波动后确认"
+        case "full_check": return "等待完整核验"
+        case "egress_claude": return "出口不匹配"
+        case "proxy_down": return "代理未就绪"
+        case "unverified": return timeouts == 2 ? "两次超时" : "出口未确认"
+        default: return "结果未知"
+        }
+    }
+    var color: Color {
+        switch outcome {
+        case "matched": return adaptive(0x168568, 0x4AC999)
+        case "confirmed": return adaptive(0x1866B0, 0x6BB8FF)
+        case "egress_claude": return .red
+        default: return .orange
+        }
+    }
+    var detail: String {
+        let count = timeouts > 0 && label != "两次超时" ? " · \(timeouts) 次超时" : ""
+        return "\(fmtTime(at).suffix(8))  \(label) · \(ms) ms · \(attempts) 次请求" + count
+    }
 }
 
 struct NGStatus: Decodable {
@@ -215,9 +278,10 @@ struct NGStatus: Decodable {
     var directBlock: Double?
     var directCheck: NGDirectCheck?
     var update: NGUpdate?
+    var quick_checks: [NGQuick]?
 
     enum CodingKeys: String, CodingKey {
-        case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update
+        case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
         case directBlock = "direct_block"
         case directCheck = "direct_check"
@@ -317,7 +381,7 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
     var id: Self { self }
     var subtitle: String {
         switch self {
-        case .overview: return "Claude 的出口、规则和进程，一屏看清"
+        case .overview: return "Claude 网络保护"
         case .records: return "每次触发、解除和设置变更"
         case .whitelist: return "用于核对 Claude 出口的 IP 地址"
         case .maintenance: return "保护策略、检查与维护工具"
@@ -402,6 +466,56 @@ final class Model: ObservableObject {
         return codes.contains("proxy_down") && codes.isSubset(of: ["proxy_down", "core", "tun"])
     }
 
+    var lockCause: LockCause? {
+        guard let g = status?.guardInfo, g.lockdown == true, overall != .stale else { return nil }
+        return LockCause(codes: g.reason_codes ?? [], details: g.reasons ?? [])
+    }
+
+    var badge: String {
+        guard overall != .stale else { return overall.word }
+        if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
+        if let cause = lockCause {
+            return cause == .timeout || cause == .missing ? "预防性锁定" : "已锁定"
+        }
+        if overall == .bad { return "需要检查" }
+        return overall.word
+    }
+
+    var displayColor: Color {
+        if status?.phase == "isolated" && status?.killswitchComplete == true &&
+            status?.guardInfo?.check_error == nil && (lockCause == .timeout || lockCause == .missing) {
+            return adaptive(0xA85A07, 0xFFAB51)
+        }
+        return overall == .ok ? adaptive(0x097954, 0x43CF9B) : overall.swiftColor
+    }
+
+    /// The control probe may return an allowed IP even while Claude remains isolated.
+    var exitVerdict: (text: String, tone: Tone) {
+        guard let s = status, overall != .stale, s.phase != "degraded", s.guardInfo?.check_error == nil,
+              let o = s.observations, o.claude_egress != nil,
+              let ok = o.claude_egress_ok else { return ("等待核验", .neutral) }
+        if !ok { return ("不在白名单", .bad) }
+        if s.claudeBlock == true || s.guardInfo?.lockdown == true { return ("检测匹配 · 仍隔离", .neutral) }
+        return overall == .ok ? ("白名单匹配", .ok) : ("匹配 · 待完整核验", .neutral)
+    }
+
+    var resolution: String {
+        guard let s = status, let g = s.guardInfo else { return "等待后台返回状态。" }
+        if s.killswitchComplete != true || g.check_error != nil || s.phase == "degraded" {
+            return "保持隔离，先完成自检并确认保护规则完整。"
+        }
+        if proxyOffIsolation { return "其他程序可能直连。代理恢复后会重新核验，全部检查通过才会解除隔离。" }
+        if s.observations?.proxy_up != true { return "等待代理隧道和出口恢复，再重新核验。" }
+        if s.observations?.claude_egress_ok == false, s.observations?.claude_egress != nil {
+            return "请先恢复已加入白名单的代理出口。"
+        }
+        if s.observations?.claude_egress_ok == true, s.observations?.claude_egress != nil,
+           g.last_findings?.isEmpty == true {
+            return "最近检测的 Claude 出口已匹配。仍在隔离，点击“核验并解锁”完成全部检查。"
+        }
+        return "保持隔离，等异常消失后点击“核验并解锁”。"
+    }
+
     var age: Double {
         guard let u = status?.updatedAt else { return .infinity }
         return Date().timeIntervalSince1970 - u
@@ -459,15 +573,15 @@ final class Model: ObservableObject {
         if status?.phase == "degraded" { return "保护未完整核验" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.phase == "unverified" { return "等待重新核验" }
-        if proxyOffIsolation { return "代理未就绪，Claude 已锁定" }
-        if overall == .bad && status?.guardInfo?.lockdown == true { return "Claude 已锁定" }
+        if status?.guardInfo?.check_error != nil { return "后台核验异常" }
+        if let cause = lockCause { return cause.title }
         if overall == .warn {
             if status?.realip == true { return "真实 IP 模式" }
             if status?.claudeBlock == true { return "Claude 已隔离" }
             if status?.guardInfo?.enabled == false { return "自动防护已关闭" }
         }
         switch overall {
-        case .ok: return "当前检查通过"
+        case .ok: return status?.claude?.main_running == true ? "Claude 正在运行" : "Claude 出口已确认"
         case .warn: return "保护需要关注"
         case .bad: return "断网保护规则不完整"
         case .off: return "断网保护未开启"
@@ -1002,14 +1116,17 @@ struct HeroCard: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let color = model.overall.swiftColor
-        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+        let color = model.displayColor
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 22) {
+            HStack(alignment: .center, spacing: 14) {
                 orb(color)
                 titles(color)
-                Spacer(minLength: 16)
-                exitBlock.fixedSize()
+                Spacer(minLength: 6)
+                if model.overall != .stale {
+                    Rectangle().fill(color.opacity(0.24)).frame(width: 1, height: 62)
+                    exitBlock.fixedSize()
+                }
             }
             HStack(alignment: .center, spacing: 18) {
                 orb(color)
@@ -1020,20 +1137,20 @@ struct HeroCard: View {
                 Spacer(minLength: 0)
             }
         }
-        .padding(.horizontal, 24).padding(.vertical, 20)
+        .padding(.horizontal, 19).padding(.vertical, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             ZStack {
                 panelFill
-                LinearGradient(colors: [color.opacity(scheme == .dark ? 0.30 : 0.17), color.opacity(0.02)],
+                LinearGradient(colors: [color.opacity(scheme == .dark ? 0.15 : 0.09), color.opacity(0.02)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [color.opacity(scheme == .dark ? 0.25 : 0.14), .clear],
+                RadialGradient(colors: [color.opacity(scheme == .dark ? 0.17 : 0.09), .clear],
                                center: UnitPoint(x: 0.08, y: 0.5), startRadius: 0, endRadius: 260)
                 // The 枫叶AI leaf as a watermark, tinted by the state.
                 GeometryReader { geo in
                     MapleLeaf()
-                        .fill(color.opacity(scheme == .dark ? 0.10 : 0.08))
-                        .frame(width: 260, height: 260)
+                        .fill(color.opacity(0.045))
+                        .frame(width: 172, height: 172)
                         .rotationEffect(.degrees(-16))
                         .position(x: geo.size.width * 0.66, y: geo.size.height * 0.62)
                 }
@@ -1041,12 +1158,12 @@ struct HeroCard: View {
         )
         .clipShape(shape)
         .overlay(shape.strokeBorder(color.opacity(0.28), lineWidth: 1))
-        .shadow(color: color.opacity(scheme == .dark ? 0.20 : 0.14), radius: 18, x: 0, y: 8)
+        .shadow(color: color.opacity(0.07), radius: 12, x: 0, y: 5)
         .onAppear {
             guard !reduceMotion, model.overall == .ok else { return }
             withAnimation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true)) { pulse = true }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     private func orb(_ color: Color) -> some View {
@@ -1054,29 +1171,29 @@ struct HeroCard: View {
             ForEach(0..<3) { i in
                 Circle()
                     .strokeBorder(color.opacity(0.30 - Double(i) * 0.09), lineWidth: 1.2)
-                    .frame(width: 74 + CGFloat(i) * 20, height: 74 + CGFloat(i) * 20)
+                    .frame(width: 54 + CGFloat(i) * 12, height: 54 + CGFloat(i) * 12)
                     .scaleEffect(pulse ? 1.05 : 0.97)
             }
             Circle()
                 .fill(LinearGradient(colors: [color.opacity(0.95), color.opacity(0.72)], startPoint: .top, endPoint: .bottom))
-                .frame(width: 60, height: 60)
+                .frame(width: 46, height: 46)
                 .shadow(color: color.opacity(0.55), radius: 12, y: 4)
-            Image(systemName: model.overall.symbol)
-                .font(.system(size: 27, weight: .bold))
+            Image(systemName: model.lockCause != nil ? "lock.fill" : model.overall.symbol)
+                .font(.system(size: 21, weight: .bold))
                 .foregroundStyle(.white)
         }
-        .frame(width: 118, height: 118)
+        .frame(width: 80, height: 80)
         .accessibilityHidden(true)
     }
 
     private func titles(_ color: Color) -> some View {
         let g = model.status?.guardInfo
         return VStack(alignment: .leading, spacing: 7) {
-            Text(model.overall.word)
+            Text(model.badge)
                 .font(.caption.weight(.heavy)).tracking(2)
                 .foregroundStyle(color)
             Text(model.summaryTitle)
-                .font(.system(size: 30, weight: .bold))
+                .font(.system(size: 24, weight: .bold))
                 .fixedSize(horizontal: false, vertical: true)
             if model.overall == .stale {
                 Text(model.headline).font(.callout).foregroundStyle(.secondary)
@@ -1084,10 +1201,10 @@ struct HeroCard: View {
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: g?.enabled == true ? "bolt.shield" : "pause.circle")
-                    Text(g?.enabled == true ? "自动防护开启" : "自动防护关闭")
+                    Text(g?.enabled == true ? "自动防护开启" : (g?.enabled == false ? "自动防护关闭" : "防护待确认"))
                     if let t = g?.last_check, t > 0 {
                         Text("·")
-                        Text("最近检查 \(fmtTime(t))").monospacedDigit()
+                        Text("检查于 \(fmtTime(t).suffix(8))").monospacedDigit()
                     }
                 }
                 .font(.callout).foregroundStyle(.secondary)
@@ -1099,23 +1216,23 @@ struct HeroCard: View {
         let o = model.status?.observations
         if model.overall != .stale {
             VStack(alignment: .leading, spacing: 6) {
-                Text(model.status?.phase == "protected" ? "当前出口" : "最近检测到的出口").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(model.overall == .ok ? "Claude 出口" : "Claude 最近检测出口").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 if o?.proxy_down_direct == true {
                     Text("代理已断开").font(.system(size: 21, weight: .semibold, design: .rounded))
                     Chip(text: model.status?.phase == "isolated" ? "已隔离" : "隔离待核实", tone: .warn)
-                } else if let ip = (o?.ordinaryChecked == false ? o?.claude_egress : o?.egress) {
+                } else if let ip = o?.claude_egress {
                     HStack(spacing: 6) {
-                        Text(ip).font(.system(size: 21, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+                        Text(ip).font(.system(size: 18, weight: .semibold, design: .monospaced))
+                            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 206, alignment: .leading)
+                            .textSelection(.enabled).help(ip)
                         Button { copyText(ip) } label: { Image(systemName: "doc.on.doc") }
                             .buttonStyle(.borderless).foregroundStyle(.secondary)
                             .help("复制出口 IP").accessibilityLabel("复制出口 IP")
                     }
-                    let ok = model.status?.phase == "protected" ? (o?.ordinaryChecked == false ? o?.claude_egress_ok : o?.egress_ok) : nil
-                    Chip(text: (ok == true ? "在白名单内" : "不在白名单")
-                         + (o?.ordinaryChecked == false ? " · Claude 专用出口" : ""), tone: tone(ok))
+                    Chip(text: model.exitVerdict.text, tone: model.exitVerdict.tone)
                 } else {
                     Text("未取得").font(.system(size: 21, weight: .semibold, design: .rounded))
-                    Chip(text: (o?.ordinaryChecked == false ? o?.claude_egress_why : o?.egress_why) ?? "等待检查", tone: .warn)
+                    Chip(text: "等待核验", tone: .warn)
                 }
             }
         }
@@ -1335,6 +1452,104 @@ struct ProcessTable: View {
     }
 }
 
+/// Completed observations only. Nothing here can authorize Claude or clear a lock.
+struct QuickHistory: View {
+    let checks: [NGQuick]
+    @ViewState private var selected: Double?
+
+    private var current: NGQuick? {
+        checks.first { $0.at == selected } ?? checks.last
+    }
+
+    var body: some View {
+        let confirmed = checks.filter { $0.outcome == "confirmed" }.count
+        let lastDay = checks.last.map { !Calendar.current.isDateInToday(Date(timeIntervalSince1970: $0.at)) } ?? false
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "waveform.path.ecg").foregroundStyle(.secondary)
+                Text("出口快检").font(.headline)
+                Text(lastDay ? "\(fmtTime(checks.last?.at).prefix(5)) · \(checks.count) 轮" : "最近 \(checks.count) 轮")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if confirmed > 0 {
+                    Text("\(confirmed) 次波动后确认").font(.caption.weight(.semibold))
+                        .foregroundStyle(adaptive(0x1866B0, 0x6BB8FF))
+                }
+            }
+            HStack(alignment: .bottom, spacing: 5) {
+                ForEach(0..<12, id: \.self) { index in
+                    if index < checks.count {
+                        let check = checks[index]
+                        Button { selected = selected == check.at ? nil : check.at } label: {
+                            VStack(spacing: 2) {
+                                Spacer(minLength: 0)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(check.color.opacity(current?.at == check.at ? 1 : 0.68))
+                                    .frame(height: 6 + min(1, max(0, CGFloat(check.ms) / 4000)) * 24)
+                            }
+                            .padding(3)
+                            .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38, alignment: .bottom)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(check.color.opacity(0.08)))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(current?.at == check.at ? check.color : .clear))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help(check.detail)
+                        .accessibilityLabel(check.detail)
+                    } else {
+                        RoundedRectangle(cornerRadius: 4).fill(hairline).frame(height: 6).padding(.horizontal, 3)
+                    }
+                }
+            }
+            if let check = current {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: "clock").foregroundStyle(check.color)
+                    Text(check.detail).font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if selected != nil {
+                        Button("回到最新") { selected = nil }.font(.caption).buttonStyle(.link)
+                    }
+                }
+            }
+        }
+        .padding(16).card()
+        .help("选择一轮查看结果。柱高表示这一轮的用时，蓝色表示有请求未成功，另一条请求确认了出口。")
+    }
+}
+
+struct LockPanel: View {
+    @ObservedObject var model: Model
+    let cause: LockCause
+    var body: some View {
+        let color = model.displayColor
+        let g = model.status?.guardInfo
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Claude 已锁定", systemImage: "lock.fill").font(.headline).foregroundStyle(color)
+                Text(fmtTime(g?.since)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("查看记录") { model.page = .records }.buttonStyle(.link)
+            }
+            if let first = g?.reasons?.first, first.contains("超时、超时") {
+                Text("两次请求都超时，未能在时限内确认 Claude 出口。").font(.callout)
+            } else if let first = g?.reasons?.first {
+                Text(first).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if cause == .timeout || cause == .missing {
+                Text("这次检查缺少有效结果，无法据此判断真实 IP 是否暴露。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if cause == .wrongExit {
+                Text("检测到白名单外的出口，可能是其他代理节点。仅凭这个结果无法确认是真实 IP。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            Label(model.resolution, systemImage: "arrow.right.circle")
+                .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16).card(tint: color)
+    }
+}
+
 struct OverviewView: View {
     @ObservedObject var model: Model
     @AppStorage("ov.exit") private var openExit = false
@@ -1360,15 +1575,29 @@ struct OverviewView: View {
         let attention = attentionItems(s)
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
                 HeroCard(model: model)
-                if model.overall != .stale {
+                if model.overall == .stale {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Label("等待后台更新", systemImage: "clock.arrow.circlepath").font(.headline)
+                        Text("当前无法确认 Claude 的出口和保护状态。请等待新结果，或运行完整自检。")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if let last = s?.updatedAt {
+                            Text("上次收到状态  \(fmtTime(last))").font(.caption).monospacedDigit()
+                        }
+                        Button("查看保护记录") { model.page = .records }.buttonStyle(.link)
+                    }
+                    .padding(16).frame(maxWidth: .infinity, alignment: .leading).card()
+                } else {
+                    if let cause = model.lockCause {
+                        LockPanel(model: model, cause: cause)
+                    }
                     if !attention.isEmpty {
                         let tint = model.overall == .bad ? Color.red : Color.orange
                         HStack(alignment: .top, spacing: 12) {
                             IconBadge(symbol: "exclamationmark.triangle.fill", color: tint, size: 30)
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("需要处理").font(.headline)
+                                Text(model.lockCause == nil ? "需要处理" : "当前检查详情").font(.headline)
                                 ForEach(attention, id: \.self) { item in
                                     Text(item).font(.callout).fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
@@ -1380,13 +1609,30 @@ struct OverviewView: View {
                         .card(tint: tint)
                     }
 
-                    VStack(alignment: .leading, spacing: 16) {
+                    if let checks = s?.quick_checks, !checks.isEmpty {
+                        QuickHistory(checks: Array(checks.suffix(12)))
+                    }
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Text("防护链路").font(.headline)
                             Spacer()
                             Text("最近一次检查").font(.caption).foregroundStyle(.secondary)
                         }
-                        ChainView(nodes: chainNodes(s, overall: model.overall))
+                        let nodes = chainNodes(s, overall: model.overall)
+                        ViewThatFits(in: .horizontal) {
+                            ChainView(nodes: nodes).frame(minWidth: CGFloat(nodes.count) * 94)
+                            VStack(spacing: 8) {
+                                ForEach(nodes, id: \.title) { node in
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Image(systemName: node.tone.symbol).foregroundStyle(node.tone.color)
+                                        Text(node.title).font(.callout.weight(.semibold))
+                                        Spacer()
+                                        Text(node.detail).font(.caption).foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                        }
                     }
                     .padding(18)
                     .card()
@@ -1397,10 +1643,10 @@ struct OverviewView: View {
                         StatTile(symbol: "sparkle", label: "Claude 相关进程", value: plain(c?.count),
                                  note: c?.main_running == true ? "桌面版运行中" : "桌面版未运行", color: NGStyle.maple)
                         StatTile(symbol: "lock.shield", label: "断网规则", value: s?.wantedKillswitch == true ? plain(i?.rule_count) : "—",
-                                 note: s?.wantedKillswitch == true ? (direct ? "断代理时允许直连" : "断代理时整机断网") : "未开启",
+                                 note: s?.wantedKillswitch == true ? (direct ? "断代理时隔离 Claude" : "断代理时整机断网") : "未开启",
                                  color: NGStyle.trunk)
                         StatTile(symbol: "bolt.shield", label: "累计触发保护", value: plain(g?.triggers),
-                                 note: "最近：\(fmtTime(s?.lastEvent?.ts))", color: NGStyle.gold)
+                                 note: "最近 \(fmtTime(model.events.first(where: { $0.type == "trigger" })?.ts))", color: NGStyle.gold)
                     }
 
                     Text("运行详情").font(.headline).padding(.top, 4)
@@ -1484,17 +1730,17 @@ struct OverviewView: View {
         guard let s = s else { return [] }
         var out: [String] = []
         if let error = s.guardInfo?.check_error { out.append(error) }
-        if model.proxyOffIsolation {
-            out.append("代理未就绪，当前策略允许其他程序直连。代理恢复后将重新核验。")
-        } else if s.guardInfo?.lockdown == true {
-            out += (s.guardInfo?.last_findings ?? []).map { "当前 · " + $0 }
+        if s.guardInfo?.lockdown == true {
+            let locked = s.guardInfo?.reasons ?? []
+            let findings = (s.guardInfo?.last_findings ?? []).filter { !locked.contains($0) }
+            out += findings
+            out += locked.dropFirst()
             if s.guardInfo?.manual_required == true { out.append("隔离期间出现新的高风险异常，需手动重新核验。") }
-            out += (s.guardInfo?.reasons ?? []).map { "触发锁定时：" + $0 }
-            out.append(s.wantedKillswitch == true ? "解决原因后，点顶部“解除锁定”重新检查。" : "断网保护已关闭。正常解除锁定前，需要先恢复断网保护。")
+            if s.wantedKillswitch != true { out.append("断网保护已关闭，解锁前需要先恢复保护。") }
         } else {
             out += s.guardInfo?.last_findings ?? []
         }
-        if !model.proxyOffIsolation {
+        if !model.proxyOffIsolation && s.observations?.proxy_up != nil {
             out += exitIssues(s.observations)
             let cg = claudeGuardStatus(s)
             if cg.tone != .ok && cg.tone != .neutral { out.append("ClaudeGuard · " + cg.text + "。") }
@@ -1528,7 +1774,7 @@ struct RealIpWizard: View {
         let inMode = s?.claudeBlock == true
         VStack(alignment: .leading, spacing: 14) {
             Text("真实 IP 模式").font(.title2.weight(.semibold))
-            Text("需要暂时换到白名单以外的节点时使用：先隔离 Claude，再改代理；出口回到白名单后再退出。锁定期间请用“解除锁定”，不要用这里。")
+            Text("需要暂时更换白名单外的节点时，先隔离 Claude 再改代理。出口回到白名单后再退出。锁定期间请用“核验并解锁”。")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             WizardStep(number: 1, title: "隔离 Claude", done: inMode && s?.phase == "isolated" && model.overall != .stale) {
                 HStack {
@@ -1600,9 +1846,10 @@ struct RecordsView: View {
             HStack(spacing: 10) {
                 Picker("记录筛选", selection: $filter) {
                     Text("重要").tag("important")
+                    Text("锁定").tag("trigger")
                     Text("全部").tag("all")
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 130)
+                .labelsHidden().pickerStyle(.segmented).frame(width: 156)
                 Text("\(events.count) 条").font(.caption).foregroundStyle(.secondary)
                     .fixedSize()
                 Spacer(minLength: 0)
@@ -1639,7 +1886,9 @@ struct RecordsView: View {
     }
 
     private func timelineRow(_ e: NGEvent, first: Bool, last: Bool) -> some View {
-        let tint = color(e.severity)
+        let cause = LockCause(codes: e.reasons?.compactMap(\.code) ?? [], details: e.reasons?.compactMap(\.text) ?? [])
+        let tint = e.type == "trigger" && (cause == .timeout || cause == .missing) ?
+            adaptive(0xA85A07, 0xFFAB51) : color(e.severity)
         let stamp = fmtTime(e.ts).split(separator: " ")
         return HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .trailing, spacing: 2) {
@@ -1657,7 +1906,7 @@ struct RecordsView: View {
             }
             .frame(width: 16)
             VStack(alignment: .leading, spacing: 6) {
-                Text(eventNames[e.type ?? ""] ?? (e.type ?? "?"))
+                Text(e.category ?? eventNames[e.type ?? ""] ?? (e.type ?? "?"))
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tint)
                     .padding(.horizontal, 7).padding(.vertical, 2)
@@ -1685,11 +1934,13 @@ struct RecordsView: View {
     var filtered: [NGEvent] {
         let keep: Set<String> = ["trigger", "release", "release_refused", "rollback", "recover", "rules_restored",
                                  "config", "dns_relaxed", "exempt", "isolate", "unisolate", "cleanup", "anthropic_moved"]
-        let selected = filter == "all" ? model.events : model.events.filter { keep.contains($0.type ?? "") }
+        let selected = filter == "all" ? model.events : model.events.filter {
+            filter == "trigger" ? $0.type == "trigger" : keep.contains($0.type ?? "")
+        }
         let word = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !word.isEmpty else { return selected }
         return selected.filter { event in
-            let fields = [event.summary, event.type, eventNames[event.type ?? ""], event.severity, fmtTime(event.ts)]
+            let fields = [event.category, event.summary, event.type, eventNames[event.type ?? ""], event.severity, fmtTime(event.ts)]
             let reasons = (event.reasons ?? []).flatMap { [$0.text, $0.why] }
             return (fields + reasons).contains { $0?.localizedCaseInsensitiveContains(word) == true }
         }
@@ -2133,11 +2384,11 @@ struct WorkbenchView: View {
 
     /// The overall state, always visible whichever page is open.
     private var statusPill: some View {
-        let color = model.overall.swiftColor
+        let color = model.displayColor
         return HStack(spacing: 8) {
             Circle().fill(color).frame(width: 8, height: 8)
                 .shadow(color: color.opacity(0.7), radius: 3)
-            Text(model.overall.word).font(.caption.weight(.semibold))
+            Text(model.badge).font(.caption.weight(.semibold))
             Spacer(minLength: 0)
             Image(systemName: model.overall.symbol).font(.caption).foregroundStyle(color)
         }
@@ -2189,7 +2440,7 @@ struct WorkbenchView: View {
                 .buttonStyle(PillButtonStyle())
                 .disabled(model.busy)
             if model.status?.guardInfo?.lockdown == true {
-                Button("解除锁定") { model.releaseWithoutPassword() }
+                Button("核验并解锁") { model.releaseWithoutPassword() }
                     .buttonStyle(InkButtonStyle())
                     .disabled(model.busy)
                     .help("重新检查出口、代理和保护规则后解除锁定")
@@ -2215,7 +2466,7 @@ struct MenuHeader: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        let color = model.overall.swiftColor
+        let color = model.displayColor
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         VStack(alignment: .leading, spacing: 11) {
             titleRow(color)
@@ -2238,7 +2489,7 @@ struct MenuHeader: View {
             .frame(width: 38, height: 38)
             .shadow(color: color.opacity(0.4), radius: 5, y: 2)
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.overall.word).font(.caption2.weight(.heavy)).tracking(1.5).foregroundStyle(color)
+                Text(model.badge).font(.caption2.weight(.heavy)).tracking(1.5).foregroundStyle(color)
                 Text(model.summaryTitle).font(.system(size: 14, weight: .bold)).lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2251,8 +2502,8 @@ struct MenuHeader: View {
         let o = model.status?.observations
         if model.overall == .stale {
             Text(model.headline).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        } else if o?.proxy_down_direct == true {
-            Text("代理已断开：其他程序可直连，Claude 已隔离").font(.caption).foregroundStyle(.secondary)
+        } else if model.lockCause != nil {
+            Text(model.resolution).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } else {
             VStack(spacing: 5) {
                 exitLine("普通流量", o?.egress, o?.ordinaryChecked == false ? nil : o?.egress_ok, o?.egress_why)
@@ -2336,7 +2587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addMenuItem("核验并启动 Claude", symbol: "play.shield", action: #selector(launchClaude), to: menu)
         }
         if s?.guardInfo?.lockdown == true {
-            addMenuItem("解除锁定…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
+            addMenuItem("核验并解锁…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
         addMenuItem("完整自检…", symbol: "checklist", action: #selector(verifyNow), to: menu)
         addMenuItem("出口白名单…", symbol: "list.bullet", action: #selector(openWhitelist), to: menu)
