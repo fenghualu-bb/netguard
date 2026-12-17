@@ -7,6 +7,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from unittest import mock
 
 from test_direct_mode import enabled
@@ -39,6 +40,7 @@ def verify_relay(case, tmp, client_env, arguments):
         proxy.listen(16)
         proxy.settimeout(20)
         port = proxy.getsockname()[1]
+        transport_controls(case, port)
         service, _, probes, clock, *_ = enabled(case, require_claudeguard=False, exit_check="claude",
                                                claude_cleanup="off")
         probes.cores[0].update(pid=os.getpid(), start=(int(clock()) - 60, 123))
@@ -50,14 +52,16 @@ def verify_relay(case, tmp, client_env, arguments):
         observed = []
         errors = []
         cut = threading.Event()
+        dropped = []
 
         def endpoint():
             try:
-                for name in ("claude.ai", "api.anthropic.com"):
+                for attempt in range(12):
                     conn, _ = proxy.accept()
                     with conn:
                         conn.settimeout(8)
-                        if tunnel.target(tunnel.header(conn)) != name:
+                        name = tunnel.target(tunnel.header(conn))
+                        if not attempt and name != "claude.ai":
                             raise RuntimeError("Unexpected local CONNECT target")
                         observed.append("connect")
                         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -69,18 +73,26 @@ def verify_relay(case, tmp, client_env, arguments):
                                 if not chunk:
                                     break
                                 buf += chunk
-                            if name == "claude.ai":
+                            if not attempt:
                                 if not buf.startswith(b"GET /cdn-cgi/trace "):
                                     raise RuntimeError("No trace")
                                 body = b"ip=203.0.113.10\n"
                                 tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                                 observed.append("trace")
                                 continue
-                            if not buf.startswith(b"POST /v1/messages"):
-                                raise RuntimeError("No message")
+                            if name != "api.anthropic.com" or not buf.startswith(b"POST /v1/messages"):
+                                # Some releases also probe the API or fetch metadata on startup.
+                                # Report only a fixed category, never headers, URLs or request data.
+                                observed.append("other-http" if b"HTTP/1." in buf else "other" if buf else "empty")
+                                if buf:
+                                    with contextlib.suppress(OSError):
+                                        tls.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+                                                    b"Connection: close\r\n\r\n")
+                                continue
                             observed.append("post")
                             # Keep the request open and the UI green while the durable grant is revoked.
                             probes.claude_ip = "192.0.2.87"
+                            started = time.monotonic()
                             service.tick()
                             case.assertTrue(service.read_guard()["lockdown"])
                             tls.settimeout(4)
@@ -89,7 +101,9 @@ def verify_relay(case, tmp, client_env, arguments):
                                     pass
                             except ConnectionResetError:
                                 pass
+                            dropped.append(time.monotonic() - started)
                             cut.set()
+                            return
             except Exception as exc:
                 errors.append(type(exc).__name__)
 
@@ -113,19 +127,20 @@ def verify_relay(case, tmp, client_env, arguments):
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(launcher, "subprocess") as sp:
                 sp.Popen = quiet
                 sp.TimeoutExpired = subprocess.TimeoutExpired
-                with contextlib.suppress(Refused):
+                with case.assertRaises(Refused):
                     launcher.supervise(gate, binary, arguments())
             worker.join(timeout=6)
         finally:
             timer.cancel()
             print("Local mock stages:", observed, "errors:", errors, flush=True)
-        case.assertEqual(observed, ["connect", "tls", "trace", "connect", "tls", "post"])
+        case.assertEqual(observed[:3], ["connect", "tls", "trace"])
+        case.assertEqual(observed[-3:], ["connect", "tls", "post"])
         case.assertTrue(cut.is_set() and not worker.is_alive() and not errors)
+        case.assertLess(dropped[0], 4)
         with case.assertRaises(Refused):
             gate.verify()
         print("PASS native Claude Code sent a TLS POST to a local mock through the restricted relay")
-        print("PASS active tunnel closed on daemon fixture lockdown and stale green UI could not reauthorize")
-        transport_controls(case, port)
+        print("PASS active tunnel closed in %.3fs on fixture lockdown, stale green UI refused" % dropped[0])
 
 
 def transport_controls(case, port):

@@ -1,0 +1,263 @@
+"""Fixture-only tests. No real launch, network access, signals or pf calls."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest import mock
+
+from test_direct_mode import enabled
+from netguard import cli, config, launcher, paths, policy, state, tunnel, util
+from netguard.launch_gate import Gate, Refused, port_for, started
+from netguard.probes import Probes
+
+
+class LaunchGate(unittest.TestCase):
+    def setUp(self):
+        self.s, _, self.p, self.now, *_ = enabled(self, require_claudeguard=False, exit_check="claude",
+                                                 claude_cleanup="off")
+        self.p.cores[0]["start"] = (int(self.now()) - 150, 123456)
+        self.p.boot = int(self.now()) - 300
+        self.p.flclash_ports = lambda profile, keys: [7890]
+        self.s.tick()
+        self.assertEqual(self.s.write_status()["phase"], "protected")
+        self.root = Path(paths.STATE).parent
+        self.gate = self.make()
+
+    def make(self, code=True):
+        return Gate(code, root=self.root, owner=os.getuid(), clock=self.now, factory=lambda _: self.p)
+
+    def test_valid_for_new_and_renewed_checks(self):
+        self.assertEqual((self.gate.pid, self.gate.port), (50, 7890))
+        original = self.gate.last_verified
+        self.now.advance(12)
+        self.s.tick()
+        self.s.write_status()
+        self.gate.refresh()
+        self.assertGreater(self.gate.last_verified, original)
+
+    def test_fresh_green_status_cannot_override_newer_lock(self):
+        self.p.claude_ip = "192.0.2.53"
+        self.s.tick()
+        self.assertEqual(util.read_json(paths.STATUS)["phase"], "protected")
+        with self.assertRaises(Refused):
+            self.gate.verify()
+
+    def test_new_state_requires_new_grant(self):
+        snapshot, guard = state.read()
+        state.commit(snapshot, guard)
+        with self.assertRaises(Refused):
+            self.make(False)
+
+    def test_expiry_clock_reversal_and_resume(self):
+        self.now.advance(policy.EXIT_TTL)
+        with self.assertRaises(Refused):
+            self.gate.verify()
+        self.now.advance(-policy.EXIT_TTL - 1)
+        with self.assertRaises(Refused):
+            self.gate.verify()
+        self.now.advance(1)
+        self.p.wake = int(self.now())
+        with self.assertRaises(Refused):
+            self.gate.refresh()
+        self.p.boot = int(self.now())
+        with self.assertRaises(Refused):
+            self.make(False)
+
+    def test_invalid_and_replaced_config(self):
+        config.save(self.s.cfg)
+        with self.assertRaises(Refused):
+            self.make()
+        with self.assertRaises(Refused):
+            self.gate.refresh()
+        config.save(dict(self.s.cfg, whitelist=[]))
+        with self.assertRaises(Refused):
+            self.gate.verify()
+
+    def test_stale_heartbeat_or_incomplete_pf(self):
+        status = util.read_json(paths.STATUS)
+        for k, v in (("phase", "degraded"), ("updated_at", self.now() - 31), ("status_version", 1),
+                     ("killswitch_complete", False), ("pending", {}), ("claude_block", True)):
+            util.write_json(paths.STATUS, dict(status, **{k: v}))
+            with self.subTest(k=k), self.assertRaises(Refused):
+                self.gate.verify()
+
+    def test_damaged_snapshot(self):
+        saved = util.read_json(paths.STATE)
+        for key, value in (("flow_grant", None), ("pending", {}), ("guard", {}), ("claude_block", True)):
+            util.write_json(paths.STATE, dict(saved, **{key: value}))
+            with self.subTest(key=key), self.assertRaises((Refused, state.SnapshotError)):
+                self.gate.verify()
+
+    def test_insecure_permissions_and_symlink(self):
+        for path in (self.root, Path(paths.STATUS), Path(paths.STATE), Path(paths.CONFIG)):
+            mode = path.stat().st_mode
+            path.chmod(mode | 0o020)
+            with self.subTest(path=path.name), self.assertRaises(Refused):
+                self.make()
+            path.chmod(mode)
+        path = Path(paths.STATE)
+        other = path.rename(self.root / "other")
+        path.symlink_to(other)
+        with self.assertRaises(OSError):
+            self.gate.verify()
+
+    def test_live_conditions(self):
+        for key, value in (("mode", "rule"), ("tun", None), ("tun", "utun6"), ("route", "en0"),
+                           ("cores", []), ("cores", self.p.cores * 2)):
+            with self.subTest(key=key), mock.patch.object(self.p, key, value), self.assertRaises(Refused):
+                self.gate.refresh()
+        for key, value in (("start", (1, 12)), ("pid", 91), ("privileged", False), ("uid", 501),
+                           ("comm", "unrelated")):
+            with self.subTest(key=key), mock.patch.dict(self.p.cores[0], {key: value}), self.assertRaises(Refused):
+                self.gate.refresh()
+
+    def test_changed_or_missing_mixed_port(self):
+        for ports in ([], None, [0], [7891], [True], [65536], ["7890"], [7890, 7891]):
+            self.p.flclash_ports = lambda *_: ports
+            with self.subTest(ports=ports), self.assertRaises(Refused):
+                self.gate.refresh()
+        self.assertIsNone(self.make(False).port)
+
+    def test_mixed_is_not_socks(self):
+        p = Probes(self.s.cfg)
+        path = self.root / "test.yaml"
+        profile = dict(source="config.yaml", client="FlClash", path=str(path))
+        for yaml in ("socks-port: 7890", "mixed-port: 0", "mixed-port: 3210\nmixed-port: 3120"):
+            path.write_text(yaml)
+            with self.assertRaises(Refused):
+                port_for(p, profile)
+        path.write_text("socks-port: 7890\nmixed-port: 3128\n")
+        self.assertEqual(port_for(p, profile), 3128)
+        self.assertEqual(port_for(p, dict(client="Clash Verge", mixed_port=3128)), 3128)
+
+    def test_start_time_fallback(self):
+        expected = [1800000000, 234]
+        import time
+        row = subprocess.CompletedProcess([], 0, time.asctime(time.gmtime(expected[0])) + "\n")
+        with mock.patch.object(util, "run", return_value=row):
+            self.assertTrue(started({"pid": 50}, expected))
+            self.assertFalse(started({"pid": 50}, [1800000001, 234]))
+            self.assertFalse(started({"pid": 50}, None))
+
+    def test_keep_required_guard(self):
+        config.save(dict(self.s.cfg, require_claudeguard=True))
+        with self.assertRaisesRegex(Refused, "ClaudeGuard"):
+            self.make()
+
+    def test_code_argv_no_shell(self):
+        with mock.patch.object(launcher, "main", return_value=0) as command:
+            self.assertEqual(cli.main(["launch", "code", "--", "-p", "a b $var"]), 0)
+            command.assert_called_once_with("code", ["-p", "a b $var"])
+
+    @contextlib.contextmanager
+    def as_user(self):
+        with mock.patch.object(os, "getuid", return_value=501), mock.patch.object(os, "geteuid", return_value=501), \
+                mock.patch.object(launcher.control, "console_uid", return_value=501), \
+                mock.patch.object(launcher, "Gate", return_value=self.gate), \
+                mock.patch.object(launcher, "executable", return_value=Path(paths.CONFIG)), \
+                mock.patch.object(util, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            run.return_value.returncode = 0
+            self.p.procs = [{"uid": 501, "comm": "/bin/sh"}]
+            yield run
+
+    def test_desktop_only_after_signature_and_policy(self):
+        with self.as_user() as run:
+            self.assertEqual(launcher.launch("desktop", []), 0)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign", "/usr/bin/open"])
+            self.assertIn("com.anthropic.claudefordesktop", run.call_args_list[0].args[0][3])
+            run.reset_mock()
+            run.return_value.returncode = 1
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            self.assertEqual(run.call_count, 1)
+
+    def test_lock_while_verifying_signature(self):
+        def lock(*args, **kw):
+            state.commit(*state.read())
+            return subprocess.CompletedProcess([], 0)
+        with self.as_user() as run:
+            run.side_effect = lock
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            self.assertEqual(run.call_count, 1)
+
+    def test_existing_desktop_refused(self):
+        with self.as_user() as run:
+            self.p.procs = [{"uid": 501, "comm": "/Applications/Claude.app/Contents/MacOS/Claude"}]
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            run.assert_not_called()
+
+    def test_no_admin_or_foreign_session(self):
+        with self.as_user() as run:
+            for uid in (0, 502):
+                with mock.patch.object(os, "geteuid", return_value=uid), self.assertRaises(Refused):
+                    launcher.launch("desktop", [])
+            run.assert_not_called()
+
+    def test_missing_sandbox_and_full_cleanup_never_fall_back(self):
+        with self.as_user() as run, mock.patch.object(os, "access", return_value=False):
+            with self.assertRaises(Refused):
+                launcher.launch("code", [])
+            run.assert_not_called()
+        with self.as_user() as run, mock.patch.object(os, "access", return_value=True):
+            self.gate.cfg["claude_cleanup"] = "full"
+            with self.assertRaises(Refused):
+                launcher.launch("code", [])
+            run.assert_not_called()
+
+
+class RelayTests(unittest.TestCase):
+    def test_exact_tcp_peer_across_os_versions(self):
+        for name, value in (("process:pid", "core:345"), ("pid", "345")):
+            header = "Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat " + name
+            row = "tcp4 0 0 127.0.0.1.3128 127.0.0.1.48031 ESTABLISHED 0 0 1 2 " + value
+            table = header + "\n" + row
+            self.assertEqual(tunnel.owner(table, 3128, 48031), 345)
+            self.assertIsNone(tunnel.owner(table, 48031, 3128))
+            self.assertIsNone(tunnel.owner(table.replace("ESTABLISHED", "CLOSED"), 3128, 48031))
+            self.assertIsNone(tunnel.owner(table + "\n" + row, 3128, 48031))
+            self.assertIsNone(tunnel.owner(row, 3128, 48031))
+
+    def test_never_send_to_wrong_process(self):
+        with mock.patch.object(tunnel.socket, "socket") as sock, \
+                mock.patch.object(tunnel, "confirm_peer", side_effect=Refused("unknown")):
+            with self.assertRaises(Refused):
+                tunnel.connect(mock.Mock(port=7890, pid=50), "api.anthropic.com")
+            sock.return_value.connect.assert_called_once_with(("127.0.0.1", 7890))
+            sock.return_value.sendall.assert_not_called()
+            sock.return_value.close.assert_called_once()
+
+    def test_connect_only(self):
+        self.assertEqual(tunnel.target(b"CONNECT API.ANTHROPIC.COM:443 HTTP/1.1"), "api.anthropic.com")
+        for line in (b"GET / HTTP/1.1", b"CONNECT api.anthropic.com.evil.test:443 HTTP/1.1",
+                     b"CONNECT api.anthropic.com:80 HTTP/1.1", b"CONNECT 127.0.0.1:443 HTTP/1.1",
+                     b"CONNECT x@api.anthropic.com:443 HTTP/1.1", b"CONNECT api.anthropic.com:443 HTTP/2"):
+            with self.subTest(line=line), self.assertRaises(Refused):
+                tunnel.target(line)
+
+    def test_bounded_header_and_no_pipelining(self):
+        sock = mock.Mock()
+        sock.recv.side_effect = [b"CONNECT claude.ai:443 HTTP/1.1\r\n", b"Host: claude.ai\r\n\r\n"]
+        self.assertEqual(tunnel.target(tunnel.header(sock)), "claude.ai")
+        for data in (b"x" * 8192, b"abc\r\n\r\nsmuggled", b""):
+            sock.recv.side_effect = [data]
+            with self.assertRaises(Refused):
+                tunnel.header(sock)
+
+    def test_environment_and_no_profile_injection(self):
+        original = {"All_Proxy": "other", "NO_PROXY": "*", "no_proxy": "localhost", "http_proxy": "other",
+                    "DYLD_INSERT_LIBRARIES": "x", "PATH": "kept"}
+        env = launcher.environment(9000, original)
+        self.assertEqual(original["NO_PROXY"], "*")
+        self.assertEqual(env["NO_PROXY"], "")
+        self.assertEqual(env["PATH"], "kept")
+        self.assertNotIn("All_Proxy", env)
+        self.assertNotIn("DYLD_INSERT_LIBRARIES", env)
+        self.assertEqual(env["https_proxy"], "http://127.0.0.1:9000")
+        self.assertIn('(remote tcp "localhost:9000")', launcher.sandbox(9000)[-1])
+        for port in ('1")(allow default)', 0, True, 65536):
+            with self.assertRaises(Refused):
+                launcher.sandbox(port)
