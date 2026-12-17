@@ -634,7 +634,10 @@ class Service:
             else:
                 if guard["bad_streak"] == 1 and not state["claude_block"]:
                     events.add("suspect", "发现异常，等待同类异常再次确认", findings)
-                snapshots.commit(state, guard)
+                stamp = self._config_stamp()
+                grant = (policy.flow_grant(state, guard, self.cfg, stamp, now)
+                         if stamp == self._cfg_stamp else None)
+                snapshots.commit(state, guard, flow_grant=grant)
             return guard
 
     def _restrict(self, state, guard):

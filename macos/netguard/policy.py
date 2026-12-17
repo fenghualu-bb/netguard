@@ -101,3 +101,17 @@ def phase(state, guard, integrity, now):
             or not fresh(guard["last_check"], now) or not verified(guard["observations"], now)):
         return "unverified"
     return "protected"
+
+
+def flow_grant(state, guard, cfg, stamp, now):
+    """Only a clean sampler tick may grant new flows. Heartbeats cannot renew it."""
+    obs = guard["observations"]
+    if (stamp is None or state.get("pending") is not None or guard["manual_required"]
+            or guard["bad_streak"] or guard["strikes"] or guard["check_error"] is not None
+            or obs.get("policy_key") != config_key(cfg)
+            or obs.get("egress_checked") is not check_ordinary(cfg)
+            or obs.get("checked_at") != guard["last_verified"]
+            or phase(state, guard, obs.get("integrity") or {}, now) != "protected"):
+        return None
+    return {"version": 1, "verified": guard["last_verified"], "ttl": EXIT_TTL,
+            "config": ":".join(str(field) for field in stamp)}

@@ -74,6 +74,8 @@ check "旧的界面更新器已移除" test ! -e /Library/NetGuard/bin/netguard-
 sleep 3
 check "status.json 已生成" test -f "$ROOT/status.json"
 check "NetGuard.app 已编译" test -x /Applications/NetGuard.app/Contents/MacOS/NetGuard
+check "默认安装不部署应用过滤器" test ! -e "/Applications/NetGuard FlowGuard.app"
+check "默认菜单栏应用没有内嵌系统扩展" test ! -e "/Applications/NetGuard.app/Contents/Library/SystemExtensions"
 check "紧急恢复入口存在" test -x "/Applications/NetGuard 紧急恢复.command"
 check "安装没有加载任何断网规则" anchor_empty
 check "安装后网络可用" net_ok
@@ -372,6 +374,10 @@ LOCK_DT=$(( $(date +%s) - LOCK_T0 ))
 echo "    开启自动防护后 ${LOCK_DT} 秒锁定"
 check "出口不在白名单时首次发现即锁定（≤15 秒，原来约 20 秒）" bash -c "grep -q '\"lockdown\": true' $ROOT/guard.json && [ $LOCK_DT -le 15 ]"
 check "锁定没有经过“等待确认”" bash -c "! tail -n 3 $ROOT/events.jsonl | grep -q '\"type\": \"suspect\"'"
+check "真实后台锁定同时撤销扩展放行" py "
+import json
+state = json.load(open('$ROOT/state.json'))
+assert state['claude_block'] and state['guard']['lockdown'] and state['flow_grant'] is None"
 
 section "7. 卸载"
 bash "$ROOT/uninstall.sh" --purge

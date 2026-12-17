@@ -78,6 +78,8 @@ jobs:
           xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_UI_TESTS -target "$(uname -m)-apple-macos13.0" \
             -o /tmp/NetGuardStatusTests macos/app/NetGuardApp.swift macos/tests/StatusTests.swift -framework AppKit -framework SwiftUI
           /tmp/NetGuardStatusTests
+      - name: Build optional content filter and test flow decisions offline
+        run: bash macos/ci/test-extension.sh
 
   integration:
     name: Real pf integration (disposable VM)

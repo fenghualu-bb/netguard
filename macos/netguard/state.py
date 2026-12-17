@@ -55,6 +55,8 @@ def read():
     if data is not None and not {"killswitch", "claude_block", "direct"} <= data.keys():
         raise SnapshotError("保护状态缺少关键字段")
     data = data or {}
+    # Never carry permission across a lock, rollback, migration or other writer.
+    data.pop("flow_grant", None)
     if "guard" in data:
         guard = data.pop("guard")
         if not isinstance(guard, dict) or not {"lockdown", "enabled"} <= guard.keys():
@@ -109,10 +111,10 @@ def read():
     return state, view
 
 
-def commit(state, guard):
+def commit(state, guard, *, flow_grant=None):
     if guard["lockdown"] and not state["claude_block"]:
         raise SnapshotError("锁定期间不能单独取消隔离")
-    util.write_json(paths.STATE, dict(state, guard=guard))
+    util.write_json(paths.STATE, dict(state, guard=guard, flow_grant=flow_grant))
     try:
         util.write_json(paths.GUARD, guard)
     except OSError as exc:

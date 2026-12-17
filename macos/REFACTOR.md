@@ -1,6 +1,6 @@
 # NetGuard macOS 2.0 开发版 · 第一阶段
 
-本次修改只保存在本地分支 `refactor/macos-guard-state`。基线为 `3e33c7a`，保留了此前“隔离期间开启保护”的本地修复。没有安装、发布或修改本机的运行策略。
+后续进展见[虚拟机测试与应用级保护](extension/README.md)。第一阶段最初保存在本地分支 `refactor/macos-guard-state`。基线为 `3e33c7a`，保留了此前“隔离期间开启保护”的本地修复。没有安装、发布或修改本机的运行策略。
 
 ## 五项 P0
 
@@ -39,7 +39,7 @@ xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-ma
 plutil -lint app/Info.plist launchd/*.plist
 ```
 
-## 未验证和未实现
+## 第一阶段结束时未验证和未实现
 
 - 未运行真实 pf 集成、停代理、重启、切网、安装或回滚。真实规则矩阵只在一次性虚拟机跑。合并或安装前需通过本提交对应的 macOS CI，并按 [验收清单](ACCEPTANCE.md) 另行记录。
 - 进程终止和地址拦截有时间窗口，当前没有实现按应用身份在首个网络包之前拦截的 Network Extension。共享 CDN 地址也可能影响其他程序访问同一地址。

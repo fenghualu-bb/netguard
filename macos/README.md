@@ -1,10 +1,10 @@
 # NetGuard for macOS
 
-> **2.0 开发版**。本分支只通过了离线测试和编译，真实 pf 集成与断线验收尚未完成。见[重构记录](REFACTOR.md)。
+> **2.0 开发版**。[一次性 macOS 虚拟机](https://github.com/fenghualu-bb/netguard/actions/runs/50004283068)已通过真实 pf 集成。另有[应用级保护测试版](extension/README.md)，单独构建，未启用，尚未完成签名和真实流量验收。见[重构记录](REFACTOR.md)。
 
 Windows 版 NetGuard 的 macOS 适配版：给 Claude 用的**断网保护（kill switch）+ 出口守护 + 锁定**，配菜单栏图标和工作台窗口。
 
-用 macOS 自带的 **pf 防火墙**实现，**不需要** Apple 开发者账号、签名、系统扩展、VPN 描述文件，也不需要关闭 SIP。
+默认安装用 macOS 自带的 **pf 防火墙**实现，**不需要** Apple 开发者账号、签名、系统扩展、VPN 描述文件，也不需要关闭 SIP。
 
 > **断网急救（不需要网络，也不需要 Codex）**
 > 1. 双击“应用程序”文件夹里的 **NetGuard 紧急恢复**，输入登录密码；或
@@ -257,9 +257,9 @@ sudo bash /Library/NetGuard/uninstall.sh --purge  # 全部删除
 - 开启 macOS **互联网共享**会替换 `com.apple/*` 锚点，断网规则因此失效；NetGuard 会把它报为高危异常并锁定，但不会去改主规则集。
 - FlClash 内核自己的 DIRECT 流量（例如国内直连规则）仍走真实 IP，这一点与 Windows 相同；不过发往 Anthropic 官方网段的流量已被拦截，规则模式也会被当作异常处理。
 
-## CI 实测结果（2026-11-17，提交 fd2ad1e，GitHub Actions macos-15-arm64，macOS 15.8.2）
+## CI 实测结果（2026-12-17，提交 d5b792c，GitHub Actions macos-15-arm64，macOS 15.8.3）
 
-单元测试 215 项、真实 pf 集成测试 106 项全部通过，0 失败，0 警告。每次推送都会重新运行，最新结果以 Actions 页面为准。集成测试在真实内核里验证了：
+首轮真实 pf 集成测试 118 项通过，0 失败，0 警告。测试使用模拟进程和 TUN 源地址。后续提交的结果以 Actions 页面为准。集成测试覆盖以下场景。
 - 普通用户直连、root 后台程序直连：都被拦截；代理内核（setuid root + 用户组）的 TCP、已连接和未连接 UDP：都被放行；
 - 代理内核直连 Anthropic 网段：被拦截；隔离 Claude 时，从 TUN 去 Anthropic 网段也被拦截，代理本身不受影响；
 - 回环、局域网网关、TUN 源地址：都被放行；拦截局域网 DNS 的规则确实命中；

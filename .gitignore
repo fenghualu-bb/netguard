@@ -29,3 +29,7 @@ dist/
 
 # Verified upstream versions are source, not runtime data.
 !macos/upstream/*.json
+
+# Local Apple signing profiles
+*.provisionprofile
+*.mobileprovision

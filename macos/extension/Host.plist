@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.netguard.flowguard</string>
+    <key>CFBundleExecutable</key><string>FlowGuard</string>
+    <key>CFBundleName</key><string>NetGuard FlowGuard</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>安装 NetGuard 过滤器，在出口未通过核验时拦截 Claude 新建的出站连接。</string>
+</dict></plist>
