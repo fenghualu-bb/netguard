@@ -48,10 +48,12 @@ PY
         # Only mTLS-authenticated traffic may create an outbound test socket.
         ./channel exit >server.log 2>&1 </dev/null &
         echo $! > server.pid
-        ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:18941 >transport.log 2>&1 </dev/null &
+        ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18941 >transport.log 2>&1 </dev/null &
         echo $! > transport.pid
         for i in $(seq 1 50); do
-            if grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' transport.log | head -1 | cut -d/ -f3 > route && [ -s route ]; then
+            if grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' transport.log | cut -d/ -f3 | grep -vE '^(api|www)\.' | head -1 > route && [ -s route ] && grep -q 'Registered tunnel connection' transport.log; then
+                test "$(curl -q -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18941/)" = 404
+                echo 'PASS registered transport and local service'
                 ./channel seal
                 echo 'PASS sealed test rendezvous'
                 exit 0
@@ -79,7 +81,7 @@ PY
         for i in $(seq 1 100); do
             if [ -s ready ]; then break; fi
             if ! kill -0 "$(cat client.pid)" 2>/dev/null; then
-                grep '^FAIL ' client.log || true
+                grep -E '^(FAIL|OBS) ' client.log || true
                 exit 1
             fi
             sleep 1
@@ -87,6 +89,12 @@ PY
         test -s ready
         /usr/bin/python3 -IB "$src/accept.py" ;;
     cleanup)
+        if [ -f transport.log ]; then
+            for tag in 'Registered tunnel connection' 'Failed to dial' 'failed to serve' 'Unable to reach' 'connection refused' 'context canceled' 'timeout' 'ERR '; do
+                if grep -q "$tag" transport.log; then echo "OBS transport $tag"; fi
+            done
+            grep -E '^(PASS|FAIL) ' server.log || true
+        fi
         for pid in transport.pid server.pid client.pid; do
             if [ -s "$pid" ]; then
                 owner=$(ps -p "$(cat "$pid")" -o comm= || true)

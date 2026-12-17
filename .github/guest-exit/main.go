@@ -232,13 +232,31 @@ func connect() {
 	cfg, key, _ := identity()
 	plain, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, key, read("peer/route.bin"), label)
 	check(err == nil && hostname.Match(plain), "rendezvous")
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 	var ws *websocket.Conn
+	last := ""
 	for ctx.Err() == nil {
-		ws, _, err = websocket.Dial(ctx, "wss://"+string(plain)+"/ci", nil)
+		var response *http.Response
+		ws, response, err = websocket.Dial(ctx, "wss://"+string(plain)+"/ci", nil)
 		if err == nil {
 			break
+		}
+		kind := "socket"
+		if response != nil {
+			kind = fmt.Sprintf("HTTP %d", response.StatusCode)
+			response.Body.Close()
+		} else {
+			for _, hint := range []string{"lookup", "timeout", "certificate", "deadline", "refused", "EOF", "reset"} {
+				if strings.Contains(err.Error(), hint) {
+					kind = hint
+					break
+				}
+			}
+		}
+		if kind != last {
+			fmt.Println("OBS transport", kind)
+			last = kind
 		}
 		time.Sleep(3 * time.Second)
 	}
