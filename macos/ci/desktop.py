@@ -1,0 +1,287 @@
+"""Logged-out, same-exit Desktop smoke test. Never a release or deployment gate."""
+import contextlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import select
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from netguard import claude, config, launcher, probes, procs
+
+BUNDLE = Path('/Applications/Claude.app')
+CORE = Path('/Applications/FlClash.app/Contents')
+ROOT = Path('/Library/NetGuard')
+NG = str(ROOT / 'bin/netguard')
+LOOP = '127.0.0.1'
+PRIMARY = {'claude.ai', 'www.claude.ai', 'app.claude.ai', 'api.claude.ai', 'api.anthropic.com'}
+TRACE = 'www.cloudflare.com'
+STAGE = 'guest check'
+
+
+def require(ok, step):
+    if not ok:
+        sys.exit('FAIL ' + step)
+
+
+def mark(step):
+    global STAGE
+    STAGE = step
+    print('VM', step, flush=True)
+
+
+def wait(predicate, seconds, step):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(.1)
+    sys.exit('FAIL ' + step)
+
+
+def private_run(args, timeout=40):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=subprocess.DEVNULL, timeout=timeout)
+
+
+class Target(socketserver.StreamRequestHandler):
+    """Guest-only upstream. No TLS termination, no arbitrary destinations, no payload logs."""
+    rbufsize = 0
+
+    def handle(self):
+        self.connection.settimeout(8)
+        try:
+            first = self.rfile.readline(512).split()
+            if len(first) != 3 or first[0] != b'CONNECT' or not first[1].endswith(b':443'):
+                return
+            host = first[1][:-4].decode('ascii').lower()
+            if host not in (*claude.DOMAINS, TRACE):
+                return
+            for _ in range(32):
+                if self.rfile.readline(2048) == b'\r\n':
+                    break
+            else:
+                return
+            addr = socket.gethostbyname(host)
+            if not ipaddress.ip_address(addr).is_global:
+                return
+            with socket.create_connection((addr, 443), timeout=8) as out:
+                self.wfile.write(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                totals = [0, 0]
+                while True:
+                    incoming = select.select([self.connection, out], [], [], 15)[0]
+                    if not incoming:
+                        return
+                    for src in incoming:
+                        chunk = src.recv(32768)
+                        if not chunk:
+                            return
+                        dst = out if src is self.connection else self.connection
+                        dst.sendall(chunk)
+                        totals[int(src is out)] += len(chunk)
+                        if min(totals) > 0:
+                            self.server.confirmed.add(host)
+        except (OSError, UnicodeError):
+            return
+
+
+class Upstream(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+
+class Core:
+    def __init__(self, channel):
+        self.channel = channel
+        self.seq = 0
+
+    def read(self, size):
+        buf = bytearray()
+        while len(buf) < size:
+            part = self.channel.recv(size - len(buf))
+            if not part:
+                raise EOFError
+            buf.extend(part)
+        return buf
+
+    def call(self, method, args=None):
+        self.seq += 1
+        key = str(self.seq)
+        data = json.dumps({'id': key, 'method': method, 'arguments': args or {}}).encode()
+        self.channel.sendall(struct.pack('<I', len(data)) + data)
+        while True:
+            size, = struct.unpack('<I', self.read(4))
+            require(0 < size <= 16 * 1024 * 1024, 'IPC frame')
+            response = json.loads(self.read(size))
+            if response.get('id') == key:
+                require(not response.get('error') and not response.get('file'), method)
+                return response.get('result')
+
+
+@contextlib.contextmanager
+def flclash(tmp, upstream):
+    home = Path(tmp) / 'core'
+    shutil.copytree(CORE / 'Frameworks/App.framework/Resources/flutter_assets/assets/data', home)
+    with socket.socket() as reserved:
+        reserved.bind((LOOP, 0))
+        port = reserved.getsockname()[1]
+    # Generate only an ephemeral loopback profile. No system proxy, TUN, subscription or user data.
+    (home / 'config.yaml').write_text(
+        f'mixed-port: {port}\nmode: global\nallow-lan: false\nfind-process-mode: always\n'
+        'log-level: warning\nipv6: false\nproxies:\n  - name: guest\n    type: http\n'
+        f'    server: {LOOP}\n    port: {upstream.server_address[1]}\n')
+    with socket.socket(socket.AF_UNIX) as server:
+        path = str(Path(tmp) / 'ipc')
+        server.bind(path)
+        server.listen(1)
+        server.settimeout(12)
+        p = subprocess.Popen([str(CORE / 'MacOS/FlClashCore'), path], cwd=tmp, env={'HOME': tmp},
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            channel, _ = server.accept()
+            with channel:
+                channel.settimeout(12)
+                core = Core(channel)
+                core.call('core.init', {'home-dir': str(home), 'version': 0})
+                core.call('config.setup', {'selected-map': {'GLOBAL': 'guest'}, 'options': {}})
+                core.call('listener.start')
+                yield core, port, p.pid
+        finally:
+            if p.poll() is None:
+                p.terminate()
+            p.wait(timeout=10)
+
+
+def desktop():
+    return [row for row in procs.snapshot() if row['uid'] == os.getuid()
+            and row['path'].startswith(str(BUNDLE) + '/')]
+
+
+def app_owns(port, pid, source):
+    # Confirm the client end of this exact socket independently of proxy-reported metadata.
+    rows = private_run(['/usr/sbin/lsof', '-nP', '-a', '-iTCP:' + str(port), '-sTCP:ESTABLISHED', '-Fpn'])
+    owners = {str(r['pid']) for r in desktop()}
+    current = ''
+    for line in rows.stdout.decode('utf8', 'replace').splitlines():
+        if line.startswith('p'):
+            current = line[1:]
+        if current in owners and line == f'n{LOOP}:{source}->{LOOP}:{port}':
+            return probes_core_peer(port, source, pid, rows.stdout)
+    return False
+
+
+def probes_core_peer(port, source, pid, rows):
+    current = ''
+    for line in rows.decode('utf8', 'replace').splitlines():
+        if line.startswith('p'):
+            current = line[1:]
+        if current == str(pid) and line == f'n{LOOP}:{port}->{LOOP}:{source}':
+            return True
+    return False
+
+
+def exercise(core, port, pid, upstream, tmp):
+    mark('mixed-port HTTPS trace through the selected loopback hop')
+    proxy = f'http://{LOOP}:{port}'
+    trace = private_run(['/usr/bin/curl', '-q', '-fsS', '--max-time', '15', '--proxy', proxy,
+                         '--noproxy', '', 'https://' + TRACE + '/cdn-cgi/trace'])
+    require(trace.returncode == 0 and probes.parse_trace(trace.stdout.decode('utf8', 'replace'))
+            and TRACE in upstream.confirmed, 'TLS trace over guest proxy chain')
+    print('PASS real FlClash mixed port and upstream HTTPS')
+    mark('official logged-out client, app-only proxy, no system settings')
+    launcher.verify_signature(BUNDLE, False)
+    env = {k: os.environ[k] for k in ('USER', 'HOME', 'LOGNAME', 'SHELL', 'TMPDIR', 'PATH', 'LANG') if k in os.environ}
+    app = subprocess.Popen([str(BUNDLE / 'Contents/MacOS/Claude'), '--proxy-server=' + proxy],
+                           env=env, cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait(lambda: any(r['pid'] == app.pid for r in desktop()), 10, 'Desktop process')
+        stats = set()
+
+        def observed():
+            require(app.poll() is None, 'Desktop exited before real connection')
+            snapshot = core.call('connection.list')
+            for row in (snapshot.get('connections') or []):
+                stats.add('connection')
+                meta = row.get('metadata') or {}
+                name = meta.get('host', '').lower()
+                if name not in PRIMARY or str(meta.get('destinationPort')) != '443':
+                    continue
+                stats.add('primary')
+                chain = row.get('chains') or []
+                require('guest' in chain and 'DIRECT' not in chain, 'unexpected chain')
+                if not (row.get('upload') and row.get('download') and name in upstream.confirmed):
+                    continue
+                stats.add('both-directions')
+                if app_owns(port, pid, meta.get('sourcePort')):
+                    return True
+            return False
+
+        try:
+            wait(observed, 40, 'app-owned bidirectional primary TLS connection')
+        finally:
+            print('VM evidence:', ', '.join(sorted(stats)), 'primary relay:', bool(PRIMARY & upstream.confirmed))
+        print('PASS signed Desktop or helper TCP pair, FlClash chain and live upstream traffic')
+        mark('real daemon, unverified launch refusal, forced non-whitelisted egress')
+        require(private_run(['sudo', 'bash', 'install.sh', '--ci', '--no-app'], 120).returncode == 0, 'install')
+        # No GUARD overrides, no artificial grant. With a nonmatching documentation address
+        # the next real ordinary egress observation must trigger a lockdown.
+        require(app.poll() is None, 'app still live before mismatch')
+        t0 = time.monotonic()
+        require(private_run(['sudo', NG, 'whitelist', 'add', '203.0.113.10']).returncode == 0, 'negative fixture')
+
+        def locked():
+            if not (ROOT / 'state.json').exists():
+                return False
+            state = json.loads((ROOT / 'state.json').read_text())
+            guard = state.get('guard', {})
+            return (state.get('claude_block') and guard.get('lockdown') and 'egress' in guard['reason_codes']
+                    and state.get('flow_grant') is None)
+
+        wait(locked, 20, 'egress-triggered lockdown')
+        wait(lambda: app.poll() is not None and not desktop(), 5, 'Desktop process tree still running')
+        require(app.returncode == -9, 'enforced Desktop termination')
+        print('PASS mismatch to Desktop tree exit in %.2fs, main SIGKILL, grant absent' % (time.monotonic() - t0))
+        refused = private_run([NG, 'launch', 'desktop'])
+        require(refused.returncode == 2 and '拒绝放行'.encode() in refused.stderr, 'unverified launch gate')
+        wait(lambda: not desktop(), 3, 'unexpected relaunch')
+        require(private_run(['sudo', NG, 'release']).returncode != 0 and locked(), 'unsafe release')
+        print('PASS protected launch refused, unsafe unlock refused')
+    finally:
+        if app.poll() is None:
+            app.terminate()
+            app.wait(timeout=10)
+
+
+def main():
+    require(sys.platform == 'darwin' and os.geteuid() != 0 and pwd.getpwuid(os.getuid()).pw_name == 'runner'
+            and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+            and os.environ.get('GITHUB_REF') == 'refs/heads/test/macos-pf-ne-20261217'
+            and os.environ.get('GITHUB_RUN_ID') and not ROOT.exists() and not desktop(), STAGE)
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp, Upstream((LOOP, 0), Target) as server:
+        server.confirmed = set()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        mark('FlClash Core IPC')
+        with flclash(tmp, server) as (core, port, pid):
+            exercise(core, port, pid, server, tmp)
+        server.shutdown()
+    check = private_run(['/usr/bin/curl', '-q', '-fsS', '--max-time', '12',
+                         'https://www.apple.com/library/test/success.html'])
+    require(check.returncode == 0 and b'Success' in check.stdout, 'ordinary HTTPS')
+    print('PASS unrelated HTTPS, guest only. Independent exit and TUN loss: NOT TESTED.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        sys.exit('FAIL %s (%s)' % (STAGE, type(error).__name__))

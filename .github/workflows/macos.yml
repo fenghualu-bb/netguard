@@ -98,6 +98,39 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash macos/ci/test-cli-peer.sh
 
+  desktop:
+    name: Signed Claude Desktop through FlClash (same-exit VM, partial)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/macos-pf-ne-20261217'
+    runs-on: macos-15-intel
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Observe real desktop traffic and process isolation without account credentials
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash macos/ci/test-desktop.sh
+
+  rollback:
+    name: Upgrade from 1.3.8 and restore on a disposable Mac
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/macos-pf-ne-20261217'
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: 3e33c7a97479c50c6145a94030b9a8d1a7fd399d
+          path: previous
+      - name: Check fresh daemon, isolation continuity, app signature, files and ordinary HTTPS
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash macos/ci/test-rollback.sh
+
   integration:
     name: Real pf integration (disposable VM)
     needs: offline
