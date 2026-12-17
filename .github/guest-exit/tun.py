@@ -1,0 +1,333 @@
+"""Isolated test of the real FlClash TUN, pf rules and logged-out Claude Desktop."""
+import contextlib
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import desktop as d
+from evidence import Evidence
+from netguard import config, paths, policy
+
+MAC = Path(d.__file__).resolve().parents[1]
+SUDO = ['/usr/bin/sudo', '-n']
+ADMIN = SUDO + ['/usr/bin/python3', '-IB', '-c']
+PROBE = d.probes.Probes(config.validate({}))
+HOME = Path.home() / 'Library/Application Support/com.follow.clash'
+OUTAGE = Path('outage')
+
+
+def isolated():
+    return (sys.platform == 'darwin' and os.getuid() > 0 and pwd.getpwuid(os.getuid()).pw_name == 'runner'
+            and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('GUEST_HOSTING') == 'github-hosted'
+            and os.environ.get('RUNNER_OS') == 'macOS' and os.environ.get('GITHUB_EVENT_NAME') == 'push'
+            and os.environ.get('GITHUB_REPOSITORY') == 'fenghualu-bb/netguard'
+            and os.environ.get('GITHUB_REF') == 'refs/heads/test/macos-pf-ne-20261217'
+            and os.environ.get('GITHUB_RUN_ID') and os.uname().machine == 'x86_64'
+            and Path.cwd() == Path(os.environ['RUNNER_TEMP']).resolve() / 'pair'
+            and not d.ROOT.exists() and not HOME.exists() and not d.desktop() and not PROBE.find_core()
+            and not PROBE.tun_interface() and not OUTAGE.exists())
+
+
+def fingerprints():
+    return [hashlib.sha256(Path(path).read_bytes()).digest() for path in ('/etc/hosts', '/etc/pf.conf')]
+
+
+@contextlib.contextmanager
+def monitor():
+    # Capture only inside a disposable runner, stream metadata to counters, never persist a pcap.
+    wrapper = """
+import sys, signal, subprocess
+p = subprocess.Popen(['/usr/sbin/tcpdump','-i','pktap,all','-k','INPD','-nn','-l','-s','384',
+                      '--immediate-mode','tcp or udp'], stdin=subprocess.DEVNULL)
+try:
+    sys.stdin.buffer.read(1)
+finally:
+    p.send_signal(signal.SIGINT)
+    sys.exit(p.wait(timeout=6))
+"""
+    evidence = Evidence()
+    p = subprocess.Popen(ADMIN + [wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def observe():
+        for line in p.stdout:
+            evidence.observe(line.decode('utf-8', 'replace'))
+
+    reader = threading.Thread(target=observe, daemon=True)
+    reader.start()
+    try:
+        time.sleep(1)
+        d.require(p.poll() is None, 'packet observer failed to start')
+        d.online()
+        d.require(d.private_run(['/usr/bin/dig', '+short', '+tries=1', '+time=3', 'www.apple.com']).returncode == 0,
+                  'DNS control failed')
+        d.wait(lambda: evidence.direct_control and evidence.dns_control, 4, 'physical HTTPS and DNS controls')
+        print('PASS outbound packet and DNS positive controls', flush=True)
+        yield evidence
+    finally:
+        p.stdin.close()
+        p.wait(timeout=10)
+        reader.join(timeout=3)
+        loss = re.search(rb'(\d+) packets? dropped by kernel', p.stderr.read())
+        evidence.clean_capture = (p.returncode == 0 and not reader.is_alive() and loss and int(loss[1]) == 0)
+        evidence.report()
+        print('OBS completed capture without kernel drops', bool(evidence.clean_capture), flush=True)
+
+
+def profile(info):
+    with socket.socket() as reserved:
+        reserved.bind((d.LOOP, 0))
+        port = reserved.getsockname()[1]
+    peer, = info['transport']
+    network = ipaddress.ip_network(peer)
+    d.require(network.version == 4 and network.prefixlen == 32 and network.is_global, 'peer exclusion')
+    d.require(type(info['port']) is int and 1024 <= info['port'] <= 65535, 'guest port')
+    # The control connection is already up. Only its single peer is excluded to prevent recursion.
+    # All domains used by the test, including Claude's, go through the same guest HTTP CONNECT upstream.
+    shutil.copytree(d.CORE / 'Frameworks/App.framework/Resources/flutter_assets/assets/data', HOME)
+    (HOME / 'config.yaml').write_text(
+        f'mixed-port: {port}\nmode: global\nallow-lan: false\nfind-process-mode: always\n'
+        'log-level: warning\nipv6: false\nproxies:\n  - name: guest\n    type: http\n'
+        f'    server: {d.LOOP}\n    port: {info["port"]}\n'
+        'tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n'
+        '  dns-hijack: ["any:53"]\n'
+        f'  route-exclude-address: ["{network}"]\n'
+        'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n'
+        '  nameserver: ["https://1.1.1.1/dns-query"]\n'
+        'sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n'
+        '  override-destination: true\n  sniff:\n    TLS:\n      ports: [443]\n')
+    return port
+
+
+@contextlib.contextmanager
+def flclash(tmp, info):
+    port = profile(info)
+    with socket.socket(socket.AF_UNIX) as server:
+        path = str(Path(tmp) / 'ipc')
+        server.bind(path)
+        server.listen(1)
+        server.settimeout(15)
+        # Use the same uid and non-wheel gid as an authorized FlClash core. No setuid file.
+        boot = ('import os,sys;os.setgid(int(sys.argv[1]));'
+                'os.execve(sys.argv[2],sys.argv[2:4],{"HOME":sys.argv[4],"PATH":"/usr/bin:/bin:/usr/sbin:/sbin"})')
+        p = subprocess.Popen(ADMIN + [boot, str(os.getgid()), str(d.CORE / 'MacOS/FlClashCore'), path, str(HOME)],
+                             cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            channel, _ = server.accept()
+            with channel:
+                channel.settimeout(15)
+                core = d.Core(channel)
+                core.call('core.init', {'home-dir': str(HOME), 'version': 0})
+                core.call('config.setup', {'selected-map': {'GLOBAL': 'guest'}, 'options': {}})
+                core.call('listener.start')
+                try:
+                    d.wait(tunnel_up, 12, 'real authorized TUN and route')
+                    d.require(PROBE.flclash_config()['mode'] == 'global', 'FlClash profile')
+                    print('PASS authorized FlClash TUN with global routing', flush=True)
+                    yield core, port
+                finally:
+                    core.call('listener.stop')
+        finally:
+            if p.poll() is None:
+                p.terminate()
+            p.wait(timeout=10)
+
+
+def tunnel_up():
+    cores = PROBE.find_core()
+    tun = PROBE.tun_interface()
+    return (len(cores) == 1 and cores[0]['privileged'] and tun and tun == PROBE.route_interface())
+
+
+def checked(args, label, timeout=105, data=None):
+    r = subprocess.run(args, input=data, capture_output=True, timeout=timeout)
+    if r.returncode != 0:
+        # No output from installation, DNS, state or the proxy goes into public logs.
+        output = (r.stdout + r.stderr).decode('utf8', 'replace')
+        keys = ('DNS', 'TUN', 'pf', '出口', '白名单', '全局', '端口', '内核', '不在', '未通过',
+                '无法', '锁定', '过期', '未就绪', '拦截表', '保护状态', '拒绝放行', '主站', '签名')
+        print('OBS', label, 'rc', r.returncode, 'tags', [key for key in keys if key in output], flush=True)
+    d.require(r.returncode == 0, label)
+
+
+def install(external):
+    # This empty VM starts with the project's selective isolation policy. Exactly one exit.
+    d.require(not d.ROOT.exists(), 'disposable install only')
+    init = """
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from netguard import config, paths
+root = Path(paths.CONFIG).parent
+root.mkdir(mode=0o755)
+root.chmod(0o755)
+config.save(dict(whitelist=[sys.stdin.read().strip()], require_claudeguard=False,
+                 proxy_down='direct', require_global_mode=True, exit_check='claude'))
+"""
+    checked(ADMIN + [init, str(MAC)], 'initialize empty VM policy', data=external.encode())
+    checked(SUDO + ['/bin/bash', str(MAC / 'install.sh'), '--ci', '--no-app'], 'guest install', 120)
+    checked(SUDO + [d.NG, 'enable'], 'guest enable')
+    print('PASS installed and enabled NetGuard with one verified guest exit', flush=True)
+
+
+def get(name):
+    path = d.ROOT / (name + '.json')
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def protected(external):
+    info, state = get('status'), get('state')
+    obs = info.get('observations') or {}
+    return (info.get('phase') == 'protected' and info.get('active_killswitch') and
+            info.get('whitelist') == [external] and obs.get('claude_egress') == external and
+            obs.get('claude_egress_ok') and obs.get('proxy_up') and state.get('flow_grant') and
+            not state.get('claude_block') and not state.get('guard', {}).get('lockdown')
+            and policy.fresh(state['flow_grant']['verified'], time.time()))
+
+
+def locked():
+    state = get('state')
+    return (state.get('killswitch') and state.get('claude_block') and
+            state.get('guard', {}).get('lockdown') and state.get('flow_grant') is None)
+
+
+def desktop_flow(core):
+    owners = {str(r['pid']) for r in d.desktop()}
+    if not owners:
+        return False
+    for row in core.call('connection.list').get('connections') or []:
+        meta = row.get('metadata') or {}
+        if (meta.get('host', '').lower() not in d.PRIMARY or str(meta.get('destinationPort')) != '443'
+                or meta.get('network', '').lower() != 'tcp' or not (row.get('upload') and row.get('download'))):
+            continue
+        source = str(meta.get('sourcePort'))
+        if not source.isdecimal() or not 0 < int(source) < 65536:
+            continue
+        r = d.private_run(['/usr/sbin/lsof', '-nP', '-a', '-iTCP:' + source, '-sTCP:ESTABLISHED', '-Fpn'])
+        owner = ''
+        for line in r.stdout.decode('utf8', 'replace').splitlines():
+            if line.startswith('p'):
+                owner = line[1:]
+            if owner in owners and line.startswith('n' + str(meta.get('sourceIP')) + ':' + source + '->') \
+                    and line.endswith(':443') and r.returncode == 0:
+                chains = row.get('chains') or []
+                d.require('guest' in chains and 'DIRECT' not in chains, 'Desktop unexpected upstream')
+                return True
+    return False
+
+
+def launch(core, external):
+    d.wait(lambda: protected(external), 40, 'protected state with current grant')
+    checked(SUDO + [d.NG, 'verify'], 'full NetGuard verification')
+    checked([d.NG, 'launch', 'desktop'], 'protected Desktop launch')
+    d.wait(lambda: desktop_flow(core), 35, 'Desktop socket in the authenticated proxy chain')
+    d.require(protected(external), 'lost protected state during Desktop use')
+    print('PASS verified launch and app-owned bidirectional Claude TLS flow on guest chain', flush=True)
+
+
+def counter():
+    result = d.private_run(SUDO + ['/sbin/pfctl', '-a', paths.ANCHOR, '-s', 'labels'])
+    counts = [int(line.split()[2]) for line in result.stdout.splitlines() if line.startswith(b'ng_anthropic ')]
+    d.require(result.returncode == 0 and counts, 'pf counters')
+    return sum(counts)
+
+
+def canaries(ip):
+    # Use the guest-only, previously verified real service address. No application payload.
+    for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        before = counter()
+        with socket.socket(socket.AF_INET, typ) as sock:
+            sock.settimeout(2)
+            if typ == socket.SOCK_STREAM:
+                d.require(sock.connect_ex((ip, 443)) != 0, 'unexpected TCP connection')
+            else:
+                with contextlib.suppress(OSError):
+                    sock.sendto(b'\0', (ip, 443))
+        d.require(counter() > before, 'missing pf deny counter for ' + ('TCP' if typ == socket.SOCK_STREAM else 'UDP'))
+    print('PASS physical TCP and UDP/443 denied with independent pf counter increases', flush=True)
+
+
+def assert_isolation(start, seconds):
+    d.wait(lambda: locked() and not d.desktop(), seconds, 'isolation and process tree exit')
+    duration = time.monotonic() - start
+    d.require(duration <= seconds, 'late isolation')
+    print('PASS isolation, revoked grant and Desktop tree gone after %.2fs' % duration, flush=True)
+    rejected = d.private_run([d.NG, 'launch', 'desktop'])
+    d.require(rejected.returncode == 2 and '拒绝放行'.encode() in rejected.stderr and not d.desktop(), 'launch allowed')
+    d.require(d.private_run(SUDO + [d.NG, 'release'], 70).returncode != 0 and locked(), 'unsafe unlock')
+    print('PASS relaunch and unsafe release both refused', flush=True)
+
+
+def recover(external):
+    d.wait(tunnel_up, 15, 'TUN did not return')
+    if not protected(external):
+        checked(SUDO + [d.NG, 'release'], 'verified recovery')
+    d.wait(lambda: protected(external), 40, 'new post-fault grant')
+    d.online()
+    print('PASS fresh protected state after verified recovery', flush=True)
+
+
+def exercise(core, port, trace, baseline, external):
+    d.require(trace(d.TRACE) == trace('claude.ai') == external != baseline, 'TUN trace mismatch')
+    d.require(trace(d.TRACE, port) == external, 'mixed listener mismatch')
+    print('PASS ordinary, Claude and mixed-port traces all match only the independent exit', flush=True)
+    answers = PROBE.resolve_public(['claude.ai'], via='doh').get('claude.ai', [])
+    known = [addr for addr in answers if any(ipaddress.ip_address(addr) in ipaddress.ip_network(net)
+                                            for net in config.ANTHROPIC_V4)]
+    d.require(known, 'no confirmed in-range IPv4 for pf canary')
+    install(external)
+    launch(core, external)
+    d.mark('remove only guest FlClash listener and TUN with Desktop active')
+    start = time.monotonic()
+    core.call('listener.stop')
+    d.wait(lambda: not PROBE.tun_interface(), 8, 'TUN still present')
+    assert_isolation(start, 15)
+    d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong isolation cause')
+    d.online()
+    d.require(trace(d.TRACE) == baseline != external, 'non-Claude guest egress did not return to baseline')
+    print('PASS unrelated HTTPS on original VM egress while Claude remains isolated', flush=True)
+    canaries(known[0])
+    d.require(locked(), 'lost isolation during negative controls')
+    core.call('listener.start')
+    recover(external)
+    launch(core, external)
+    d.mark('cut only relay streams with TUN and local proxy still running')
+    start = time.monotonic()
+    OUTAGE.touch(exist_ok=False)
+    try:
+        r = d.private_run(['/usr/bin/curl', '-q', '--max-time', '6', '--noproxy', '*', '-fsS',
+                           'https://' + d.TRACE + '/cdn-cgi/trace'])
+        d.require(r.returncode != 0 and tunnel_up(), 'upstream outage not reproduced')
+        assert_isolation(start, policy.EXIT_TTL + 5)
+        d.require(tunnel_up(), 'TUN changed during upstream outage')
+    finally:
+        OUTAGE.unlink()
+    recover(external)
+    checked(SUDO + [d.NG, 'verify'], 'final full verification')
+    d.require(trace('claude.ai') == external and not d.desktop(), 'final state')
+    print('PASS final full verification and Claude trace, Desktop stayed closed', flush=True)
+
+
+def run(info, trace, baseline, external):
+    d.require(isolated() and external != baseline, 'isolated CI only')
+    original = fingerprints()
+    try:
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, monitor() as capture:
+            d.mark('FlClash TUN and independent egress')
+            with flclash(tmp, info) as (core, port):
+                exercise(core, port, trace, baseline, external)
+        d.require(capture.clean_capture and capture.report(), 'unverified capture or unexpected direct traffic')
+        print('PASS no observed Desktop physical packet or plaintext vendor DNS during this test', flush=True)
+    finally:
+        d.require(original == fingerprints(), 'guest pf.conf or hosts changed')
+        print('PASS guest hosts and pf.conf unchanged', flush=True)

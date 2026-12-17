@@ -4,7 +4,8 @@ umask 077
 if [ "${GUEST_HOSTING:-}" != github-hosted ] || [ "${GITHUB_ACTIONS:-}" != true ] ||
    [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] ||
    [ "${GITHUB_REPOSITORY:-}" != fenghualu-bb/netguard ] || [ "${GITHUB_EVENT_NAME:-}" != push ] ||
-   [ -z "${GITHUB_RUN_ID:-}" ] || [ "$EUID" -eq 0 ] || [ "$(id -un)" != runner ] || [ -e /Library/NetGuard ]; then
+   [ -z "${GITHUB_RUN_ID:-}" ] || [ "$EUID" -eq 0 ] || [ "$(id -un)" != runner ] ||
+   { [ "$1" != cleanup ] && [ -e /Library/NetGuard ]; }; then
     echo 'Requires an empty hosted test guest.' >&2
     exit 2
 fi
@@ -13,6 +14,7 @@ src="${GITHUB_WORKSPACE:?}/.github/guest-exit"
 if [ "$1" = setup ]; then
     mkdir "$dir" "$dir/peer"
     cd "$src"
+    python3 -IB -m unittest discover -s .
     go test -mod=readonly ./...
     go build -mod=readonly -trimpath -o "$dir/channel" .
     cd "$dir"

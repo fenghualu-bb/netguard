@@ -1,0 +1,41 @@
+"""Synthetic PKTAP metadata only. Does not run any network commands."""
+import contextlib
+import io
+import unittest
+
+from evidence import Evidence
+
+
+class PacketTests(unittest.TestCase):
+    def setUp(self):
+        self.e = Evidence()
+        self.e.observe('(en0, proc curl:101, out) IP 192.0.2.2.1234 > 192.0.2.1.443: Flags [S]')
+        self.e.observe('(en0, proc dig:102, out) IP 192.0.2.2.2222 > 192.0.2.3.53: 12+ A? www.apple.com.')
+        self.e.observe('(utun2, proc Claude Helper:103, out) IP 198.18.0.1.321 > 198.18.0.4.443: Flags [S]')
+
+    def valid(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.e.report()
+
+    def test_controls_required(self):
+        self.assertTrue(self.valid())
+        self.e.tun_app = 0
+        self.assertFalse(self.valid())
+
+    def test_dns(self):
+        self.e.observe('(en0, proc dig:102, out) IP 192.0.2.2.123 > 192.0.2.3.53: 1+ AAAA? api.anthropic.com.')
+        self.assertEqual(self.e.daemon_dns, 1)
+        self.assertFalse(self.valid())
+
+    def test_helper(self):
+        self.e.observe('(en1, proc Claude Helper:103, out) IP6 2001:db8::1.2345 > 2001:db8::2.443: UDP')
+        self.assertEqual(self.e.physical_app, 1)
+        self.assertFalse(self.valid())
+
+    def test_loopback(self):
+        self.e.observe('(lo0, proc Claude:103, out) IP 127.0.0.1.2345 > 127.0.0.1.1111: Flags [S]')
+        self.assertTrue(self.valid())
+
+    def test_unknown_interface(self):
+        self.e.observe('(other0, proc Claude:103, out) IP 192.0.2.2.123 > 192.0.2.3.443: UDP')
+        self.assertFalse(self.valid())
