@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	hostname = regexp.MustCompile("^(?:[a-z0-9-]+[.]trycloudflare[.]com|[a-f0-9]{8,32}[.](?:app[.])?lhr[.]life)$")
+	hostname = regexp.MustCompile("^[a-z0-9-]+[.]trycloudflare[.]com$")
 	label    = []byte(os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT"))
 	side     = map[string]string{"linux": "exit", "darwin": "guest"}[runtime.GOOS]
 )
@@ -229,7 +229,7 @@ func serve() {
 	select {
 	case <-done:
 		fmt.Println("PASS authenticated session ended")
-	case <-time.After(9 * time.Minute):
+	case <-time.After(13*time.Minute + 30*time.Second):
 		log.Fatal("FAIL peer timed out")
 	}
 }
@@ -301,43 +301,30 @@ func ready(ctx context.Context, host, addr string) bool {
 }
 
 func peerAddress(host string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	// Keep the same registered name. New DNS records may take several
+	// minutes to appear. This wait precedes all protection checks.
+	ctx, cancel := context.WithTimeout(context.Background(), 570*time.Second)
 	defer cancel()
-	// Avoid priming a resolver's negative cache before registration propagates.
-	time.Sleep(5 * time.Second)
+	started := time.Now()
 	for ctx.Err() == nil {
-		// If the fresh record hasn't propagated, try the same service's
-		// shared edge. Require a TLS and exact per-run identity check either way.
-		seen := make(map[string]bool)
-		names := []string{host}
-		if strings.HasSuffix(host, ".trycloudflare.com") {
-			names = append(names, "trycloudflare.com", "api.trycloudflare.com")
-		}
-		for _, name := range names {
-			ips, _ := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
-			if len(ips) == 0 && name == host {
-				for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"} {
-					if ip := lookup(ctx, endpoint, host); ip != "" {
-						ips = append(ips, netip.MustParseAddr(ip))
-						break
-					}
-				}
-			}
-			for _, ip := range ips {
-				if !public(ip) || seen[ip.String()] {
-					continue
-				}
-				seen[ip.String()] = true
-				if ready(ctx, host, ip.String()) {
-					fmt.Println("PASS authenticated guest transport health")
-					return ip.String()
+		ips, _ := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+		if len(ips) == 0 {
+			for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"} {
+				if ip := lookup(ctx, endpoint, host); ip != "" {
+					ips = append(ips, netip.MustParseAddr(ip))
+					break
 				}
 			}
 		}
-		time.Sleep(6 * time.Second)
+		for _, ip := range ips {
+			if public(ip) && ready(ctx, host, ip.String()) {
+				fmt.Println("PASS authenticated guest transport health after", time.Since(started).Round(time.Second))
+				return ip.String()
+			}
+		}
+		time.Sleep(12 * time.Second)
 	}
-	fmt.Println("OBS temporary transport name unavailable")
-	os.Exit(75)
+	log.Fatal("FAIL temporary transport not ready")
 	return ""
 }
 
