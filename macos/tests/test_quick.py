@@ -202,6 +202,57 @@ class Enforcement(unittest.TestCase):
         self.assertEqual(set(trace), {"at", "ms", "outcome", "attempts", "timeouts"})
         self.assertNotIn(GOOD, str(trace))
 
+    def recovered(self):
+        self.p.tun = None
+        self.fail_closed("proxy_down")
+        self.p.tun = "utun5"
+        self.clock.advance(5)
+        self.s.release(out=lambda *_: None)
+        state = self.snapshot()
+        self.assertFalse(state["claude_block"])
+        self.assertFalse(state["guard"]["lockdown"])
+        self.assertFalse(state["guard"]["observations"])
+        self.assertIsNone(state["flow_grant"])
+        return state
+
+    def test_fast_between_verified_release_and_tick_needs_fresh_baseline_not_relock(self):
+        state = self.recovered()
+        self.assertTrue(self.s.fast_egress_due())
+        self.assertEqual(state, self.snapshot())
+        self.s.tick()
+        after = self.snapshot()
+        self.assertFalse(after["guard"]["lockdown"], after["guard"]["reasons"])
+        self.assertEqual(after["guard"]["triggers"], state["guard"]["triggers"])
+        self.assertTrue(after["flow_grant"])
+
+    def test_release_cannot_mask_immediately_failed_egress(self):
+        self.recovered()
+        self.p.claude_ip = None
+        self.fail_closed("unverified")
+
+    def test_release_cannot_mask_immediately_wrong_egress(self):
+        self.recovered()
+        self.p.claude_ip = BAD
+        self.fail_closed("egress_claude")
+
+    def test_proxy_change_before_first_complete_post_release_check_is_not_ignored(self):
+        self.recovered()
+        self.replace_core_during_check()
+
+    def test_first_fast_after_automatic_recovery_does_not_relock(self):
+        self.p.tun = None
+        self.fail_closed("proxy_down")
+        self.p.tun = "utun5"
+        self.clock.advance(10)
+        self.s.tick()
+        self.assertFalse(self.snapshot()["guard"]["lockdown"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.assertTrue(self.s.fast_egress_due())
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.s.tick()
+        self.assertTrue(self.snapshot()["flow_grant"])
+        self.assertEqual(self.snapshot()["guard"]["triggers"], 1)
+
     def test_recent_history_bounded_and_cannot_authorize_after_failure(self):
         for _ in range(13):
             self.clock.advance(4)
@@ -250,6 +301,9 @@ class Enforcement(unittest.TestCase):
             self.assertFalse(self.s.write_status()["killswitch_complete"])
 
     def test_core_replacement_invalidates_delayed_success(self):
+        self.replace_core_during_check()
+
+    def replace_core_during_check(self):
         def replace(*args):
             self.p.cores[0]["pid"] += 1
             return OK

@@ -285,10 +285,21 @@ def assert_isolation(start, seconds):
 
 
 def recover(external):
+    triggers = get('state')['guard']['triggers']
     d.wait(tunnel_up, 15, 'TUN did not return')
     if not protected(external):
         checked(SUDO + [d.NG, 'release'], 'verified recovery')
-    d.wait(lambda: protected(external), 40, 'new post-fault grant')
+
+    def recovered():
+        state = get('state')
+        if state['guard']['triggers'] != triggers:
+            codes = set(state['guard'].get('reason_codes', []))
+            print('OBS repeated lock after recovery',
+                  sorted(codes.intersection({'unverified', 'proxy_down', 'egress_claude', 'killswitch'})), flush=True)
+            d.require(False, 'repeated lock after recovery')
+        return protected(external)
+
+    d.wait(recovered, 40, 'new post-fault grant')
     d.online()
     print('PASS fresh protected state after verified recovery', flush=True)
 

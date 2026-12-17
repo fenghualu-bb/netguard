@@ -886,14 +886,20 @@ class Service:
             return same_path() and policy.fresh(guard["last_verified"], self.clock())
 
         try:
+            # Enable/release deliberately clears the previous observations and
+            # withholds the grant until a full tick. Check the live identity
+            # twice in this narrow interval instead of comparing it with None.
+            initializing = (not obs and guard["last_check"] == 0 and not guard["check_error"]
+                            and policy.fresh(guard["last_verified"], self.clock()))
+            identity = self.inspector().identity() if initializing else obs.get("identity")
             result = quick.check(attempt, whitelist, still_valid=still_valid, stats=stats)
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
                 return events.finding("egress_claude", "快速核验发现 Claude 出口不在白名单")
             if not result.ip:
                 reason = result.reason
-            elif (obs.get("policy_key") != policy.config_key(self.cfg)
-                  or obs.get("identity") != self.inspector().identity()
+            elif ((not initializing and obs.get("policy_key") != policy.config_key(self.cfg))
+                  or identity != self.inspector().identity()
                   or not same_path()):
                 reason = "代理、路由或配置变化"
             elif not policy.fresh(guard["last_verified"], self.clock()):
