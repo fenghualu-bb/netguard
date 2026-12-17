@@ -51,7 +51,7 @@ PY
         ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18941 >transport.log 2>&1 </dev/null &
         echo $! > transport.pid
         for i in $(seq 1 50); do
-            if grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' transport.log | cut -d/ -f3 | grep -vE '^(api|www)\.' | head -1 > route && [ -s route ] && grep -q 'Registered tunnel connection' transport.log; then
+            if grep -Eo 'https://([a-z0-9]+-){2,}[a-z0-9]+\.trycloudflare\.com' transport.log | cut -d/ -f3 | head -1 > route && [ -s route ] && grep -q 'Registered tunnel connection' transport.log; then
                 test "$(curl -q -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18941/)" = 404
                 echo 'PASS registered transport and local service'
                 ./channel seal

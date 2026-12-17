@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -228,8 +229,42 @@ func serve() {
 	}
 }
 
+func lookup(ctx context.Context, host string) string {
+	// Resolve only the freshly allocated tunnel name, using Cloudflare's HTTPS DNS endpoint.
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://cloudflare-dns.com/dns-query?type=A&name="+host, nil)
+	check(err == nil, "DNS request")
+	req.Header.Set("Accept", "application/dns-json")
+	res, err := (&http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+	if err != nil {
+		fmt.Println("OBS DNS unavailable")
+		return ""
+	}
+	defer res.Body.Close()
+	var data struct {
+		Status int
+		Answer []struct {
+			Type int
+			Data string
+		}
+	}
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 32768)).Decode(&data) != nil {
+		fmt.Println("OBS DNS response", res.StatusCode)
+		return ""
+	}
+	fmt.Println("OBS DNS status", data.Status, "answers", len(data.Answer))
+	if data.Status == 0 {
+		for _, record := range data.Answer {
+			ip, err := netip.ParseAddr(record.Data)
+			if record.Type == 1 && err == nil && ip.Is4() && public(ip) {
+				return ip.String()
+			}
+		}
+	}
+	return ""
+}
+
 func peerAddress(host string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 48*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
 	for ctx.Err() == nil {
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
@@ -240,7 +275,10 @@ func peerAddress(host string) string {
 				}
 			}
 		}
-		time.Sleep(3 * time.Second)
+		if ip := lookup(ctx, host); ip != "" {
+			return ip
+		}
+		time.Sleep(6 * time.Second)
 	}
 	log.Fatal("FAIL transport not published")
 	return ""
@@ -309,10 +347,27 @@ func connect() {
 	check(err == nil && len(addrs) > 0, "route info")
 	write("ready", data)
 	go func() { <-session.CloseChan(); listener.Close() }()
+	// Simulate failure beyond a healthy local listener. Drop existing and new
+	// streams, keeping the authenticated control connection open for recovery.
+	var clients sync.Map
+	go func() {
+		for {
+			if _, err := os.Stat("outage"); err == nil {
+				clients.Range(func(conn, _ any) bool { conn.(net.Conn).Close(); return true })
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
 	for {
 		c, err := listener.Accept()
 		check(err == nil, "test channel closed")
 		go func() {
+			clients.Store(c, true)
+			defer clients.Delete(c)
+			if _, err := os.Stat("outage"); !os.IsNotExist(err) {
+				c.Close()
+				return
+			}
 			stream, err := session.Open()
 			if err != nil {
 				c.Close()
