@@ -13,6 +13,7 @@ root=/Library/NetGuard
 umask 077
 tmp=$(mktemp -d "${RUNNER_TEMP:?}/rollback.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+trap 'echo "FAIL rollback drill line $LINENO"' ERR
 unchanged() {
     shasum -a 256 /etc/pf.conf /etc/hosts "$root/config.json" "$root/update-policy.json" \
         "$root/uninstall.sh" /Library/LaunchDaemons/com.netguard.*.plist \
@@ -25,19 +26,25 @@ online() {
 status() {
     /usr/bin/python3 -IB - "$@" <<'PY'
 import json, pathlib, sys, time
-version, sha, since, isolated = sys.argv[1:]
+version, sha, since = sys.argv[1:]
 root = pathlib.Path('/Library/NetGuard')
+bad = ['no status']
 for _ in range(90):
     try:
         s = json.loads((root / 'status.json').read_text())
-        if (s['version'] == version and s['source']['commit'] == sha
-                and s['updated_at'] >= int(since) and s['guard']['enabled']
-                and s['claude_block'] is bool(int(isolated)) and not s.get('pending')):
+        g = s['guard']
+        checks = dict(version=s['version'] == version, source=s['source']['commit'] == sha,
+                      fresh=s['updated_at'] >= int(since) and g['last_check'] >= int(since),
+                      guard=g['enabled'] and not g.get('check_error'), stable=not s.get('pending'),
+                      isolation=s['claude_block'] is True,
+                      lockdown=g['lockdown'] is True, policy='egress' in g['reason_codes'])
+        bad = [name for name, ok in checks.items() if not ok]
+        if not bad:
             sys.exit(0)
-    except (FileNotFoundError, KeyError, ValueError):
-        pass
+    except (FileNotFoundError, KeyError, ValueError, TypeError) as error:
+        bad = [type(error).__name__]
     time.sleep(0.5)
-sys.exit('FAIL fresh service version, source or isolation state')
+sys.exit('FAIL service checks: ' + ', '.join(bad))
 PY
     for service in daemon control updater; do
         launchctl print "system/com.netguard.$service" > /dev/null
@@ -50,24 +57,47 @@ online
 old=$(git -C previous rev-parse HEAD)
 new=$(git rev-parse HEAD)
 then=$(date +%s)
-echo 'VM installing pinned baseline'
+echo 'VM installing pinned baseline with a deliberately mismatched test exit'
+# This VM has no authenticated exit. Establish a known negative case before
+# the first tick, irrespective of when the VM boot grace period expires.
+sudo install -d -o root -g wheel -m 755 "$root"
+sudo /usr/bin/python3 -IB - <<'PY'
+import sys
+sys.path.insert(0, 'previous/macos')
+from netguard import config
+config.save(config.validate({'whitelist': ['203.0.113.10']}))
+PY
 sudo bash previous/macos/install.sh --ci > "$tmp/baseline" 2>&1
-status 1.3.8-mac "$old" "$then" 0
+status 1.3.8-mac "$old" "$then"
 test "$before" = "$(shasum -a 256 /etc/pf.conf /etc/hosts)"
 unchanged > "$tmp/initial"
-echo 'PASS baseline version, source, app signature, ordinary HTTPS'
+echo 'PASS baseline version, source, app signature, automatic egress lockdown, ordinary HTTPS'
 then=$(date +%s)
 sudo bash macos/install.sh --ci > "$tmp/upgrade" 2>&1
 version=$(/usr/bin/python3 -IB -c 'import sys; sys.path.insert(0,"macos"); import netguard; print(netguard.VERSION)')
-status "$version" "$new" "$then" 0
+status "$version" "$new" "$then"
 backup=$(cat "$root/last-backup")
 case "$backup" in /Library/NetGuard/backup-*) ;; *) exit 1;; esac
 test -d "$backup/NetGuard.app" && test -f "$backup/lib/netguard/__init__.py"
 unchanged | cmp "$tmp/initial" -
-echo 'PASS upgrade, automatic backup, policies, services, ordinary HTTPS'
-# Assert that a restriction imposed AFTER the backup survives the actual rollback.
+echo 'PASS upgrade, automatic backup, lockdown, policies, services, ordinary HTTPS'
+# Make a fresh restrictive commit AFTER backup. Neither a stale status nor a
+# rollback to the old two-file state may be mistaken for that commit.
+change=$(date +%s)
 sudo "$root/bin/netguard" isolate > "$tmp/isolate" 2>&1
-status "$version" "$new" "$then" 1
+status "$version" "$new" "$change"
+check_state() {
+    /usr/bin/python3 -IB - <<'PY'
+import json, pathlib, sys
+r = pathlib.Path('/Library/NetGuard')
+snap = json.loads((r / 'state.json').read_text())
+g = json.loads((r / 'guard.json').read_text())
+if not (snap['claude_block'] and snap['guard']['lockdown'] and g['lockdown']
+        and snap['flow_grant'] is None and 'egress' in g['reason_codes']):
+    sys.exit('FAIL lockdown or grant')
+PY
+}
+check_state
 now=$(date +%s)
 sudo /usr/bin/python3 -IB - "$then" <<'PY'
 import sys
@@ -77,7 +107,8 @@ ok, _ = updater.rollback('disposable guest drill', int(sys.argv[1]))
 if not ok:
     sys.exit('FAIL rollback rejected')
 PY
-status 1.3.8-mac "$old" "$now" 1
+status 1.3.8-mac "$old" "$now"
+check_state
 unchanged | cmp "$tmp/initial" -
 for file in lib bin source.json python-path; do
     diff -qr -x __pycache__ "$backup/$file" "$root/$file" >/dev/null

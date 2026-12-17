@@ -17,7 +17,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from netguard import claude, config, launcher, probes, procs
+from netguard import claude, launcher, probes, procs
 
 BUNDLE = Path('/Applications/Claude.app')
 CORE = Path('/Applications/FlClash.app/Contents')
@@ -171,30 +171,29 @@ def app_owns(port, pid, source):
     # Confirm the client end of this exact socket independently of proxy-reported metadata.
     rows = private_run(['/usr/sbin/lsof', '-nP', '-a', '-iTCP:' + str(port), '-sTCP:ESTABLISHED', '-Fpn'])
     owners = {str(r['pid']) for r in desktop()}
-    current = ''
+    current, client, server = '', False, False
     for line in rows.stdout.decode('utf8', 'replace').splitlines():
         if line.startswith('p'):
             current = line[1:]
         if current in owners and line == f'n{LOOP}:{source}->{LOOP}:{port}':
-            return probes_core_peer(port, source, pid, rows.stdout)
-    return False
-
-
-def probes_core_peer(port, source, pid, rows):
-    current = ''
-    for line in rows.decode('utf8', 'replace').splitlines():
-        if line.startswith('p'):
-            current = line[1:]
+            client = True
         if current == str(pid) and line == f'n{LOOP}:{port}->{LOOP}:{source}':
-            return True
-    return False
+            server = True
+    return rows.returncode == 0 and client and server
+
+
+def online():
+    check = private_run(['/usr/bin/curl', '-q', '-fsS', '--max-time', '12',
+                         'https://www.apple.com/library/test/success.html'])
+    require(check.returncode == 0 and b'Success' in check.stdout, 'ordinary HTTPS')
 
 
 def exercise(core, port, pid, upstream, tmp):
     mark('mixed-port HTTPS trace through the selected loopback hop')
     proxy = f'http://{LOOP}:{port}'
-    trace = private_run(['/usr/bin/curl', '-q', '-fsS', '--max-time', '15', '--proxy', proxy,
-                         '--noproxy', '', 'https://' + TRACE + '/cdn-cgi/trace'])
+    request = ['/usr/bin/curl', '-q', '-fsS', '--max-time', '15', '--proxy', proxy,
+               '--noproxy', '', 'https://' + TRACE + '/cdn-cgi/trace']
+    trace = private_run(request)
     require(trace.returncode == 0 and probes.parse_trace(trace.stdout.decode('utf8', 'replace'))
             and TRACE in upstream.confirmed, 'TLS trace over guest proxy chain')
     print('PASS real FlClash mixed port and upstream HTTPS')
@@ -231,6 +230,16 @@ def exercise(core, port, pid, upstream, tmp):
         finally:
             print('VM evidence:', ', '.join(sorted(stats)), 'primary relay:', bool(PRIMARY & upstream.confirmed))
         print('PASS signed Desktop or helper TCP pair, FlClash chain and live upstream traffic')
+        mark('interrupt only the guest mixed listener and close its connections')
+        core.call('listener.stop')
+        core.call('connection.closeAll')
+        require(private_run(request).returncode == 7, 'proxy did not refuse a new connection')
+        online()
+        require(app.poll() is None, 'Desktop exited before mismatch')
+        print('PASS actual listener down, explicit proxy unavailable, independent HTTPS still works')
+        core.call('listener.start')
+        require(private_run(request).returncode == 0, 'guest proxy did not recover')
+        print('PASS guest proxy HTTPS after restart')
         mark('real daemon, unverified launch refusal, forced non-whitelisted egress')
         require(private_run(['sudo', 'bash', 'install.sh', '--ci', '--no-app'], 120).returncode == 0, 'install')
         # No GUARD overrides, no artificial grant. With a nonmatching documentation address
@@ -250,12 +259,27 @@ def exercise(core, port, pid, upstream, tmp):
         wait(locked, 20, 'egress-triggered lockdown')
         wait(lambda: app.poll() is not None and not desktop(), 5, 'Desktop process tree still running')
         require(app.returncode == -9, 'enforced Desktop termination')
-        print('PASS mismatch to Desktop tree exit in %.2fs, main SIGKILL, grant absent' % (time.monotonic() - t0))
+        elapsed = time.monotonic() - t0
+        require(elapsed <= 15, 'delayed mismatch lockdown')
+        print('PASS mismatch to Desktop tree exit in %.2fs, main SIGKILL, grant absent' % elapsed)
         refused = private_run([NG, 'launch', 'desktop'])
         require(refused.returncode == 2 and '拒绝放行'.encode() in refused.stderr, 'unverified launch gate')
-        wait(lambda: not desktop(), 3, 'unexpected relaunch')
+        require(not desktop(), 'unexpected relaunch')
         require(private_run(['sudo', NG, 'release']).returncode != 0 and locked(), 'unsafe release')
         print('PASS protected launch refused, unsafe unlock refused')
+        # Relaunch the signed client while locked. The daemon must act even outside the launcher.
+        start = time.monotonic()
+        retry = subprocess.Popen([str(BUNDLE / 'Contents/MacOS/Claude'), '--proxy-server=' + proxy],
+                                 env=env, cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            require(retry.wait(timeout=3) == -9, 'relaunch termination')
+            wait(lambda: not desktop(), 3, 'relaunch helpers')
+            require(locked(), 'lock lost after relaunch')
+            print('PASS locked Desktop relaunch SIGKILL and helpers gone in %.2fs' % (time.monotonic() - start))
+        finally:
+            if retry.poll() is None:
+                retry.kill()
+                retry.wait(timeout=5)
     finally:
         if app.poll() is None:
             app.terminate()
@@ -274,9 +298,7 @@ def main():
         with flclash(tmp, server) as (core, port, pid):
             exercise(core, port, pid, server, tmp)
         server.shutdown()
-    check = private_run(['/usr/bin/curl', '-q', '-fsS', '--max-time', '12',
-                         'https://www.apple.com/library/test/success.html'])
-    require(check.returncode == 0 and b'Success' in check.stdout, 'ordinary HTTPS')
+    online()
     print('PASS unrelated HTTPS, guest only. Independent exit and TUN loss: NOT TESTED.')
 
 
