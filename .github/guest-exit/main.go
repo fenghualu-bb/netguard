@@ -180,6 +180,11 @@ func serve() {
 	var active atomic.Bool
 	done := make(chan struct{})
 	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" && r.Method == http.MethodGet {
+			w.Header().Set("Cache-Control", "no-store")
+			fmt.Fprintf(w, "%x", sha256.Sum256(cfg.Certificates[0].Certificate[0]))
+			return
+		}
 		if r.URL.Path != "/ci" || active.Load() {
 			http.NotFound(w, r)
 			return
@@ -263,23 +268,66 @@ func lookup(ctx context.Context, endpoint, host string) string {
 	return ""
 }
 
+func peerClient(host, addr string) *http.Client {
+	// Only the VM transport uses this address. TLS authenticates the full
+	// allocated hostname, with no redirect or alternative Host header.
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != host+":443" {
+				return nil, fmt.Errorf("unexpected transport destination")
+			}
+			return (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(addr, "443"))
+		},
+	}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func ready(ctx context.Context, host, addr string) bool {
+	client := peerClient(host, addr)
+	defer client.CloseIdleConnections()
+	client.Timeout = 5 * time.Second
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/health", nil)
+	if err != nil {
+		return false
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		fmt.Println("OBS transport health unavailable")
+		return false
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 65))
+	fmt.Println("OBS transport health status", res.StatusCode)
+	return err == nil && res.StatusCode == 200 && string(body) == fmt.Sprintf("%x", sha256.Sum256(read("public.der")))
+}
+
 func peerAddress(host string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	// Avoid priming a resolver's negative cache before registration propagates.
 	time.Sleep(5 * time.Second)
 	for ctx.Err() == nil {
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
-		if err == nil {
-			for _, ip := range ips {
-				if public(ip) {
-					return ip.String()
+		// If the fresh record hasn't propagated, try the same service's
+		// shared edge. Require a TLS and exact per-run identity check either way.
+		seen := make(map[string]bool)
+		for _, name := range []string{host, "trycloudflare.com", "api.trycloudflare.com"} {
+			ips, _ := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
+			if len(ips) == 0 && name == host {
+				for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"} {
+					if ip := lookup(ctx, endpoint, host); ip != "" {
+						ips = append(ips, netip.MustParseAddr(ip))
+						break
+					}
 				}
 			}
-		}
-		for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"} {
-			if ip := lookup(ctx, endpoint, host); ip != "" {
-				return ip
+			for _, ip := range ips {
+				if !public(ip) || seen[ip.String()] {
+					continue
+				}
+				seen[ip.String()] = true
+				if ready(ctx, host, ip.String()) {
+					fmt.Println("PASS authenticated guest transport health")
+					return ip.String()
+				}
 			}
 		}
 		time.Sleep(6 * time.Second)
@@ -295,15 +343,7 @@ func connect() {
 	host, addr, found := strings.Cut(string(plain), "|")
 	ip, parseErr := netip.ParseAddr(addr)
 	check(err == nil && found && hostname.MatchString(host) && parseErr == nil && ip.Is4() && public(ip), "rendezvous")
-	// Only the encrypted handshake uses the peer's lookup. Preserve TLS hostname validation.
-	client := &http.Client{Transport: &http.Transport{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if address != host+":443" {
-				return nil, fmt.Errorf("unexpected transport destination")
-			}
-			return (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(addr, "443"))
-		},
-	}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := peerClient(host, addr)
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 	var ws *websocket.Conn
