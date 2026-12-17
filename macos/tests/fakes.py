@@ -196,6 +196,10 @@ class FakeProbes:
     def claude_egress(self, url, isolated=False, max_time=8):
         return self.egress(url, max_time=max_time)
 
+    def quick_trace(self, url, tun, deadline, stop):
+        from netguard.quick import Sample
+        return Sample(ip=self.claude_egress(url, max_time=2) or "", reason="超时")
+
     def find_core(self):
         return [dict(c) for c in self.cores]
 

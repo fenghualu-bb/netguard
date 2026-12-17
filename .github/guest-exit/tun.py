@@ -17,7 +17,7 @@ import time
 
 import desktop as d
 from evidence import Evidence
-from netguard import config, paths, policy
+from netguard import config, paths, policy, quick
 
 MAC = Path(d.__file__).resolve().parents[1]
 SUDO = ['/usr/bin/sudo', '-n']
@@ -25,6 +25,7 @@ ADMIN = SUDO + ['/usr/bin/python3', '-IB', '-c']
 PROBE = d.probes.Probes(config.validate({}))
 HOME = Path.home() / 'Library/Application Support/com.follow.clash'
 OUTAGE = Path('outage')
+JITTER = Path('jitter')
 
 
 def isolated():
@@ -36,7 +37,7 @@ def isolated():
             and os.environ.get('GITHUB_RUN_ID') and os.uname().machine == 'x86_64'
             and Path.cwd() == Path(os.environ['RUNNER_TEMP']).resolve() / 'pair'
             and not d.ROOT.exists() and not HOME.exists() and not d.desktop() and not PROBE.find_core()
-            and not PROBE.tun_interface() and not OUTAGE.exists())
+            and not PROBE.tun_interface() and not OUTAGE.exists() and not JITTER.exists())
 
 
 def fingerprints():
@@ -292,6 +293,50 @@ def recover(external):
     print('PASS fresh protected state after verified recovery', flush=True)
 
 
+def delay_test(external, capture):
+    d.mark('compare two sequential timeouts with overlapping TUN traces')
+    capture.phase = 'jitter'
+    url = config.DEFAULTS['claude_check_url']
+    probe = d.probes.Probes(config.validate(dict(whitelist=[external])))
+    tun = probe.tun_interface()
+    d.require(tun and tun == probe.route_interface(), 'no TUN for delay control')
+    original = get('state')['guard']['triggers']
+    before = get('state')['flow_grant']['verified']
+    owners = {row['pid'] for row in d.desktop()}
+    d.require(owners, 'no Desktop before delay')
+    JITTER.touch(exist_ok=False)
+    try:
+        # Same real host, verified certificate, same FlClash core and exit.
+        # Reproduce the previous decision without executing a second guard.
+        for _ in range(2):
+            d.require(probe.claude_egress(url, max_time=2) is None and
+                      probe.why.get('claude') == '超时', 'old deadline did not time out')
+        print('PASS delay control: both previous 2s TUN attempts timed out', flush=True)
+        for _ in range(3):
+            results = []
+
+            def attempt(deadline, stop):
+                sample = probe.quick_trace(url, tun, deadline, stop)
+                results.append(sample)
+                return sample
+
+            start = time.monotonic()
+            answer = quick.check(attempt, [external])
+            elapsed = time.monotonic() - start
+            d.require(answer.ip == external and len(results) == 2 and
+                      any(s.reason == '超时' for s in results), 'unconfirmed delayed exit')
+            d.require(protected(external) and get('state')['guard']['triggers'] == original and
+                      owners.intersection(row['pid'] for row in d.desktop()), 'unnecessary lock or Desktop restart')
+            print('PASS slow trace verified in %.2fs, Desktop stayed protected' % elapsed, flush=True)
+        d.require(get('state')['flow_grant']['verified'] > before and tunnel_up(),
+                  'no fresh daemon grant during delay')
+    finally:
+        JITTER.unlink()
+    d.online()
+    d.require(protected(external), 'lost protection after delay')
+    print('PASS refreshed full grant, no lock or Desktop restart during slow upstream', flush=True)
+
+
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
     d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
@@ -305,6 +350,7 @@ def exercise(core, port, trace, baseline, external, capture):
     install(external)
     capture.phase = 'healthy'
     launch(core, port, external)
+    delay_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
     capture.phase = 'tun-loss'
     start = time.monotonic()

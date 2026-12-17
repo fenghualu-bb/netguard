@@ -368,6 +368,15 @@ func connect() {
 				c.Close()
 				return
 			}
+			// Guest-only timing control. Delay new connections without
+			// inspecting TLS or changing the destination allow list.
+			if _, err := os.Stat("jitter"); err == nil {
+				time.Sleep(2050 * time.Millisecond)
+				if _, err := os.Stat("outage"); !os.IsNotExist(err) {
+					c.Close()
+					return
+				}
+			}
 			stream, err := session.Open()
 			if err != nil {
 				c.Close()

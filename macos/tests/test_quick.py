@@ -1,0 +1,219 @@
+"""Scripted probes, no real sockets, processes, system DNS, or firewall changes."""
+import json
+from pathlib import Path
+import subprocess
+import threading
+import time
+import unittest
+from unittest import mock
+
+from fakes import FakePfctl
+from test_direct_mode import enabled
+from netguard import config, paths, policy, probes, quick
+
+GOOD = "203.0.113.10"
+BAD = "192.0.2.9"
+OK = quick.Sample(ip=GOOD)
+FAIL = quick.Sample(reason="超时")
+
+
+class Scheduling(unittest.TestCase):
+    def test_normal_path_makes_only_one_request(self):
+        attempt = mock.Mock(return_value=OK)
+        self.assertEqual(quick.check(attempt, [GOOD]), OK)
+        self.assertEqual(attempt.call_count, 1)
+        self.assertTrue(attempt.call_args.args[1].is_set())
+
+    def overlap(self, a, b, whitelist=(GOOD,)):
+        calls = []
+        ready = threading.Event()
+
+        def attempt(deadline, stop):
+            calls.append(deadline)
+            if len(calls) == 1:
+                if not ready.wait(1):
+                    raise AssertionError("no concurrent confirmation")
+                return a
+            ready.set()
+            return b
+
+        sample = quick.check(attempt, whitelist, interval=1, stagger=0.03)
+        self.assertEqual(len(calls), 2)
+        self.assertAlmostEqual(calls[1] - calls[0], 1)
+        return sample
+
+    def test_consistent_or_one_timeout(self):
+        self.assertEqual(self.overlap(OK, OK), OK)
+        self.assertEqual(self.overlap(FAIL, OK), OK)
+        self.assertEqual(self.overlap(OK, FAIL), OK)
+
+    def test_conflicting_results_are_never_accepted(self):
+        wrong = quick.Sample(ip=BAD)
+        for a, b in [(wrong, OK), (OK, wrong), (FAIL, wrong)]:
+            self.assertEqual(self.overlap(a, b), wrong)
+        self.assertFalse(self.overlap(OK, wrong, [GOOD, BAD]).ip)
+        self.assertFalse(self.overlap(OK, quick.Sample(reason="TUN 变化", changed=True)).ip)
+
+    def test_bad_exit_interrupts_stalled_first_probe(self):
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def attempt(deadline, stop):
+            if started.is_set():
+                return quick.Sample(ip=BAD)
+            started.set()
+            if stop.wait(1):
+                cancelled.set()
+            return OK
+
+        self.assertEqual(quick.check(attempt, [GOOD], stagger=.04).ip, BAD)
+        self.assertTrue(cancelled.wait(1))
+
+    def test_worker_cannot_change_an_expired_result(self):
+        cancelled = threading.Event()
+
+        def blocked(deadline, stop):
+            if stop.wait(1):
+                cancelled.set()
+            return OK
+
+        result = quick.check(blocked, [GOOD], interval=.08, stagger=.03)
+        self.assertTrue(cancelled.wait(1))
+        self.assertFalse(result.ip)
+        self.assertIn("超时", result.reason)
+        self.assertEqual(quick.check(lambda *_: FAIL, [GOOD]).reason, "超时、超时")
+
+    def test_immediate_failure_does_not_increase_retry_budget(self):
+        deadlines = []
+
+        def attempt(deadline, stop):
+            deadlines.append(deadline)
+            return FAIL if len(deadlines) == 1 else OK
+
+        self.assertEqual(quick.check(attempt, [GOOD], clock=lambda: 10.0), OK)
+        self.assertEqual(deadlines, [12.0, 12.0])
+
+    def test_deadline_crossed_while_processing_response(self):
+        now = [0.]
+
+        def attempt(deadline, stop):
+            now[0] += 4.01
+            return OK
+
+        self.assertFalse(quick.check(attempt, [GOOD], clock=lambda: now[0]).ip)
+
+
+class Transport(unittest.TestCase):
+    def setUp(self):
+        self.cfg = config.validate({"whitelist": [GOOD]})
+        self.runner = mock.Mock()
+        self.p = probes.Probes(self.cfg, self.runner)
+        self.stop = threading.Event()
+
+    def trace(self, rc=0, data="ip=" + GOOD + "\n\n200", addresses=("198.18.0.8",)):
+        self.runner.return_value = subprocess.CompletedProcess([], rc, data, "user:private")
+        with mock.patch.object(probes.Probes, "tun_interface", return_value="utun5"), \
+                mock.patch.object(probes.Probes, "tun_addresses", return_value=addresses), \
+                mock.patch.object(probes.Probes, "route_interface", return_value="utun5"):
+            return self.p.quick_trace(self.cfg["claude_check_url"], "utun5", time.monotonic()+2, self.stop)
+
+    def test_only_pinned_tun_over_verified_tls(self):
+        self.assertEqual(self.trace().ip, GOOD)
+        args = self.runner.call_args.args[0]
+        self.assertEqual(args[:2], [paths.CURL, "-q"])
+        self.assertEqual(args[-1], self.cfg["claude_check_url"])
+        self.assertEqual(args[args.index("--resolve")+1], "claude.ai:443:198.18.0.8")
+        self.assertEqual(args[args.index("--noproxy")+1], "*")
+        self.assertLessEqual(self.runner.call_args.kwargs["timeout"], 2)
+        self.assertFalse(set(args).intersection(("-k", "--insecure", "--proxy", "--location", "--socks5-hostname")))
+        self.assertEqual(self.p.why, {})
+
+    def test_no_curl_when_cancelled_or_resolution_ambiguous(self):
+        for addresses in ([], ["198.18.0.5", "198.18.0.4"]):
+            self.assertFalse(self.trace(addresses=addresses).ip)
+        self.stop.set()
+        self.assertFalse(self.trace().ip)
+        self.runner.assert_not_called()
+
+    def test_no_leak_of_curl_diagnostics_or_acceptance_of_error_page(self):
+        for rc in (28, 124, 35, 60, 56):
+            result = self.trace(rc=rc)
+            self.assertFalse(result.ip)
+            self.assertNotIn("private", result.reason)
+        for data in ("ip=" + GOOD + "\n\n302", "ip=" + GOOD + "\nip=" + BAD + "\n\n200",
+                     "not a trace\n200", "ip=" + GOOD + "\n" + "a"*8192 + "\n200"):
+            self.assertTrue(self.trace(data=data).changed)
+
+
+class Enforcement(unittest.TestCase):
+    def setUp(self):
+        self.s, self.pf, self.p, self.clock, self.kills, _ = enabled(
+            self, exit_check="claude", require_claudeguard=False, require_global_mode=True)
+        self.assertIsInstance(self.pf, FakePfctl)
+        self.s.tick()
+
+    def snapshot(self):
+        return json.loads(Path(paths.STATE).read_text())
+
+    def test_recovered_probe_never_mints_or_renews_a_grant(self):
+        before = self.snapshot()
+        self.assertTrue(before["flow_grant"])
+        self.clock.advance(5)
+        self.p.quick_trace = mock.Mock(side_effect=[FAIL, OK])
+        self.assertFalse(self.s.fast_egress_due())
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.kills, [])
+
+    def fail_closed(self, reason):
+        self.assertTrue(self.s.fast_egress_due())
+        self.s.tick()
+        st = self.snapshot()
+        self.assertTrue(st["claude_block"] and st["guard"]["lockdown"])
+        self.assertEqual(st["guard"]["reason_codes"], [reason])
+        self.assertIsNone(st["flow_grant"])
+        self.assertTrue(self.kills)
+        self.assertIn('label "ng_claude"', self.pf.anchor_text)
+        if self.p.tun:
+            self.assertTrue(self.pf.table)
+        else:
+            self.assertTrue(st["iso_unverified"])
+            self.assertFalse(self.s.write_status()["killswitch_complete"])
+
+    def test_core_replacement_invalidates_delayed_success(self):
+        def replace(*args):
+            self.p.cores[0]["pid"] += 1
+            return OK
+        self.p.quick_trace = replace
+        self.fail_closed("unverified")
+
+    def test_expiry_during_recheck_never_extends_old_lease(self):
+        self.clock.advance(policy.EXIT_TTL-1)
+        self.p.quick_trace = lambda *_: self.clock.advance(1) or OK
+        self.fail_closed("unverified")
+
+    def test_tun_lost_during_probe(self):
+        def drop(*args):
+            self.p.tun = None
+            return OK
+        self.p.quick_trace = drop
+        self.fail_closed("proxy_down")
+
+    def test_exception_is_sanitized_and_cannot_leave_grant(self):
+        self.p.quick_trace = mock.Mock(side_effect=RuntimeError("secret"))
+        self.fail_closed("unverified")
+        self.assertNotIn("secret", str(self.snapshot()))
+
+    def test_wrong_exit_not_masked_by_next_full_check(self):
+        self.p.quick_trace = mock.Mock(side_effect=[FAIL, quick.Sample(ip=BAD)])
+        self.fail_closed("egress_claude")
+        self.assertFalse(self.s.fast_egress_due())
+        self.assertEqual(self.p.quick_trace.call_count, 2)
+
+    def test_double_timeout_stays_locked_after_network_recovers(self):
+        self.p.quick_trace = mock.Mock(return_value=FAIL)
+        self.fail_closed("unverified")
+        self.assertIn("超时", self.snapshot()["guard"]["reasons"][0])
+        self.clock.advance(10)
+        self.s.tick()
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.assertTrue(self.snapshot()["guard"]["lockdown"])

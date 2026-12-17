@@ -9,7 +9,7 @@ import stat
 import time
 from urllib.parse import urlsplit
 
-from . import config, control, paths, procs, util
+from . import config, control, paths, procs, quick, util
 
 
 def parse_ps(output):
@@ -371,6 +371,60 @@ class Probes:
                 ports.add(int(match.group(2)))
         return sorted(ports)
 
+    def claude_target(self, url):
+        # Keep the TUN check independent of the mixed-port check. Request an
+        # A record only from the tunnel and never fall back to system DNS.
+        parsed = urlsplit(url)
+        name = parsed.hostname or ""
+        tun = self.tun_interface()
+        if (parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name)
+                or parsed.netloc.lower() not in (name, name + ":443")
+                or not tun or self.route_interface() != tun):
+            self._note("claude", "无法确认 TUN 解析路径")
+            return None
+        answers = self.tun_addresses([name], ipv4_only=True, interface=tun)
+        if (len(answers) != 1 or self.route_interface(answers[0]) != tun
+                or self.tun_interface() != tun or self.route_interface() != tun):
+            self._note("claude", "没有取得唯一的 TUN 代理地址")
+            return None
+        return tun, name, answers[0]
+
+    def quick_trace(self, url, tun, deadline, stop):
+        """One fresh HTTPS connection. Never share diagnostics with another worker."""
+        probe = Probes(self.cfg, runner=self.runner)
+        target = probe.claude_target(url)
+        if not target:
+            if probe.tun_interface() != tun or probe.route_interface() != tun:
+                return quick.Sample(reason="TUN 路由变化", changed=True)
+            return quick.Sample(reason=probe.why["claude"])
+        current, name, addr = target
+        if current != tun:
+            return quick.Sample(reason="TUN 变化", changed=True)
+        # Leave room for process cleanup and the final route check. Never
+        # accept a successful response that arrives after the decision deadline.
+        left = deadline - time.monotonic() - 0.05
+        if stop.is_set() or left < 0.05:
+            return quick.Sample(reason="解析耗时过长")
+        # Use the same unique TUN answer and certificate-verified hostname as
+        # full verification. Do not let curl follow redirects or reuse a proxy.
+        args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", "%.3f" % left,
+                "--resolve", name + ":443:" + addr, "--max-filesize", "8192",
+                "--write-out", "\\n%{http_code}", url]
+        result = self.runner(args, timeout=left)
+        if result.returncode:
+            if result.returncode in (28, 124):
+                return quick.Sample(reason="超时")
+            return quick.Sample(reason=curl_reason(result), changed=result.returncode not in (7, 35, 52, 56))
+        body, _, code = result.stdout.rpartition("\n")
+        ip = parse_trace(body)
+        if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
+            return quick.Sample(ip=ip)
+        if code != "200" or len(body) > 8192 or len(re.findall(r"(?m)^ip=", body)) != 1 or not ip:
+            return quick.Sample(reason="检测页响应异常", changed=True)
+        if probe.route_interface(addr) != tun:
+            return quick.Sample(reason="目标路由变化", changed=True)
+        return quick.Sample(ip=ip)
+
     def claude_egress(self, url, isolated=False, max_time=8):
         """Check the same HTTPS endpoint without lifting Claude's isolation first.
 
@@ -379,22 +433,11 @@ class Probes:
         egress and all TUN/whitelist/guard checks remain independent requirements.
         """
         if not isolated:
-            # Keep the TUN check independent of the mixed-port check. Request an
-            # A record only from the tunnel and never fall back to system DNS.
-            parsed = urlsplit(url)
-            name = parsed.hostname or ""
-            tun = self.tun_interface()
-            if (parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name)
-                    or parsed.netloc.lower() not in (name, name + ":443")
-                    or not tun or self.route_interface() != tun):
-                self._note("claude", "无法确认 TUN 解析路径")
+            target = self.claude_target(url)
+            if target is None:
                 return None
-            answers = self.tun_addresses([name], ipv4_only=True, interface=tun)
-            if (len(answers) != 1 or self.route_interface(answers[0]) != tun
-                    or self.tun_interface() != tun or self.route_interface() != tun):
-                self._note("claude", "没有取得唯一的 TUN 代理地址")
-                return None
-            return self.egress(url, max_time=max_time, resolve=name + ":443:" + answers[0])
+            _, name, addr = target
+            return self.egress(url, max_time=max_time, resolve=name + ":443:" + addr)
         proxies = self.isolated_proxies()[:4]
         reasons = []
         retry = None

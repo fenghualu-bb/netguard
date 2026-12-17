@@ -18,7 +18,7 @@ import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
-from . import policy, state as snapshots
+from . import policy, quick, state as snapshots
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -865,6 +865,40 @@ class Service:
             return previous
         return current
 
+    def _quick_claude(self, state, guard, tun):
+        """A quick check can veto an existing grant. It can never renew it."""
+        obs = guard["observations"]
+        whitelist = self.cfg["whitelist"]
+        url = self.cfg["claude_check_url"]
+        p = self.probes
+
+        def attempt(deadline, stop):
+            return p.quick_trace(url, tun, deadline, stop)
+
+        try:
+            result = quick.check(attempt, whitelist)
+            # A wrong IP is decisive even when the next observation is fine.
+            if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
+                return events.finding("egress_claude", "快速核验发现 Claude 出口不在白名单")
+            if not result.ip:
+                reason = result.reason
+            elif (self._cfg_stamp != self._config_stamp() or self._config_error
+                  or obs.get("policy_key") != policy.config_key(self.cfg)
+                  or obs.get("identity") != self.inspector().identity()
+                  or p.tun_interface() != tun or p.route_interface() != tun):
+                reason = "代理、路由或配置变化"
+            elif not policy.fresh(guard["last_verified"], self.clock()):
+                reason = "上次完整核验已过期"
+            elif result.ip != obs.get("claude_egress"):
+                reason = "出口与上次完整核验不一致"
+            else:
+                return None
+            if self.direct_on(state) and (p.tun_interface() != tun or p.route_interface() != tun):
+                return events.finding("proxy_down", "快速核验未确认代理隧道路由")
+        except Exception:
+            reason = "核验出错"
+        return events.finding("unverified", "快速核验未能确认 Claude 出口（%s），保持隔离" % reason)
+
     def fast_egress_due(self):
         """Cheap exit re-check between full checks. True = run a full check now.
 
@@ -887,19 +921,11 @@ class Service:
             return True
         if self.checks_ordinary_exit():
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
+        elif state["killswitch"]:
+            self._fast_finding = self._quick_claude(state, guard, tun)
+            return self._fast_finding is not None
         else:
             ip, label = self.probes.claude_egress(self.cfg["claude_check_url"], max_time=2), "claude.ai 出口"
-            if not ip and state["killswitch"]:
-                # Confirm a missing result once, without letting the previous 30s
-                # lease mask a sustained upstream outage behind a live TUN.
-                if self.probes.tun_interface() == tun == self.probes.route_interface():
-                    ip = self.probes.claude_egress(self.cfg["claude_check_url"], max_time=2)
-                if not ip:
-                    down = self.direct_on(state) and (self.probes.tun_interface() != tun or
-                                                      self.probes.route_interface() != tun)
-                    self._fast_finding = events.finding("proxy_down" if down else "unverified",
-                                                        "快速核验未能确认 Claude 出口，保持隔离")
-                    return True
         if ip and not config.ip_in_whitelist(ip, wl):
             key = "egress" if self.checks_ordinary_exit() else "egress_claude"
             self._fast_finding = events.finding(key, "快速核验发现%s %s 不在白名单" % (label, ip))
