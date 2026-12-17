@@ -50,17 +50,30 @@ PY
         # Only mTLS-authenticated traffic may create an outbound test socket.
         ./channel exit >server.log 2>&1 </dev/null &
         echo $! > server.pid
-        ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18941 >transport.log 2>&1 </dev/null &
-        echo $! > transport.pid
-        for i in $(seq 1 50); do
-            if grep -Eo 'https://([a-z0-9]+-){2,}[a-z0-9]+\.trycloudflare\.com' transport.log | cut -d/ -f3 | head -1 > route && [ -s route ] && grep -q 'Registered tunnel connection' transport.log; then
-                test "$(curl -q -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18941/)" = 404
-                echo 'PASS registered transport and local service'
-                ./channel seal
-                echo 'PASS sealed test rendezvous'
-                exit 0
-            fi
-            sleep 1
+        # Retry only an unpublished temporary name, before the Mac starts any
+        # checks. Keep the same one-use mTLS identities and destination rules.
+        for attempt in 1 2 3; do
+            ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18941 >transport.log 2>&1 </dev/null &
+            transport=$!
+            echo "$transport" > transport.pid
+            for i in $(seq 1 50); do
+                if grep -Eo 'https://([a-z0-9]+-){2,}[a-z0-9]+\.trycloudflare\.com' transport.log | cut -d/ -f3 | head -1 > route && [ -s route ] && grep -q 'Registered tunnel connection' transport.log; then
+                    test "$(curl -q -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18941/)" = 404
+                    echo "PASS registered transport and local service (attempt $attempt)"
+                    if ./channel seal; then
+                        echo 'PASS sealed test rendezvous'
+                        exit 0
+                    else
+                        rc=$?
+                        [ "$rc" -eq 75 ] || exit "$rc"
+                    fi
+                    break
+                fi
+                sleep 1
+            done
+            kill "$transport" 2>/dev/null || true
+            wait "$transport" || true
+            unlink transport.pid
         done
         echo 'FAIL temporary transport startup'
         exit 1 ;;

@@ -229,9 +229,9 @@ func serve() {
 	}
 }
 
-func lookup(ctx context.Context, host string) string {
-	// Resolve only the freshly allocated tunnel name, using Cloudflare's HTTPS DNS endpoint.
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://cloudflare-dns.com/dns-query?type=A&name="+host, nil)
+func lookup(ctx context.Context, endpoint, host string) string {
+	// Only the guest transport is resolved here. No user data or credentials.
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint+"?type=A&name="+host, nil)
 	check(err == nil, "DNS request")
 	req.Header.Set("Accept", "application/dns-json")
 	res, err := (&http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
@@ -264,8 +264,10 @@ func lookup(ctx context.Context, host string) string {
 }
 
 func peerAddress(host string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	// Avoid priming a resolver's negative cache before registration propagates.
+	time.Sleep(5 * time.Second)
 	for ctx.Err() == nil {
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 		if err == nil {
@@ -275,12 +277,15 @@ func peerAddress(host string) string {
 				}
 			}
 		}
-		if ip := lookup(ctx, host); ip != "" {
-			return ip
+		for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"} {
+			if ip := lookup(ctx, endpoint, host); ip != "" {
+				return ip
+			}
 		}
 		time.Sleep(6 * time.Second)
 	}
-	log.Fatal("FAIL transport not published")
+	fmt.Println("OBS temporary transport name unavailable")
+	os.Exit(75)
 	return ""
 }
 
