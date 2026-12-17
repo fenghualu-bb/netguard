@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Python unit tests with /usr/bin/python3
         run: |
           /usr/bin/python3 --version
@@ -81,14 +83,7 @@ jobs:
       - name: Build optional content filter and test flow decisions offline
         run: bash macos/ci/test-extension.sh
 
-  cli-peer:
-    name: Real Claude Code socket attribution (no system extension)
-    runs-on: macos-26
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
+      # Reuse the non-privileged build VM before the separate real-pf job.
       - name: Verify signed CLI and exercise receiver-side decisions against loopback
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
