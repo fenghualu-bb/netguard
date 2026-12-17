@@ -81,6 +81,19 @@ jobs:
       - name: Build optional content filter and test flow decisions offline
         run: bash macos/ci/test-extension.sh
 
+  cli-peer:
+    name: Real Claude Code socket attribution (no system extension)
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify signed CLI and exercise receiver-side decisions against loopback
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash macos/ci/test-cli-peer.sh
+
   integration:
     name: Real pf integration (disposable VM)
     needs: offline
