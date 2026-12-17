@@ -369,21 +369,30 @@ section "6b. 隔离速度（独立线程 + 强制结束）"
 cp /bin/sleep "$WORK/claude"; chmod 755 "$WORK/claude"
 "$ROOT/bin/netguard" isolate
 sleep 1
-TIMES=$(RUNNER="$RUNNER" "$(cat "$ROOT/python-path")" -I - "$WORK/claude" <<'PY'
-import os, subprocess, sys, time
+# Enter the runner account once. Measure the actual target (including spawn)
+# instead of sudo's startup, accounting and teardown. A quick failed exec or
+# normal process exit is not a successful isolation.
+TIMES=$(sudo -u "$RUNNER" "$(cat "$ROOT/python-path")" -IB - "$WORK/claude" <<'PY'
+import os, signal, subprocess, sys, time
+assert os.geteuid() != 0
 times = []
 for _ in range(3):
     t0 = time.monotonic()
-    p = subprocess.Popen(["sudo", "-u", os.environ["RUNNER"], sys.argv[1], "30"])
-    while p.poll() is None and time.monotonic() - t0 < 5:
-        time.sleep(0.02)
-    times.append(round(time.monotonic() - t0, 3))
-    if p.poll() is None:
+    p = subprocess.Popen([sys.argv[1], "30"])
+    try:
+        result = p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
         p.kill()
+        p.wait()
+        raise
+    elapsed = time.monotonic() - t0
+    assert result == -signal.SIGKILL, "expected SIGKILL, got %d" % result
+    times.append(elapsed)
     time.sleep(0.5)
 print(" ".join(str(t) for t in times))
 PY
-)
+); rc=$?
+check "三个目标均由 SIGKILL 结束" [ "$rc" -eq 0 ]
 echo "    三次启动到被结束的时间（秒）：$TIMES"
 check "完成三次独立的模拟 Claude 启动" [ "$(echo "$TIMES" | wc -w | tr -d ' ')" = "3" ]
 for t in $TIMES; do
