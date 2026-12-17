@@ -1,6 +1,26 @@
 import Foundation
 import Darwin
 
+// This preview can only request activation inside a guest. There is deliberately
+// no environment override. Refuse activation on unrecognized hardware.
+enum GuestEnvironment {
+    static let testKey = "denyOnlyVMTest"
+
+    static func recognized(hypervisor: Int32?, model: String) -> Bool {
+        hypervisor == 1 || model.hasPrefix("VirtualMac")
+    }
+
+    static let isGuest: Bool = {
+        var flag: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let ok = sysctlbyname("kern.hv_vmm_present", &flag, &size, nil, 0) == 0
+        var model = [CChar](repeating: 0, count: 256)
+        size = model.count
+        let hasModel = sysctlbyname("hw.model", &model, &size, nil, 0) == 0
+        return recognized(hypervisor: ok ? flag : nil, model: hasModel ? String(cString: model) : "")
+    }()
+}
+
 // The daemon publishes this as part of the same atomic write that commits a lock.
 // A fresh status heartbeat alone can never turn an old observation into permission.
 struct FlowSnapshot: Decodable {

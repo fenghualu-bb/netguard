@@ -1,6 +1,8 @@
-"""A real CLI connects to an HTTP test double. No kernel-level blocking claim."""
+"""Receiver-side decisions and a separate macOS child sandbox control. No NE activation."""
 import os
 from pathlib import Path
+import re
+import select
 import socket
 import subprocess
 import sys
@@ -12,7 +14,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def client(binary, home, port):
+def client(binary, home, port, sandbox=False):
     endpoint = "http://127.0.0.1:%d" % port
     env = {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin",
            "LANG": "en_US.UTF-8", "TERM": "dumb", "CLAUDE_CONFIG_DIR": str(home / ".claude"),
@@ -23,10 +25,49 @@ def client(binary, home, port):
     if binary:
         args = [str(binary), "--bare", "--no-session-persistence", "--tools", "",
                 "--model", "claude-sonnet-4-6", "-p", "local test"]
+        if sandbox:
+            require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted", "Disposable VM only")
+            args.extend(["--debug-file", str(home / "diagnostic")])
+            args = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)"] + args
     else:
         args = ["/usr/bin/curl", "-q", "--max-time", "10", "-s", endpoint + "/control"]
-    return subprocess.Popen(args, cwd=home, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    channel = subprocess.PIPE if sandbox else subprocess.DEVNULL
+    return subprocess.Popen(args, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=channel, stderr=channel)
+
+
+def sandbox_control(port, tmp):
+    """Independent negative control. The OS restricts only this new child.
+    No running process is reconfigured, and no global policy is installed.
+    """
+    home = tmp / "sandbox-control"
+    home.mkdir(mode=0o700)
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        proc = client(tmp / "claude", home, port, sandbox=True)
+        try:
+            stdout, stderr = proc.communicate(timeout=35)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+            raise RuntimeError("Child timeout is not evidence of a sandbox denial")
+        require(proc.returncode > 0 and not select.select([listener], [], [], 0.5)[0],
+                "Expected unsuccessful CLI with zero connections")
+        # Never export raw diagnostics, request content or system logs.
+        trace = home / "diagnostic"
+        lines = (stdout + stderr + (trace.read_bytes() if trace.is_file() else b"")).decode(
+            "utf-8", errors="replace").splitlines()
+        explicit = any(re.search(r"EPERM|EACCES|operation not permitted", line, re.I) and
+                       ("127.0.0.1:%d" % port in line or "connect" in line.lower()) for line in lines)
+        predicate = 'eventMessage CONTAINS "network-outbound" AND eventMessage CONTAINS "claude(%d)"' % proc.pid
+        records = subprocess.run(["/usr/bin/log", "show", "--last", "60s", "--style", "compact",
+                                  "--predicate", predicate], timeout=15, capture_output=True, text=True)
+        kernel = any("deny" in line and "network-outbound" in line and "claude(%d)" % proc.pid in line
+                     and "127.0.0.1:%d" % port in line for line in records.stdout.splitlines())
+        require(kernel or explicit, "Missing explicit connection rejection. Result inconclusive")
+        print("PASS sandbox-exec child only: zero connections, explicit denial from",
+              "sandbox log" if kernel else "CLI socket error", flush=True)
 
 
 def check_socket_owner(peer, pid, port):
@@ -104,16 +145,29 @@ def main():
         require(service.write_status()["phase"] == "protected", "bad service fixture")
         root = Path(paths.STATE).parent
         port = 0
-        for stage, decision in [("healthy", "allow"), ("expired", "deny"), ("locked", "deny")]:
+        for stage, decision in [("healthy", "allow"), ("expired", "deny"),
+                                ("renewed", "allow"), ("locked", "deny")]:
             if stage == "expired":
                 clock.advance(31)
+            elif stage == "renewed":
+                service.tick()
+                require(service.write_status()["phase"] == "protected", "failed to renew the stale fixture")
             elif stage == "locked":
+                # Deliberately keep a fresh green status file alongside the
+                # newly committed lockdown. Expiry cannot explain this drop.
                 probes.claude_ip = "192.0.2.73"
                 service.tick()
                 require(service.read_guard()["lockdown"], "bad lock fixture")
             port = run_peer(port, tmp, root, clock(), stage, "target " + decision, True)
             run_peer(port, tmp, root, clock(), stage, "control allow", False)
         print("PASS live socket attribution and fixture decisions. NE NOT LOADED.")
+        sandbox_control(port, tmp)
+        run_peer(port, tmp, root, clock(), "after-sandbox", "control allow", False)
+        probes.claude_ip = "203.0.113.10"
+        service.release(out=lambda *_: None)
+        service.tick()
+        require(service.write_status()["phase"] == "protected", "release failed")
+        run_peer(port, tmp, root, clock(), "after-release", "target allow", True)
     finally:
         case.doCleanups()
 

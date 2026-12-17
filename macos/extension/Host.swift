@@ -11,11 +11,12 @@ enum FilterControl {
             config.filterSockets && !config.filterPackets && config.filterPacketProviderBundleIdentifier == nil
     }
 
-    static func makeConfig() -> NEFilterProviderConfiguration {
+    static func makeConfig(denyOnly: Bool = false) -> NEFilterProviderConfiguration {
         let config = NEFilterProviderConfiguration()
         config.filterSockets = true
         config.filterPackets = false
         config.filterDataProviderBundleIdentifier = providerID
+        if denyOnly { config.vendorConfiguration = [GuestEnvironment.testKey: true] }
         return config
     }
 }
@@ -30,6 +31,7 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
     private var buttons: [NSButton] = []
     private var requestInFlight: OSSystemExtensionRequest?
     private var enabling = false
+    private var denyOnly = false
     private let store = FlowStore()
     private var provisioned: Bool {
         let bundle = Bundle.main.bundleURL
@@ -60,6 +62,7 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
         status.font = .systemFont(ofSize: 14, weight: .medium)
         buttons = [NSButton(title: "检查状态", target: self, action: #selector(check)),
                    NSButton(title: "启用保护…", target: self, action: #selector(activate)),
+                   NSButton(title: "隔离验收…", target: self, action: #selector(test)),
                    NSButton(title: "移除扩展…", target: self, action: #selector(remove))]
         let row = NSStackView(views: buttons)
         row.spacing = 12
@@ -81,7 +84,8 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        finish(provisioned ? "尚未检查。点击“检查状态”读取系统配置。" : "预览模式。需要已签名并放入应用程序目录的正式测试包。")
+        finish(!GuestEnvironment.isGuest ? "本测试版只允许在 macOS 虚拟机内申请启用。" :
+            (provisioned ? "尚未检查。隔离验收仅用于干净的虚拟机。" : "预览模式。请使用签名并放入应用程序目录的测试包。"))
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -89,7 +93,7 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
     private func finish(_ message: String) {
         requestInFlight = nil
         status.stringValue = message
-        buttons.forEach { $0.isEnabled = provisioned }
+        buttons.forEach { $0.isEnabled = provisioned && GuestEnvironment.isGuest }
     }
 
     private func confirm(_ message: String, detail: String) -> Bool {
@@ -98,11 +102,11 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
         alert.informativeText = detail
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "继续")
-        return provisioned && alert.runModal() == .alertSecondButtonReturn
+        return GuestEnvironment.isGuest && provisioned && alert.runModal() == .alertSecondButtonReturn
     }
 
     private func withOwnedFilter(_ handle: @escaping (NEFilterManager) -> Void) {
-        guard provisioned else { finish("缺少测试签名或描述文件。"); return }
+        guard GuestEnvironment.isGuest, provisioned else { finish("请在虚拟机内使用签名测试包。"); return }
         buttons.forEach { $0.isEnabled = false }
         let manager = NEFilterManager.shared()
         manager.loadFromPreferences { error in
@@ -117,6 +121,10 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
 
     @objc private func check() {
         withOwnedFilter { manager in
+            if manager.isEnabled && manager.providerConfiguration?.vendorConfiguration?[GuestEnvironment.testKey] as? Bool == true {
+                self.finish("隔离验收配置已启用。请核对真实流量，结束后移除扩展。")
+                return
+            }
             let state = manager.isEnabled ? "系统配置已启用，实际拦截仍需验收。" : "系统过滤配置未启用。"
             self.finish(state + (self.store.permits() ? "当前出口核验有效。" : "当前无有效放行记录。"))
         }
@@ -125,7 +133,26 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
     @objc private func activate() {
         guard store.permits() else { finish("请等待新版 NetGuard 完成出口核验，未请求启用。"); return }
         guard confirm("申请启用 Claude 新连接保护？", detail: "系统将请求批准扩展和网络过滤。仅在隔离测试机上使用。") else { return }
-        withOwnedFilter { _ in self.submit(enable: true) }
+        denyOnly = false
+        withOwnedFilter { manager in
+            guard !manager.isEnabled else { self.check(); return }
+            self.submit(enable: true)
+        }
+    }
+
+    @objc private func test() {
+        guard GuestEnvironment.isGuest, !FileManager.default.fileExists(atPath: "/Library/NetGuard") else {
+            finish("隔离验收要求未安装 NetGuard 后台的干净虚拟机。"); return
+        }
+        guard confirm("在虚拟机内拒绝所有已识别的 Claude 新连接？",
+                      detail: "这是独立的拦截测试，会记录回环测试连接的进程号、端口和判定。请在结束后移除扩展。") else { return }
+        denyOnly = true
+        withOwnedFilter { manager in
+            guard manager.providerConfiguration == nil && !manager.isEnabled else {
+                self.finish("请先移除原有的测试配置。"); return
+            }
+            self.submit(enable: true)
+        }
     }
 
     @objc private func remove() {
@@ -168,9 +195,13 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
         guard result == .completed else { finish("系统要求重启。重启后请重新检查配置。"); return }
         guard enabling else { finish("已移除本应用的过滤配置和扩展。"); return }
         withOwnedFilter { manager in
-            guard self.store.permits() else { self.finish("扩展已注册，出口核验已失效，未写入过滤配置。"); return }
+            let ready = self.denyOnly ? !FileManager.default.fileExists(atPath: "/Library/NetGuard") : self.store.permits()
+            guard ready else { self.finish("扩展已注册，环境已变化，未写入过滤配置。"); return }
+            if self.denyOnly && manager.providerConfiguration != nil {
+                self.finish("配置已发生变化，已停止。"); return
+            }
             if manager.isEnabled { self.check(); return }
-            manager.providerConfiguration = FilterControl.makeConfig()
+            manager.providerConfiguration = FilterControl.makeConfig(denyOnly: self.denyOnly)
             manager.localizedDescription = "NetGuard · Claude 新连接保护"
             manager.grade = .firewall
             manager.isEnabled = true

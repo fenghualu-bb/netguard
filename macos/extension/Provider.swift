@@ -1,9 +1,11 @@
 import Foundation
 import NetworkExtension
+import os
 
 final class FilterDataProvider: NEFilterDataProvider {
     private let identities = FlowClassifier()
     private let store = FlowStore()
+    private let evidence = Logger(subsystem: "com.netguard.flowguard.filter", category: "VMTest")
 
     static func settings() -> NEFilterSettings {
         // A wildcard excludes loopback on macOS. Include explicit connections to
@@ -20,7 +22,7 @@ final class FilterDataProvider: NEFilterDataProvider {
     }
 
     override func startFilter(completionHandler: @escaping (Error?) -> Void) {
-        guard ClaudeIdentity.requirement != nil else {
+        guard GuestEnvironment.isGuest, ClaudeIdentity.requirement != nil else {
             completionHandler(CocoaError(.coderInvalidValue))
             return
         }
@@ -28,9 +30,21 @@ final class FilterDataProvider: NEFilterDataProvider {
     }
 
     override func handleNewFlow(_ flow: NEFilterFlow) -> NEFilterNewFlowVerdict {
+        let test = filterConfiguration.vendorConfiguration?[GuestEnvironment.testKey] as? Bool == true
         let blocked = identities.shouldDrop(outbound: flow.direction == .outbound,
                                              process: flow.sourceProcessAuditToken,
-                                             app: flow.sourceAppAuditToken) { store.permits() }
+                                             app: flow.sourceAppAuditToken) { !test && store.permits() }
+        // An independent receiver must also see no connection. No content, URL,
+        // remote address or audit token is logged. Only this guest test emits evidence.
+        if test, blocked, let socket = flow as? NEFilterSocketFlow,
+           let endpoint = socket.remoteEndpoint as? NWHostEndpoint,
+           ["127.0.0.1", "::1", "::ffff:127.0.0.1"].contains(endpoint.hostname),
+           let port = UInt16(endpoint.port), let token = flow.sourceProcessAuditToken,
+           token.count == MemoryLayout<audit_token_t>.size {
+            let audit = token.withUnsafeBytes { $0.loadUnaligned(as: audit_token_t.self) }
+            let pid = audit_token_to_pid(audit)
+            evidence.notice("NG_VM_DROP pid=\(pid, privacy: .public) port=\(port, privacy: .public)")
+        }
         return blocked ? .drop() : .allow()
     }
 }
