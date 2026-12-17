@@ -61,10 +61,38 @@ if [ ! -d /Applications/ClaudeGuard.app ] && [ ! -d "$USER_HOME/.local/share/Cla
     warn "没有找到 ClaudeGuard（上游 macOS 版）。NetGuard 默认要求它在运行，否则会报“ClaudeGuard 未运行”并锁定 Claude。见 macos/README.md 第 2 步。"
 fi
 
+# Build and verify before touching the installed application, daemon or backup pointer.
+# Only the bundle is public. A restrictive inherited umask must not leave CodeResources
+# readable only by root, or the desktop user cannot verify or run the app.
+if [ "$BUILD_APP" -eq 1 ]; then
+    say "编译菜单栏与工作台，验证本地签名"
+    BUILD="$(mktemp -d /tmp/netguard-build.XXXXXX)"
+    # Preserve the previous bundle if a filesystem failure prevents moving it back.
+    trap 'if [ ! -e "$BUILD/prior.app" ] || [ -d "$APP" ]; then rm -rf "$BUILD"; else warn "原界面保留在 $BUILD/prior.app"; fi' EXIT
+    STAGED="$BUILD/NetGuard.app"
+    if ! xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
+            -o "$BUILD/NetGuard" "$SRC/app/NetGuardApp.swift" \
+            -framework AppKit -framework SwiftUI 2>"$BUILD/swiftc.log"; then
+        tail -n 20 "$BUILD/swiftc.log" || true
+        die "界面编译失败，未改动现有安装"
+    fi
+    install -d -o root -g wheel -m 755 "$STAGED" "$STAGED/Contents" "$STAGED/Contents/MacOS" "$STAGED/Contents/Resources"
+    install -o root -g wheel -m 755 "$BUILD/NetGuard" "$STAGED/Contents/MacOS/NetGuard"
+    install -o root -g wheel -m 644 "$SRC/app/Info.plist" "$STAGED/Contents/Info.plist"
+    install -o root -g wheel -m 644 "$SRC/app/AppIcon.icns" "$STAGED/Contents/Resources/AppIcon.icns"
+    # Preserve the hardened runtime required by netguard-control.
+    (umask 022; /usr/bin/codesign --force --options runtime --sign - "$STAGED") || \
+        die "界面签名失败，未改动现有安装"
+    chmod 600 "$BUILD/swiftc.log" "$BUILD/NetGuard"
+    chmod 711 "$BUILD"
+    sudo -u "$USER_NAME" /usr/bin/codesign --verify --strict "$STAGED" || \
+        die "桌面用户无法验证界面签名，未改动现有安装"
+fi
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 if [ -d "$ROOT/lib" ]; then
     install -d -o root -g wheel -m 755 "$ROOT/backup-$STAMP"
-    cp -R "$ROOT/lib" "$ROOT/bin" "$ROOT/backup-$STAMP/" || die "旧版程序备份不完整，停止更新"
+    cp -pR "$ROOT/lib" "$ROOT/bin" "$ROOT/backup-$STAMP/" || die "旧版程序备份不完整，停止更新"
     for f in config.json state.json guard.json source.json python-path; do
         if [ -f "$ROOT/$f" ]; then cp -p "$ROOT/$f" "$ROOT/backup-$STAMP/$f"; fi
     done
@@ -195,32 +223,17 @@ stop_menu_app() {
 }
 
 if [ "$BUILD_APP" -eq 1 ]; then
-    say "在本机编译菜单栏/工作台 NetGuard.app（本地编译无需签名，Gatekeeper 不拦截）"
-    BUILD="$(mktemp -d /tmp/netguard-build.XXXXXX)"
-    if xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
-            -o "$BUILD/NetGuard" "$SRC/app/NetGuardApp.swift" \
-            -framework AppKit -framework SwiftUI 2>"$BUILD/swiftc.log"; then
-        if [ "$CI_MODE" -eq 0 ]; then stop_menu_app; fi
-        rm -rf "$APP"
-        install -d -o root -g wheel -m 755 "$APP" "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
-        install -o root -g wheel -m 755 "$BUILD/NetGuard" "$APP/Contents/MacOS/NetGuard"
-        install -o root -g wheel -m 644 "$SRC/app/Info.plist" "$APP/Contents/Info.plist"
-        install -o root -g wheel -m 644 "$SRC/app/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-        # Hardened runtime: DYLD_INSERT_LIBRARIES cannot load foreign code into the app. The local
-        # release interface (netguard-control) accepts requests only from this signed app.
-        codesign --force --options runtime --sign - "$APP" >/dev/null 2>&1 || \
-            warn "ad-hoc 签名失败：界面仍可运行，但工作台的“解除锁定”会被本地接口拒绝，需改用 sudo netguard release"
-        AGENT="$USER_HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
-        install -d -o "$USER_NAME" -m 755 "$USER_HOME/Library/LaunchAgents"
-        install -o "$USER_NAME" -m 644 "$SRC/launchd/$AGENT_LABEL.plist" "$AGENT"
-        if [ "$CI_MODE" -eq 0 ]; then
-            start_menu_agent || warn "菜单栏程序未能自动启动；可以在“应用程序”里打开 NetGuard（下次登录也会自动启动）。"
-        fi
-        rm -rf "$BUILD"
-    else
-        warn "NetGuard.app 编译失败（命令行和后台不受影响）。日志：$BUILD/swiftc.log"
-        tail -n 20 "$BUILD/swiftc.log" || true
-        if [ "$CI_MODE" -eq 1 ]; then exit 1; fi
+    if [ "$CI_MODE" -eq 0 ]; then stop_menu_app; fi
+    if [ -e "$APP" ]; then mv "$APP" "$BUILD/prior.app"; fi
+    if ! mv "$STAGED" "$APP"; then
+        if [ -d "$BUILD/prior.app" ]; then mv "$BUILD/prior.app" "$APP"; fi
+        die "界面安装失败，请核对上次备份"
+    fi
+    AGENT="$USER_HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+    install -d -o "$USER_NAME" -m 755 "$USER_HOME/Library/LaunchAgents"
+    install -o "$USER_NAME" -m 644 "$SRC/launchd/$AGENT_LABEL.plist" "$AGENT"
+    if [ "$CI_MODE" -eq 0 ]; then
+        start_menu_agent || warn "菜单栏程序未能自动启动；可以在“应用程序”里打开 NetGuard（下次登录也会自动启动）。"
     fi
 fi
 

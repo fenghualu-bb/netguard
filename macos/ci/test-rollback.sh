@@ -1,6 +1,6 @@
 #!/bin/bash
 # Destructive installation drill confined to a pristine GitHub-hosted guest.
-set -euo pipefail
+set -Eeuo pipefail
 if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] ||
    [ "${RUNNER_OS:-}" != macOS ] || [ -z "${GITHUB_RUN_ID:-}" ] ||
    [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] || [ "$EUID" -eq 0 ] ||
@@ -50,6 +50,7 @@ PY
         launchctl print "system/com.netguard.$service" > /dev/null
     done
     codesign --verify --strict /Applications/NetGuard.app
+    "$root/bin/netguard" status --json > "$tmp/status"
     online
 }
 before=$(shasum -a 256 /etc/pf.conf /etc/hosts)
@@ -67,13 +68,37 @@ sys.path.insert(0, 'previous/macos')
 from netguard import config
 config.save(config.validate({'whitelist': ['203.0.113.10']}))
 PY
-sudo bash previous/macos/install.sh --ci > "$tmp/baseline" 2>&1
+# Reproduce the normal 1.3.8 install first. Only the upgrade is subjected to
+# the inherited private umask that prevents a desktop user reading older signatures.
+(umask 022; sudo bash previous/macos/install.sh --ci > "$tmp/baseline" 2>&1)
 status 1.3.8-mac "$old" "$then"
 test "$before" = "$(shasum -a 256 /etc/pf.conf /etc/hosts)"
 unchanged > "$tmp/initial"
 echo 'PASS baseline version, source, app signature, automatic egress lockdown, ordinary HTTPS'
+pid() {
+    launchctl print system/com.netguard.daemon | awk '/^[[:space:]]+pid = / && !seen++ {print $3}'
+}
+previous_pid=$(pid)
+test -n "$previous_pid"
+mkdir -p "$tmp/broken/app"
+cp macos/install.sh "$tmp/broken/"
+echo '#error("deliberate guest-only compile failure")' > "$tmp/broken/app/NetGuardApp.swift"
+if sudo bash "$tmp/broken/install.sh" --ci > "$tmp/compile" 2>&1; then
+    echo 'FAIL installer accepted broken source'
+    exit 1
+fi
+grep -q 'deliberate guest-only compile failure' "$tmp/compile"
+test "$(pid)" = "$previous_pid"
+test ! -e "$root/last-backup"
+unchanged | cmp "$tmp/initial" -
+status 1.3.8-mac "$old" "$then"
+echo 'PASS invalid build rejected before touching daemon, app, settings or backup pointer'
 then=$(date +%s)
-sudo bash macos/install.sh --ci > "$tmp/upgrade" 2>&1
+if ! sudo bash -c 'umask 077; exec bash macos/install.sh --ci' > "$tmp/upgrade" 2>&1; then
+    grep -E '未改动现有安装|invalid resource directory|error:|备份失败' "$tmp/upgrade" | tail -3 || true
+    exit 1
+fi
+test -r /Applications/NetGuard.app/Contents/_CodeSignature/CodeResources
 version=$(/usr/bin/python3 -IB -c 'import sys; sys.path.insert(0,"macos"); import netguard; print(netguard.VERSION)')
 status "$version" "$new" "$then"
 backup=$(cat "$root/last-backup")
