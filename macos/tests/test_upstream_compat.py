@@ -193,7 +193,8 @@ class ClaudeGuardSourceTests(unittest.TestCase):
     def test_claude_code_discovery_works(self):
         """Natively, or with NetGuard's hash-checked patch (macos/patches/claudeguard/apply.sh)."""
         integrity = os.path.join(CG_SRC, "src", "integrity.py")
-        digest = hashlib.sha256(open(integrity, "rb").read()).hexdigest()
+        with open(integrity, "rb") as stream:
+            digest = hashlib.sha256(stream.read()).hexdigest()
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, True)
         os.makedirs(os.path.join(home, ".local/share/ClaudeGuard/src"))

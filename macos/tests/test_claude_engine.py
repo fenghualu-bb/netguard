@@ -194,6 +194,17 @@ class PersistenceTests(unittest.TestCase):
 
 
 class IsolationTests(unittest.TestCase):
+    def test_one_failed_signal_does_not_hide_failure_or_skip_other_children(self):
+        w = World(desktop_tree())
+        w.refuse[10] = errno.EPERM
+        engine = w.engine()
+        self.assertGreater(engine.isolate_now(), 0)
+        self.assertEqual(engine.isolation_failures, 1)
+        self.assertEqual(list(w.rows), [10])
+        w.refuse.clear()
+        self.assertEqual(engine.isolate_now(), 1)
+        self.assertEqual(engine.isolation_failures, 0)
+
     def test_isolation_kills_everything_including_updater_and_children(self):
         w = World(desktop_tree() + [row(20, 1, SHIPIT), row(21, 1, NATIVE),
                                     row(22, 1, "/Applications/ClaudeGuard.app/Contents/MacOS/ClaudeGuardMenuBar")])

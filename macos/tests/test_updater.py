@@ -3,6 +3,7 @@ import json
 import os
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from fakes import use_temp_root
@@ -173,7 +174,7 @@ class ClaudeGuardFollowTests(Base):
 
     def test_wrong_hash_is_refused(self):
         st = {}
-        with mock.patch.object(updater, "download", lambda url, target, timeout=900: open(target, "wb").write(b"x")):
+        with mock.patch.object(updater, "download", lambda url, target, timeout=900: Path(target).write_bytes(b"x")):
             out = updater.follow_claudeguard(POLICY, st, 0, pin_path=self.pin())
         self.assertEqual(out["action"], "failed")
         self.assertIn("哈希不符", out["note"])
@@ -226,3 +227,43 @@ class ArchiveTests(Base):
             with self.subTest(bad=bad):
                 with self.assertRaises(updater.UpdateError):
                     self.fetch([("netguard-x/macos/install.sh", "file"), bad])
+
+
+class UpdateSafetyTests(Base):
+    def test_rejects_wrong_commit_stale_proof_or_lost_protection(self):
+        now = 1_800_000_000
+        guard = dict(enabled=True, last_check=now, last_verified=now)
+        current = dict(phase="protected", guard=guard, source={"commit": SHA_NEW}, updated_at=now,
+                       wanted_killswitch=True, killswitch_complete=True, claude_block=False, direct=True)
+        self.assertIsNone(updater.health_problem(current, current, SHA_NEW, now))
+        for patch in (dict(source={"commit": SHA_OLD}), dict(phase="degraded"), dict(phase="initializing"),
+                      dict(phase="unverified"), dict(phase="off", wanted_killswitch=False), dict(direct=False),
+                      dict(guard=dict(guard, last_verified=now-31)), dict(guard=dict(guard, last_check=now+5)),
+                      dict(guard=dict(guard, check_error="broken")), dict(guard=dict(guard, enabled=False)),
+                      dict(phase="isolated"), dict(killswitch_complete=False), dict(pending={"prev": {}})):
+            with self.subTest(patch=patch):
+                self.assertTrue(updater.health_problem(dict(current, **patch), current, SHA_NEW, now))
+        locked = dict(current, phase="isolated", claude_block=True, guard=dict(guard, lockdown=True, last_verified=0))
+        self.assertIsNone(updater.health_problem(locked, current, SHA_NEW, now))
+
+    def test_rollback_restores_code_source_and_python_without_reverting_live_guard(self):
+        root = Path(self.root)
+        backup = root / "backup-20261217"
+        for name in ("lib", "bin"):
+            (backup / name).mkdir(parents=True)
+            (backup / name / "version").write_text("v1")
+            (root / name).mkdir()
+            (root / name / "version").write_text("v2")
+        (backup / "source.json").write_text(json.dumps({"commit": SHA_OLD}))
+        (backup / "python-path").write_text("/old/python")
+        (root / "source.json").write_text(json.dumps({"commit": SHA_NEW}))
+        (root / "state.json").write_text("locked")
+        (backup / "state.json").write_text("unlocked")
+        Path(updater.LAST_BACKUP).write_text(str(backup))
+        with mock.patch.object(updater.paths, "ROOT", str(root)), mock.patch.object(updater, "ensure_services"), \
+                mock.patch.object(updater, "run", side_effect=AssertionError("unexpected command")):
+            self.assertTrue(updater.rollback("test")[0])
+        self.assertEqual((root / "state.json").read_text(), "locked")
+        self.assertEqual((root / "lib/version").read_text(), "v1")
+        self.assertEqual(json.loads((root / "source.json").read_text())["commit"], SHA_OLD)
+        self.assertEqual((root / "python-path").read_text(), "/old/python")

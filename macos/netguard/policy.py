@@ -1,0 +1,103 @@
+"""Guard decisions without filesystem, pf, subprocess or user interface calls."""
+import hashlib
+import json
+import math
+
+CONFIRM = 2
+EXIT_TTL = 30
+IMMEDIATE = frozenset(("egress", "egress_claude", "proxy_down", "anthropic_moved", "unverified"))
+MANUAL = frozenset(("egress", "egress_claude", "anthropic_moved", "pf_bypass", "claude_path"))
+AUTO_RELEASE_CODES = frozenset(("proxy_down", "core", "tun"))
+
+
+def config_key(cfg):
+    return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+
+
+def direct_on(state):
+    return bool(state.get("killswitch") and state.get("direct"))
+
+
+def check_ordinary(cfg):
+    return cfg.get("exit_check", "both") != "claude"
+
+
+def fresh(at, now):
+    return type(at) in (int, float) and 0 < at <= 2**53 and math.isfinite(at) and 0 <= now - at < EXIT_TTL
+
+
+def status_view(status, now):
+    """Re-evaluate a saved result at read time, including for CLI JSON clients."""
+    if not isinstance(status, dict):
+        return None
+    guard = status.get("guard") or {}
+    if not isinstance(guard, dict):
+        return None
+    phase = status.get("phase")
+    if guard.get("check_error"):
+        phase = "degraded"
+    elif phase in ("protected", "isolated") and not fresh(status.get("updated_at"), now):
+        phase = "unverified"
+    elif phase == "protected" and not (
+            fresh(guard.get("last_verified"), now) and fresh(guard.get("last_check"), now)
+            and guard.get("enabled") is True and not guard.get("lockdown") and not guard.get("last_findings")
+            and status.get("wanted_killswitch") is True and status.get("killswitch_complete") is True
+            and not status.get("claude_block")):
+        phase = "unverified"
+    if phase != status.get("phase"):
+        return dict(status, phase=phase, observations={})
+    return status
+
+
+def verified(obs, now):
+    return bool(not obs.get("mode_unknown") and not obs.get("path_changed")
+                and obs.get("proxy_up") is True and obs.get("tun") and obs.get("tun") == obs.get("route")
+                and obs.get("claude_egress_ok") is True
+                and (obs.get("egress_checked") is False or obs.get("egress_ok") is True)
+                and fresh(obs.get("checked_at"), now))
+
+
+def stalled(state, guard, now):
+    """Process-only fallback when a previously verified sampler stops returning.
+
+    A saved lock is enforced separately. Never manufacture a new process-kill
+    decision from an uninitialized, disabled, or unreadable configuration.
+    """
+    return bool(state["killswitch"] and guard["enabled"] and not state["pending"]
+                and not state["claude_block"] and guard["last_verified"]
+                and not fresh(guard["last_verified"], now) and not fresh(guard["last_check"], now))
+
+
+def advance(guard, findings):
+    """Two consecutive observations of the SAME fault, or one urgent fault."""
+    previous = guard.get("strikes", {})
+    keys = {item["key"] for item in findings}
+    strikes = {key: CONFIRM if key in IMMEDIATE else min(CONFIRM, previous.get(key, 0) + 1)
+               for key in keys}
+    guard["strikes"] = strikes
+    guard["bad_streak"] = max(strikes.values(), default=0)
+    return guard["bad_streak"] >= CONFIRM
+
+
+def clear(guard):
+    guard.update(lockdown=False, bad_streak=0, strikes={}, reasons=[], reason_codes=[],
+                 check_error=None, last_findings=[], manual_required=False, last_verified=0,
+                 observations={}, last_check=0)
+
+
+def phase(state, guard, integrity, now):
+    """For consumers: a fresh heartbeat cannot substitute for a fresh decision."""
+    if state["killswitch"] and (not integrity.get("complete") or not integrity.get("token_live")):
+        return "degraded"
+    if guard.get("check_error") or state.get("pending"):
+        return "degraded"
+    if state["claude_block"] or guard["lockdown"]:
+        return "isolated" if state["killswitch"] else "degraded"
+    if not state["killswitch"] or not guard["enabled"]:
+        return "off"
+    if not guard["last_check"]:
+        return "initializing"
+    if (guard["last_findings"] or not fresh(guard.get("last_verified"), now)
+            or not fresh(guard["last_check"], now) or not verified(guard["observations"], now)):
+        return "unverified"
+    return "protected"

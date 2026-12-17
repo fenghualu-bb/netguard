@@ -21,8 +21,9 @@ import shutil
 import sys
 import tarfile
 import time
+from pathlib import Path
 
-from . import notify, paths, util
+from . import notify, paths, policy as guard_policy, util
 
 POLICY = paths.p("update-policy.json")
 STATE = paths.p("update-state.json")
@@ -182,15 +183,52 @@ def daemon_ok(label):
     return run([paths.LAUNCHCTL, "print", "system/" + label], timeout=15).returncode == 0
 
 
-def healthy(expected_version, since, read_status=None, sleep=time.sleep, deadline=HEALTH_SECONDS):
+def health_problem(status, previous, expected_commit, now):
+    """Reject a working process that lost protection, or a stale same-version install."""
+    source = status.get("source") or {}
+    if expected_commit and (not isinstance(source, dict) or source.get("commit") != expected_commit):
+        return "运行的提交与本次更新不符"
+    if previous.get("wanted_killswitch") and not status.get("wanted_killswitch"):
+        return "升级后断网保护意外关闭"
+    if status.get("wanted_killswitch") and not status.get("killswitch_complete"):
+        return "断网保护规则不完整"
+    if not expected_commit and "phase" not in status:
+        return None  # legacy status for a version-only check
+    guard = status.get("guard") or {}
+    if not isinstance(guard, dict) or guard.get("check_error") or status.get("pending"):
+        return "后台未完成检查"
+    if (previous.get("guard") or {}).get("enabled") and not guard.get("enabled"):
+        return "升级后自动防护意外关闭"
+    if previous.get("direct") is not None and previous["direct"] != status.get("direct"):
+        return "升级后断网策略发生变化"
+    phase = status.get("phase")
+    if not guard_policy.fresh(status.get("updated_at"), now) or not guard_policy.fresh(guard.get("last_check"), now):
+        return "后台检查未更新"
+    if phase == "off" and not status.get("claude_block") and (
+            status.get("wanted_killswitch") is False or guard.get("enabled") is False):
+        return None
+    if status.get("wanted_killswitch") is True:
+        if phase == "isolated" and status.get("claude_block") is True:
+            return None
+        if (phase == "protected" and guard_policy.fresh(guard.get("last_verified"), now)
+                and guard.get("enabled") is True and not status.get("claude_block") and not guard.get("lockdown")):
+            return None
+    return "新版本未通过保护核验"
+
+
+def healthy(expected_version, since, read_status=None, sleep=time.sleep, deadline=HEALTH_SECONDS,
+            expected_commit=None, previous=None):
     read_status = read_status or (lambda: util.read_json(paths.STATUS, {}) or {})
     end = time.time() + deadline
     reason = "后台没有写出新状态"
     while time.time() < end:
         status = read_status()
-        if status.get("updated_at", 0) >= since and status.get("version") == expected_version:
-            if status.get("wanted_killswitch") and not status.get("killswitch_complete"):
-                reason = "断网保护规则不完整"
+        if not isinstance(status, dict) or type(status.get("updated_at")) not in (float, int):
+            reason = "状态格式无效"
+        elif status["updated_at"] >= since and status.get("version") == expected_version:
+            problem = health_problem(status, previous or {}, expected_commit, time.time())
+            if problem:
+                reason = problem
             elif not daemon_ok("com.netguard.daemon") or not daemon_ok("com.netguard.control"):
                 reason = "后台服务没有在运行"
             else:
@@ -202,7 +240,7 @@ def healthy(expected_version, since, read_status=None, sleep=time.sleep, deadlin
 
 
 def version_in(tree):
-    text = open(os.path.join(tree, "macos", "netguard", "__init__.py"), encoding="utf-8").read()
+    text = Path(tree, "macos", "netguard", "__init__.py").read_text(encoding="utf-8")
     for line in text.splitlines():
         if line.startswith("VERSION"):
             return line.split("=", 1)[1].strip().strip("\"'")
@@ -239,8 +277,11 @@ def ensure_services():
 
 def rollback(note, since=0):
     """Restore the backup this install made; never an older one (that would downgrade)."""
-    backup = (open(LAST_BACKUP).read().strip() if os.path.exists(LAST_BACKUP) else "")
-    fresh = bool(backup) and os.path.isdir(os.path.join(backup, "lib")) and os.path.getmtime(LAST_BACKUP) >= since
+    backup = (Path(LAST_BACKUP).read_text().strip() if os.path.exists(LAST_BACKUP) else "")
+    fresh = (bool(backup) and os.path.dirname(backup) == os.path.dirname(LAST_BACKUP)
+             and os.path.basename(backup).startswith("backup-") and not os.path.islink(backup)
+             and all(os.path.isdir(os.path.join(backup, part)) for part in ("lib", "bin"))
+             and os.path.getmtime(LAST_BACKUP) >= since)
     if not fresh:
         ensure_services()  # the installer stopped before touching files; just bring services back
         return False, "安装在改动文件之前就停止了，原版本未受影响，后台已重新启动"
@@ -248,6 +289,11 @@ def rollback(note, since=0):
         target = paths.p(name)
         shutil.rmtree(target, ignore_errors=True)
         shutil.copytree(os.path.join(backup, name), target, symlinks=True)
+    # Restore release metadata, but never overwrite a new lockdown or user changes.
+    for name in ("source.json", "python-path"):
+        saved = Path(backup, name)
+        if saved.is_file():
+            util.write_text(paths.p(name), saved.read_text(encoding="utf-8"))
     app = os.path.join(backup, "NetGuard.app")
     if os.path.isdir(app):
         run(["/bin/rm", "-rf", "/Applications/NetGuard.app"])
@@ -266,6 +312,7 @@ def rollback(note, since=0):
 def install_netguard(policy, sha, state, now):
     tree = fetch_tree(policy, sha)
     expected = version_in(tree)
+    previous = util.read_json(paths.STATUS, {}) or {}
     log = os.path.join(WORK, "install-%s.log" % sha[:12])
     started = time.time()
     result = run(["/bin/bash", os.path.join(tree, "macos", "install.sh")], timeout=1800,
@@ -276,7 +323,7 @@ def install_netguard(policy, sha, state, now):
     if result.returncode != 0:
         ok, how = rollback("安装脚本失败", started)
         return False, "安装脚本失败（日志 %s）；%s" % (log, how)
-    ok, why = healthy(expected, started)
+    ok, why = healthy(expected, started, expected_commit=sha, previous=previous)
     if not ok:
         done, how = rollback(why, started)
         return False, "安装后自检未通过：%s；%s" % (why, how)

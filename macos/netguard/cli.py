@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from . import VERSION, config, events, paths, util
+from . import VERSION, config, events, paths, policy, util
 from .service import Service, UserError
 
 ROOT_COMMANDS = {"enable", "disable", "release", "guard-on", "guard-off", "isolate", "unisolate",
@@ -24,12 +24,21 @@ def _fmt_time(ts):
 
 
 def print_status(status, out=print):
+    status = policy.status_view(status, time.time())
     if not status:
         out("还没有状态文件：NetGuard 后台可能没有运行（sudo launchctl print system/com.netguard.daemon）。")
         return 1
     age = int(time.time() - status.get("updated_at", 0))
     guard = status.get("guard") or {}
+    phase = status.get("phase")
+    label = {"initializing": "等待首次核验", "protected": "核验通过", "unverified": "出口待核验",
+             "isolated": "隔离已核验", "degraded": "保护未完整核验", "off": "保护未全部开启"}
+    out("  防护状态  " + label.get(phase, "未知"))
+    if guard.get("check_error"):
+        out("  " + guard["check_error"])
     obs = status.get("observations") or {}
+    if phase in ("unverified", "degraded", "initializing"):
+        obs = dict(obs, egress_ok=False, claude_egress_ok=False)
     core = obs.get("core") or {}
     cg = obs.get("claudeguard") or {}
     integ = status.get("integrity") or {}
@@ -42,7 +51,7 @@ def print_status(status, out=print):
         ks, integ.get("pf_enabled"), integ.get("main_anchor_ref"), integ.get("rule_count"), integ.get("token_live")))
     out("  自动防护：%s   锁定：%s%s" % ("开" if guard.get("enabled") else "关",
                                         "是（%s 起）" % _fmt_time(guard.get("since")) if guard.get("lockdown") else "否",
-                                        "   Claude 已隔离" if status.get("claude_block") else ""))
+                                        "   已请求隔离" if status.get("claude_block") else ""))
     if guard.get("lockdown"):
         out("    锁定原因：" + "；".join(guard.get("reasons") or []))
     out("  普通出口：%s %s   claude.ai 出口：%s %s" % (
@@ -159,7 +168,7 @@ def main(argv=None):
                 print("      - %s（%s）" % (r.get("text"), r.get("level")))
         return 0
     if command == "status":
-        status = util.read_json(paths.STATUS, None)
+        status = policy.status_view(util.read_json(paths.STATUS, None), time.time())
         if args.json:
             print(json.dumps(status, ensure_ascii=False, indent=2))
             return 0 if status else 1
@@ -227,7 +236,13 @@ def main(argv=None):
             return 0 if result["passed"] else 1
         elif command == "watch":
             util.log("watch 启动", "watch")
-            svc.watch()
+            from .route_events import RouteEvents
+            listener = RouteEvents.open()
+            try:
+                svc.watch(route_events=listener)
+            finally:
+                if listener:
+                    listener.close()
         try:
             if command not in ("watch",):
                 svc.write_status()

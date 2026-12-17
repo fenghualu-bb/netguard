@@ -5,7 +5,8 @@
 # is blocked and what passes, exercises rollback / boot re-apply / recovery / uninstall,
 # and proves that /etc/pf.conf, /etc/hosts and the main pf ruleset are unchanged.
 set -u
-if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+if [ "${GITHUB_ACTIONS:-}" != "true" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] ||
+   [ "${RUNNER_OS:-}" != "macOS" ] || [ -z "${GITHUB_RUN_ID:-}" ] || [ -e /Library/NetGuard ]; then
     echo "integration.sh 只在 GitHub Actions 的一次性 macOS 虚拟机上运行，不要在自己的 Mac 上运行。"
     exit 2
 fi
@@ -35,7 +36,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-net_ok() { [ "$(curl -s -o /dev/null -m 15 -w '%{http_code}' https://www.apple.com/)" != "000" ]; }
+net_ok() { curl -fsS -o /dev/null --retry 1 -m 15 https://www.apple.com/; }
 anchor_empty() { [ -z "$(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null)" ]; }
 anchor_loaded() { /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q ng_block_all; }
 token_live() {
@@ -120,11 +121,11 @@ from netguard import config, pfrules
 pf = pfrules.PF()
 pf.load(pfrules.render(config.validate({}), 0, $GID))
 print(pf.acquire_token(None))")
-echo "矩阵 token：$MATRIX_TOKEN"
+[ -n "$MATRIX_TOKEN" ] || { bad "未取得测试引用"; exit 1; }
 /sbin/pfctl -a "$ANCHOR" -sr | sed 's/^/    /'
 check "规则已加载" anchor_loaded
 check "pf 已启用" bash -c "/sbin/pfctl -s info | grep -q 'Status: Enabled'"
-L0=$(labels); [ -n "$L0" ] || warn "pfctl -s labels 无输出：只能用连接结果判断"
+L0=$(labels); [ -n "$L0" ] || bad "pfctl -s labels 无输出，无法核实拦截原因"
 
 probe_case() {  # probe_case <desc> <expect OK|FAIL> <label-that-must-grow> <runner|core|root> <prober args...>
     local desc="$1" expect="$2" label="$3" who="$4"; shift 4
@@ -138,6 +139,11 @@ probe_case() {  # probe_case <desc> <expect OK|FAIL> <label-that-must-grow> <run
     after=$(labels)
     d=$(delta "$before" "$after" "$label")
     echo "    [$who] prober $* -> ${res}；$label +$d"
+    case "$res" in
+        'FAIL bind '*|'FAIL socket '*) bad "${desc}：探针初始化失败"; return ;;
+        OK*|'FAIL '*) ;;
+        *) bad "${desc}：探针未返回连接结果"; return ;;
+    esac
     if [ "$expect" != "-" ]; then
         case "$res" in
             OK*) [ "$expect" = "OK" ] && ok "${desc}：连接结果 OK" || bad "${desc}：应被拦截却连上了" ;;
@@ -227,6 +233,25 @@ from netguard import config, pfrules
 pf = pfrules.PF()
 pf.load(pfrules.render(config.validate({}), 0, $GID, isolate=True, direct=True, direct_block=['1.0.0.1']))
 pf.set_direct_table(['1.0.0.1'])"
+echo "  -- 真实内核回读、旧指纹拒绝、地址表漂移与修复"
+check "新状态机正确识别隔离规则、模式冲突和地址表漂移" py "
+from netguard import pfrules
+pf = pfrules.PF()
+pf.set_claude_table(['1.0.0.3'])
+fp = pfrules.fingerprint(pf.anchor_rules())
+def read(isolated=True):
+    return pf.integrity(fp, direct=True, direct_block=['1.0.0.1'], isolate=isolated, addresses=['1.0.0.3'])
+assert read()['complete'], read()
+assert not read(False)['mode_match']
+assert not pf.integrity('stale', direct=True, isolate=True)['complete']
+pf.set_claude_table(['1.0.0.4'])
+assert not read()['complete'] and not read()['table_match']
+pf.set_claude_table(['1.0.0.3'])
+assert read()['complete'], read()
+"
+probe_case "直连模式隔离时：普通应用访问无关地址" OK ng_direct runner 1.1.1.1 443 5000
+probe_case "直连模式隔离时：修复后的目标表拦截" FAIL ng_claude runner 1.0.0.3 443 3000
+check "直连模式隔离时：普通 HTTPS 访问可用" net_ok
 if /sbin/ifconfig lo0 alias 198.18.0.1/32 2>/dev/null; then
     probe_case "直连模式隔离时：经 TUN 去拦截表地址也被拦" FAIL ng_direct_block runner -b 198.18.0.1 1.0.0.1 443 1500
     /sbin/ifconfig lo0 -alias 198.18.0.1 2>/dev/null
@@ -329,6 +354,7 @@ print(" ".join(str(t) for t in times))
 PY
 )
 echo "    三次启动到被结束的时间（秒）：$TIMES"
+check "完成三次独立的模拟 Claude 启动" [ "$(echo "$TIMES" | wc -w | tr -d ' ')" = "3" ]
 for t in $TIMES; do
     check "伪 Claude 在 1 秒内被结束（${t} 秒）" python3 -c "import sys; sys.exit(0 if float('$t') < 1.0 else 1)"
 done

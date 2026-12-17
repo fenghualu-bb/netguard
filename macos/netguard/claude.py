@@ -157,6 +157,7 @@ class Engine:
         self._roots_at = 0
         self.batch = {"cleaned": [], "failed": []}
         self.last_cleanup = None
+        self.isolation_failures = 0
         self.last = {"main_running": False, "entries": [], "at": 0}
         # Which processes Claude started is known only while their parent lives. Persisting the
         # tracked identities lets a restarted daemon (an upgrade) still recognise children that
@@ -270,9 +271,16 @@ class Engine:
             self.attempts.clear()
             self.residual_since = None
             killed = 0
+            self.isolation_failures = 0
             for entry in entries:
-                if self.sender(entry["row"], signal.SIGKILL) == 0:
+                try:
+                    result = self.sender(entry["row"], signal.SIGKILL)
+                except OSError as exc:
+                    result = exc.errno or errno.EIO
+                if result == 0:
                     killed += 1
+                elif result != errno.ESRCH:
+                    self.isolation_failures += 1
             return killed
 
     # ---------------------------------------------------------------- cleanup after quit

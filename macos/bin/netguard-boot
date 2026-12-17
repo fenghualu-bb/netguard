@@ -8,9 +8,31 @@ LOG="$ROOT/netguard.log"
 
 stamp() { /bin/date '+%Y-%m-%d %H:%M:%S'; }
 
-if [ -f "$ROOT/state.json" ] && /usr/bin/grep -q '"killswitch": true' "$ROOT/state.json" \
-        && [ -f "$ROOT/anchor.rules" ]; then
-    if ! /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | /usr/bin/grep -q 'ng_block_all'; then
+# Pure file checks only. Never load a half-applied policy before Python has
+# reconciled an interrupted enable, rollback or release.
+boot_marker() {
+    state="$1/state.json"
+    rules="$1/anchor.rules"
+    [ -f "$state" ] && [ -f "$rules" ] || return 1
+    [ "$(/usr/bin/plutil -extract killswitch raw -expect bool -o - "$state" 2>/dev/null)" = true ] || return 1
+    /usr/bin/grep -Eq '^  "pending": null,?$' "$state" || return 1
+    case "$(/usr/bin/plutil -extract direct raw -expect bool -o - "$state" 2>/dev/null)" in
+        true) marker='label "ng_direct"'; other='label "ng_block_all"' ;;
+        false) marker='label "ng_block_all"'; other='label "ng_direct"' ;;
+        *) return 1 ;;
+    esac
+    /usr/bin/grep -Fq "$marker" "$rules" || return 1
+    if /usr/bin/grep -Fq "$other" "$rules"; then return 1; fi
+    case "$(/usr/bin/plutil -extract claude_block raw -expect bool -o - "$state" 2>/dev/null)" in
+        true) /usr/bin/grep -Fq 'label "ng_claude"' "$rules" || return 1 ;;
+        false) if /usr/bin/grep -Fq 'label "ng_claude"' "$rules"; then return 1; fi ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$marker"
+}
+
+if marker=$(boot_marker "$ROOT"); then
+    if ! /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | /usr/bin/grep -Fq "$marker"; then
         # pfctl prints a generic "-f could flush rules" notice even for an anchor; log it only on failure.
         if err=$(/sbin/pfctl -a "$ANCHOR" -f "$ROOT/anchor.rules" 2>&1); then
             echo "$(stamp) [boot] 已在 Python 启动前重新加载断网保护规则" >> "$LOG"

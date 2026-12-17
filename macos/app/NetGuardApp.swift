@@ -7,6 +7,10 @@
 import AppKit
 import SwiftUI
 
+// Keep the property wrapper on SDKs where @State also names a macro
+// whose compiler plugin ships with Xcode but not Command Line Tools.
+private typealias ViewState<Value> = SwiftUI.State<Value>
+
 let ngRoot = "/Library/NetGuard"
 let ngCLI = "/Library/NetGuard/bin/netguard"
 let recoverCommand = "/Applications/NetGuard 紧急恢复.command"
@@ -30,6 +34,9 @@ struct NGGuard: Decodable {
     var reason_codes: [String]?
     var last_check: Double?
     var last_findings: [String]?
+    var last_verified: Double?
+    var check_error: String?
+    var manual_required: Bool?
     var triggers: Double?
     var grace_until: Double?
     var duration: Double?
@@ -175,6 +182,17 @@ struct NGEvent: Decodable {
 }
 
 struct NGStatus: Decodable {
+    var phase: String?
+    var verification_ttl: Double?
+
+    func verificationFresh(at now: Double) -> Bool {
+        guard let proof = guardInfo?.last_verified, let check = guardInfo?.last_check,
+              let heartbeat = updatedAt, let ttl = verification_ttl, ttl > 0 else { return false }
+        return guardInfo?.check_error == nil && [proof, check, heartbeat].allSatisfy {
+            $0 > 0 && now >= $0 && now - $0 < ttl
+        }
+    }
+
     var version: String?
     var updatedAt: Double?
     var wantedKillswitch: Bool?
@@ -199,7 +217,7 @@ struct NGStatus: Decodable {
     var update: NGUpdate?
 
     enum CodingKeys: String, CodingKey {
-        case version, integrity, observations, whitelist, interval, realip, source, claude, direct, update
+        case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update
         case proxyDown = "proxy_down"
         case directBlock = "direct_block"
         case directCheck = "direct_check"
@@ -301,7 +319,7 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "Claude 的出口、规则和进程，一屏看清"
         case .records: return "每次触发、解除和设置变更"
-        case .whitelist: return "只有这些出口 IP 能让 Claude 联网"
+        case .whitelist: return "用于核对 Claude 出口的 IP 地址"
         case .maintenance: return "保护策略、检查与维护工具"
         }
     }
@@ -329,10 +347,12 @@ final class Model: ObservableObject {
     @Published var page: WorkbenchPage = .overview
     @Published var verification: VerificationResult?
     private var timer: Timer?
+    private var eventsModified: Date?
     /// Last cleanup already shown, so a restart of the menu app never replays an old alert.
     private var lastCleanupSeen = UserDefaults.standard.double(forKey: "lastCleanupSeen")
 
-    init() {
+    init(monitor: Bool = true) {
+        guard monitor else { return }
         reload()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.reload()
@@ -354,8 +374,12 @@ final class Model: ObservableObject {
             status = nil
             decodeError = nil
         }
-        if let data = FileManager.default.contents(atPath: ngRoot + "/events.jsonl"),
+        let log = ngRoot + "/events.jsonl"
+        if let changed = (try? FileManager.default.attributesOfItem(atPath: log))?[.modificationDate] as? Date,
+           changed != eventsModified,
+           let data = FileManager.default.contents(atPath: log),
            let text = String(data: data, encoding: .utf8) {
+            eventsModified = changed
             let lines = text.split(separator: "\n").suffix(500)
             events = Array(lines.compactMap { try? decoder.decode(NGEvent.self, from: Data($0.utf8)) }.reversed())
         }
@@ -373,6 +397,7 @@ final class Model: ObservableObject {
     /// Direct mode with the proxy off: Claude is isolated on purpose and lifts itself later.
     var proxyOffIsolation: Bool {
         guard let g = status?.guardInfo, g.lockdown == true else { return false }
+        guard status?.observations?.proxy_down_direct == true, g.manual_required != true else { return false }
         let codes = Set(g.reason_codes ?? [])
         return codes.contains("proxy_down") && codes.isSubset(of: ["proxy_down", "core", "tun"])
     }
@@ -383,7 +408,11 @@ final class Model: ObservableObject {
     }
 
     var overall: Overall {
-        guard let s = status, age < 60 else { return .stale }
+        guard let s = status, age >= 0, age < 60 else { return .stale }
+        if s.phase == "degraded" || s.guardInfo?.check_error != nil { return .bad }
+        if s.phase == "initializing" || s.phase == "unverified" { return .warn }
+        if s.phase == "protected" && !s.verificationFresh(at: Date().timeIntervalSince1970) { return .stale }
+        if s.phase == "isolated" && age >= 30 { return .stale }
         if proxyOffIsolation { return .warn }
         if s.guardInfo?.lockdown == true { return .bad }
         if s.wantedKillswitch == true && s.killswitchComplete != true { return .bad }
@@ -393,13 +422,19 @@ final class Model: ObservableObject {
         if s.observations?.ordinaryOK != true || s.observations?.claude_egress_ok != true { return .warn }
         let guardStatus = claudeGuardStatus(s)
         if guardStatus.tone != .ok && guardStatus.tone != .neutral { return .warn }
-        return .ok
+        return s.phase == "protected" && s.guardInfo?.enabled == true && s.guardInfo?.lockdown == false
+            && s.claudeBlock == false ? .ok : .warn
     }
 
     var headline: String {
         if let e = decodeError { return e }
         guard let s = status else { return "NetGuard 后台未运行（没有状态文件）" }
-        if age >= 60 { return "状态已 \(Int(age)) 秒未更新：后台可能已停止" }
+        if age < 0 || age >= 60 { return "后台状态已过期，等待新的检查结果" }
+        if let error = s.guardInfo?.check_error { return error }
+        if s.phase == "degraded" { return "无法确认保护完整性，请保持当前网络设置并检查防护记录" }
+        if overall == .stale { return "上次验证已过期，正在等待可信出口" }
+        if s.phase == "initializing" { return "等待首次完整核验" }
+        if s.phase == "unverified" { return s.guardInfo?.last_findings?.first ?? "当前出口尚未通过核验" }
         if proxyOffIsolation { return "代理已断开：Claude 已隔离，其他程序可直连" }
         if s.guardInfo?.lockdown == true, let reasons = s.guardInfo?.reasons, let first = reasons.first {
             return "已锁定 Claude：" + first + (reasons.count > 1 ? "（等 \(reasons.count) 项）" : "")
@@ -415,11 +450,16 @@ final class Model: ObservableObject {
         if let issue = exitIssues(s.observations).first { return issue }
         let guardStatus = claudeGuardStatus(s)
         if guardStatus.tone != .ok && guardStatus.tone != .neutral { return "ClaudeGuard · " + guardStatus.text }
+        if overall != .ok { return "缺少完整的保护核验结果" }
         return "当前检查通过（未做断线测试）"
     }
 
     var summaryTitle: String {
-        if proxyOffIsolation && age < 60 { return "代理已断开，Claude 已隔离" }
+        if overall == .stale { return "验证结果已过期或不可用" }
+        if status?.phase == "degraded" { return "保护未完整核验" }
+        if status?.phase == "initializing" { return "正在核验保护" }
+        if status?.phase == "unverified" { return "等待重新核验" }
+        if proxyOffIsolation { return "代理未就绪，Claude 已锁定" }
         if overall == .bad && status?.guardInfo?.lockdown == true { return "Claude 已锁定" }
         if overall == .warn {
             if status?.realip == true { return "真实 IP 模式" }
@@ -946,7 +986,7 @@ extension Overall {
 /// The top of the overview: one glance says whether Claude is safe to use.
 struct HeroCard: View {
     @ObservedObject var model: Model
-    @State private var pulse = false
+    @ViewState private var pulse = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
@@ -1034,7 +1074,7 @@ struct HeroCard: View {
                 HStack(spacing: 6) {
                     Image(systemName: g?.enabled == true ? "bolt.shield" : "pause.circle")
                     Text(g?.enabled == true ? "自动防护开启" : "自动防护关闭")
-                    if let t = g?.last_check {
+                    if let t = g?.last_check, t > 0 {
                         Text("·")
                         Text("最近检查 \(fmtTime(t))").monospacedDigit()
                     }
@@ -1048,10 +1088,10 @@ struct HeroCard: View {
         let o = model.status?.observations
         if model.overall != .stale {
             VStack(alignment: .leading, spacing: 6) {
-                Text("当前出口").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(model.status?.phase == "protected" ? "当前出口" : "最近检测到的出口").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 if o?.proxy_down_direct == true {
                     Text("代理已断开").font(.system(size: 21, weight: .semibold, design: .rounded))
-                    Chip(text: "Claude 已隔离", tone: .warn)
+                    Chip(text: model.status?.phase == "isolated" ? "已隔离" : "隔离待核实", tone: .warn)
                 } else if let ip = (o?.ordinaryChecked == false ? o?.claude_egress : o?.egress) {
                     HStack(spacing: 6) {
                         Text(ip).font(.system(size: 21, weight: .semibold, design: .monospaced)).textSelection(.enabled)
@@ -1059,7 +1099,7 @@ struct HeroCard: View {
                             .buttonStyle(.borderless).foregroundStyle(.secondary)
                             .help("复制出口 IP").accessibilityLabel("复制出口 IP")
                     }
-                    let ok = o?.ordinaryChecked == false ? o?.claude_egress_ok : o?.egress_ok
+                    let ok = model.status?.phase == "protected" ? (o?.ordinaryChecked == false ? o?.claude_egress_ok : o?.egress_ok) : nil
                     Chip(text: (ok == true ? "在白名单内" : "不在白名单")
                          + (o?.ordinaryChecked == false ? " · Claude 专用出口" : ""), tone: tone(ok))
                 } else {
@@ -1078,11 +1118,10 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let proxyOff = o?.proxy_down_direct == true
     let profile = o?.flclash
     let proxyName = profile?.client ?? (profile?.ambiguous == true ? "代理" : "FlClash")
-    let modeOK = s?.requireGlobalMode != true || (profile?.client == "Clash Verge"
-        ? profile?.mode == "global" : !["rule", "direct"].contains(profile?.mode ?? ""))
+    let modeOK = s?.requireGlobalMode != true || profile?.mode == "global"
     let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun && modeOK
     let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
-    let exitOK = (o?.ordinaryChecked == false || o?.egress != nil) && o?.claude_egress != nil
+    let exitOK = overall != .stale && s?.phase != "degraded" && (o?.ordinaryChecked == false || o?.egress != nil) && o?.claude_egress != nil
         && o?.ordinaryOK == true && o?.claude_egress_ok == true
     let claudeOnly = o?.ordinaryChecked == false
     let shownExit = claudeOnly ? o?.claude_egress : o?.egress
@@ -1094,7 +1133,7 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     } else if s?.guardInfo?.lockdown == true {
         claude = ("已锁定", .bad)
     } else if s?.claudeBlock == true {
-        claude = ("已隔离", .warn)
+        claude = (rulesOK ? "已隔离" : "隔离待核实", .warn)
     } else if s?.requireClaudeguard != false && o?.claudeguard?.fresh == true
                 && o?.claudeguard?.state == "blocked" {
         claude = ("已受限", .warn)
@@ -1303,8 +1342,7 @@ struct OverviewView: View {
         let direct = s?.proxyDown == "direct"
         let proxyOff = o?.proxy_down_direct == true
         let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun
-        let modeOK = s?.requireGlobalMode != true || (o?.flclash?.client == "Clash Verge"
-            ? o?.flclash?.mode == "global" : !["rule", "direct"].contains(o?.flclash?.mode ?? ""))
+        let modeOK = s?.requireGlobalMode != true || o?.flclash?.mode == "global"
         let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
         let cgStatus = claudeGuardStatus(s)
         let isolated = s?.claudeBlock == true
@@ -1344,7 +1382,7 @@ struct OverviewView: View {
 
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
                         StatTile(symbol: "list.bullet.rectangle", label: "白名单出口", value: "\((s?.whitelist ?? []).count)",
-                                 note: (s?.whitelist ?? []).isEmpty ? "未设置" : "只放行这些 IP", color: NGStyle.orange)
+                                 note: (s?.whitelist ?? []).isEmpty ? "未设置" : "用于核对出口", color: NGStyle.orange)
                         StatTile(symbol: "sparkle", label: "Claude 相关进程", value: plain(c?.count),
                                  note: c?.main_running == true ? "桌面版运行中" : "桌面版未运行", color: NGStyle.maple)
                         StatTile(symbol: "lock.shield", label: "断网规则", value: s?.wantedKillswitch == true ? plain(i?.rule_count) : "—",
@@ -1386,7 +1424,7 @@ struct OverviewView: View {
                         } else {
                             Line(label: "局域网 DNS", value: s?.dnsBlock == true ? "拦截" : "放行（系统 DNS 是路由器时自动放行）")
                         }
-                        Line(label: "Claude 隔离", value: isolated ? "已隔离：打开会被立即结束，Anthropic 网段连 TUN 也拦" : "未隔离")
+                        Line(label: "Claude 隔离", value: isolated ? (rulesOK ? "隔离规则已核验" : "已请求隔离，规则待核验") : "未隔离")
                         Line(label: "真实 IP 模式", value: s?.realip == true ? "已启用" : "未启用")
                         Line(label: "累计触发", value: "\(plain(g?.triggers)) 次")
                         Line(label: "最近操作", value: "\(fmtTime(s?.lastEvent?.ts)) \(eventNames[s?.lastEvent?.type ?? ""] ?? (s?.lastEvent?.type ?? "—"))：\(s?.lastEvent?.summary ?? "")")
@@ -1434,9 +1472,12 @@ struct OverviewView: View {
     func attentionItems(_ s: NGStatus?) -> [String] {
         guard let s = s else { return [] }
         var out: [String] = []
+        if let error = s.guardInfo?.check_error { out.append(error) }
         if model.proxyOffIsolation {
-            out.append("代理已断开：Claude 被隔离，浏览器等其他程序正在用真实 IP 上网。重新打开 FlClash 后，检查通过会自动解除。")
+            out.append("代理未就绪，当前策略允许其他程序直连。代理恢复后将重新核验。")
         } else if s.guardInfo?.lockdown == true {
+            out += (s.guardInfo?.last_findings ?? []).map { "当前 · " + $0 }
+            if s.guardInfo?.manual_required == true { out.append("隔离期间出现新的高风险异常，需手动重新核验。") }
             out += (s.guardInfo?.reasons ?? []).map { "触发锁定时：" + $0 }
             out.append(s.wantedKillswitch == true ? "解决原因后，点顶部“解除锁定”重新检查。" : "断网保护已关闭。正常解除锁定前，需要先恢复断网保护。")
         } else {
@@ -1478,16 +1519,16 @@ struct RealIpWizard: View {
             Text("真实 IP 模式").font(.title2.weight(.semibold))
             Text("需要暂时换到白名单以外的节点时使用：先隔离 Claude，再改代理；出口回到白名单后再退出。锁定期间请用“解除锁定”，不要用这里。")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            WizardStep(number: 1, title: "隔离 Claude", done: inMode) {
+            WizardStep(number: 1, title: "隔离 Claude", done: inMode && s?.phase == "isolated" && model.overall != .stale) {
                 HStack {
-                    Text(inMode ? "Claude 已隔离：打开会被立即结束，Anthropic 网段连 TUN 也被拦截。" : "结束 Claude 桌面版、Claude Code 和它们启动的进程，之后打开也会被结束。")
+                    Text(inMode ? (s?.phase == "isolated" && model.overall != .stale ? "隔离规则已核验。" : "隔离尚未核验，请勿切换网络。") : "结束 Claude 桌面版、Claude Code 和它们启动的进程，之后打开也会被结束。")
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("隔离 Claude") { model.admin(["isolate"]) }.disabled(inMode)
                 }
             }
             WizardStep(number: 2, title: "处理你的事情", done: false) {
-                Text("现在可以在 FlClash 里切换节点或模式。完成后把 FlClash 恢复为白名单节点、全局模式、TUN 开启。")
+                Text(s?.phase == "isolated" && model.overall != .stale ? "完成后请将代理恢复为已授权配置并重新核验。" : "未确认隔离生效，请保持当前网络设置。")
                     .fixedSize(horizontal: false, vertical: true)
             }
             WizardStep(number: 3, title: "核对出口并退出", done: false) {
@@ -1541,7 +1582,7 @@ struct WizardStep<Content: View>: View {
 struct RecordsView: View {
     @ObservedObject var model: Model
     @AppStorage("records.filter") private var filter = "important"
-    @State private var query = ""
+    @ViewState private var query = ""
     var body: some View {
         let events = filtered
         VStack(alignment: .leading, spacing: 0) {
@@ -1694,7 +1735,7 @@ struct SettingRow<Control: View>: View {
 
 struct WhitelistView: View {
     @ObservedObject var model: Model
-    @State private var newIP = ""
+    @ViewState private var newIP = ""
 
     private var entry: String { newIP.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -1973,7 +2014,7 @@ struct VerificationView: View {
 
 struct WorkbenchView: View {
     @ObservedObject var model: Model
-    @State private var showWizard = false
+    @ViewState private var showWizard = false
     @AppStorage(appearanceKey) private var appearance = "system"
 
     var body: some View {
@@ -2363,6 +2404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func quitApp() { NSApp.terminate(nil) }
 }
 
+#if !NETGUARD_UI_TESTS
 @main
 struct NetGuardMain {
     static func main() {
@@ -2373,4 +2415,5 @@ struct NetGuardMain {
         app.run()
     }
 }
+#endif
 

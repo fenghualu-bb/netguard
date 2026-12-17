@@ -61,23 +61,23 @@ if [ ! -d /Applications/ClaudeGuard.app ] && [ ! -d "$USER_HOME/.local/share/Cla
     warn "没有找到 ClaudeGuard（上游 macOS 版）。NetGuard 默认要求它在运行，否则会报“ClaudeGuard 未运行”并锁定 Claude。见 macos/README.md 第 2 步。"
 fi
 
-say "停止旧的 NetGuard 后台（不改动 pf 规则）"
-launchctl bootout "system/$LABEL" 2>/dev/null || true
-
 STAMP="$(date +%Y%m%d-%H%M%S)"
 if [ -d "$ROOT/lib" ]; then
     install -d -o root -g wheel -m 755 "$ROOT/backup-$STAMP"
-    cp -R "$ROOT/lib" "$ROOT/bin" "$ROOT/backup-$STAMP/" 2>/dev/null || true
-    for f in config.json state.json; do
+    cp -R "$ROOT/lib" "$ROOT/bin" "$ROOT/backup-$STAMP/" || die "旧版程序备份不完整，停止更新"
+    for f in config.json state.json guard.json source.json python-path; do
         if [ -f "$ROOT/$f" ]; then cp -p "$ROOT/$f" "$ROOT/backup-$STAMP/$f"; fi
     done
     # The automatic updater restores this backup (app included) if the new version fails its check.
-    if [ -d "$APP" ]; then /usr/bin/ditto "$APP" "$ROOT/backup-$STAMP/NetGuard.app" 2>/dev/null || true; fi
+    if [ -d "$APP" ]; then /usr/bin/ditto "$APP" "$ROOT/backup-$STAMP/NetGuard.app" || die "界面备份失败，停止更新"; fi
     printf '%s\n' "$ROOT/backup-$STAMP" > "$ROOT/last-backup"
     # Keep the five newest backups.
     ls -1d "$ROOT"/backup-* 2>/dev/null | sort | sed -e :a -e '$d;N;2,5ba' -e 'P;D' | while IFS= read -r old; do rm -rf "$old"; done
     say "旧版本已备份到 $ROOT/backup-$STAMP"
 fi
+
+say "停止旧的 NetGuard 后台（不改动 pf 规则）"
+launchctl bootout "system/$LABEL" 2>/dev/null || true
 
 say "安装文件到 ${ROOT}（root 所有，普通用户只读）"
 install -d -o root -g wheel -m 755 "$ROOT" "$ROOT/lib" "$ROOT/bin"

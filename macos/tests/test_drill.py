@@ -149,3 +149,24 @@ class DrillTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DrillSafetyTests(unittest.TestCase):
+    def test_does_not_interrupt_network_in_direct_mode(self):
+        svc, _, pr, clock, *_ = make_service(self, proxy_down="direct")
+        svc._spawn = lambda fn: fn()
+        svc.enable(out=lambda *_: None)
+        with self.assertRaisesRegex(DrillAbort, "直连"):
+            FakeDrill(svc, pr, clock).run()
+        self.assertEqual(pr.tun, "utun5")
+
+    def test_disabled_guard_or_missing_pf_token_prevents_drill(self):
+        svc, pr, clock = ready(self)
+        svc.set_guard(False, out=lambda *_: None)
+        with self.assertRaises(DrillAbort):
+            FakeDrill(svc, pr, clock).run()
+        svc.set_guard(True, out=lambda *_: None)
+        svc.clear_token()
+        with self.assertRaises(DrillAbort):
+            FakeDrill(svc, pr, clock).run()
+        self.assertEqual(pr.tun, "utun5")

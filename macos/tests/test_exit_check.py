@@ -55,6 +55,56 @@ class ClaudeOnlyTests(unittest.TestCase):
             svc.enable(out=quiet)
         self.assertIn("无法通过代理联网", str(ctx.exception))
 
+    def locked_without_killswitch(self):
+        svc, pf, pr, *_ = self.service()
+        pr.claude_ip = "192.0.2.78"
+        svc.tick()
+        self.assertTrue(svc.read_guard()["lockdown"])
+        self.assertTrue(svc.read_state()["claude_block"])
+        self.assertFalse(svc.read_state()["killswitch"])
+        pr.claude_ip = "203.0.113.10"
+
+        ordinary_probe = pr.egress
+
+        def egress(url, max_time=8):
+            if url == svc.cfg["claude_check_url"] and pf.table:
+                return None
+            return ordinary_probe(url, max_time=max_time)
+
+        pr.egress = egress
+        return svc, pf, pr
+
+    def test_enable_while_locked_checks_claude_through_authorized_proxy(self):
+        svc, pf, pr = self.locked_without_killswitch()
+        checked_with_rules = []
+
+        def claude_egress(url, isolated=False, max_time=8):
+            self.assertEqual(url, svc.cfg["claude_check_url"])
+            self.assertTrue(isolated)
+            self.assertTrue(svc.read_state()["claude_block"])
+            checked_with_rules.append(bool(pf.table))
+            return pr.claude_ip
+
+        pr.claude_egress = claude_egress
+        svc.enable(out=quiet)
+        self.assertEqual(checked_with_rules, [False, True])
+        self.assertTrue(svc.read_state()["killswitch"])
+        self.assertTrue(pf.table)
+        self.assertTrue(svc.read_guard()["lockdown"])
+
+    def test_enable_while_locked_rolls_back_when_protected_probe_fails(self):
+        for result in (None, "192.0.2.78"):
+            with self.subTest(result=result):
+                svc, pf, pr = self.locked_without_killswitch()
+                pr.claude_egress = lambda *args, **kwargs: result if pf.table else pr.claude_ip
+                reason = "取不到claude.ai 出口" if result is None else "192.0.2.78 不在白名单"
+                with self.assertRaisesRegex(UserError, reason):
+                    svc.enable(out=quiet)
+                self.assertFalse(svc.read_state()["killswitch"])
+                self.assertFalse(svc.read_state()["pending"])
+                self.assertTrue(svc.read_guard()["lockdown"])
+                self.assertTrue(svc.read_state()["claude_block"])
+
     def test_rotating_ordinary_exit_never_locks(self):
         svc, pf, pr, clock, kills, _ = self.service()
         svc.enable(out=quiet)

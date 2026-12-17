@@ -110,10 +110,14 @@ class Drill:
             raise DrillAbort("自动断线演练仅支持 FlClash，当前代理未变更")
         state = self.svc.read_state()
         guard = self.svc.read_guard()
-        integ = self.svc.pf.integrity(state.get("rules_fp"))
-        if not (state["killswitch"] and integ["complete"]):
+        if state.get("direct"):
+            raise DrillAbort("当前允许其他程序直连，不执行整机断网演练")
+        integ = self.svc.integrity(state)
+        if not (state["killswitch"] and integ["complete"] and self.svc.token_live()):
             raise DrillAbort("断网保护未开启或不完整，不做断线演练")
-        if guard["lockdown"]:
+        if not guard["enabled"] or state["pending"] or guard.get("check_error"):
+            raise DrillAbort("自动防护未就绪，不做断线演练")
+        if guard["lockdown"] or state["claude_block"]:
             raise DrillAbort("当前处于锁定，先解除再演练")
         if self.svc.grace_info()["active"]:
             raise DrillAbort("处于开机/登录/唤醒宽限期，等宽限期结束后再演练（否则无法验证锁定）")

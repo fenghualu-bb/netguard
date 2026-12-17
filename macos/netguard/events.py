@@ -7,12 +7,13 @@ from . import paths
 
 # key -> (level, why). Same codes and wording as Windows where they mean the same thing.
 RISK = {
+    "unverified": ("高", "出口核验缺失或已过期，需重新核验后放行。"),
     "egress": ("高", "普通流量出口不在白名单：代理节点或模式变了，经此出口的连接（包括 Claude 网页里的请求）用的不是白名单 IP。"),
     "egress_claude": ("高", "claude.ai 出口不在白名单：Claude 继续联网时对方看到的是非白名单 IP，账号有风控风险。"),
     "killswitch": ("高", "断网保护规则不完整或 pf 未生效：代理一旦断开，流量可能直接用真实 IP 发出。"),
     "pf_bypass": ("高", "其他程序在 pf 里放了能越过断网保护的放行规则（排在 NetGuard 之前的 quick 放行，或排在它之后的放行）：代理断开时，这些流量可能用真实 IP 发出。"),
-    "core": ("中", "FlClash 内核未运行或未获授权：代理中断。断网保护会拦住直连，真实 IP 不会泄露，但保护链出现缺口。"),
-    "tun": ("中", "TUN 虚拟网卡未连接：代理中断。断网保护会拦住直连，真实 IP 不会泄露，但保护链出现缺口。"),
+    "core": ("中", "无法确认代理内核已获授权。请检查当前代理和 TUN 状态。"),
+    "tun": ("中", "未确认公网路由经过 TUN。允许直连时，其他程序可能使用真实 IP。"),
     "guard_daemon": ("中", "ClaudeGuard 未运行或状态过期：少了它的 3 秒一次出口检查和 Claude 域名拦截，只剩 NetGuard 每 10 秒一次的检查。"),
     "guard_helper": ("中", "ClaudeGuard 报告执行错误：出口不对时，它可能无法拦截 Claude 域名。"),
     "guard_egress": ("高", "ClaudeGuard 尚未确认当前出口允许 Claude 联网。"),

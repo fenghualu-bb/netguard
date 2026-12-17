@@ -309,7 +309,9 @@ class EnableTests(unittest.TestCase):
                 # preflight sees the proxy working, the post-check does not
                 orig = pr.egress
 
-                def egress(url, orig=orig):
+                def egress(url, max_time=8, orig=orig):
+                    if url == svc.cfg["claude_check_url"]:
+                        return orig(url)
                     calls["n"] += 1
                     return orig(url) if calls["n"] == 1 else None
                 pr.egress = egress
@@ -647,8 +649,9 @@ class NewFindingTests(unittest.TestCase):
         svc.tick()
         self.assertFalse(svc.read_guard()["lockdown"])
 
-    def test_unknown_mode_is_not_a_finding(self):
+    def test_unknown_mode_has_a_short_grace_after_verification(self):
         svc, pf, pr, clock, kills = self.enabled()
+        svc.tick()
         pr.mode = None
         svc.tick()
         svc.tick()
@@ -1002,6 +1005,10 @@ class ReleaseTests(unittest.TestCase):
     def test_unisolate_requires_whitelisted_exits(self):
         svc, pf, pr, clock, kills, _ = make_service(self)
         svc.isolate(out=lambda *_: None)
+        with self.assertRaisesRegex(UserError, "断网保护未开启"):
+            svc.unisolate(out=lambda *_: None)
+        self.assertTrue(svc.read_state()["claude_block"])
+        svc.enable(out=lambda *_: None)
         pr.claude_ip = "192.0.2.3"
         with self.assertRaises(UserError):
             svc.unisolate(out=lambda *_: None)
@@ -1323,15 +1330,20 @@ if __name__ == "__main__":
 class ModeConsistencyTests(unittest.TestCase):
     """Watch and verify judge FlClash's mode the same way."""
 
-    def test_unreadable_mode_is_reported_not_failed(self):
+    def test_unreadable_mode_is_not_a_verified_success(self):
         svc, pf, pr, clock, kills, notes = make_service(self)
         svc.enable(out=lambda *_: None)
+        svc.tick()
         pr.mode = None
         svc.tick(); clock.advance(10); svc.tick()
         self.assertFalse(svc.read_guard()["lockdown"])
+        self.assertEqual(svc.write_status()["phase"], "unverified")
         lines = []
-        self.assertTrue(svc.verify(out=lines.append), "\n".join(lines))
-        self.assertTrue(any("读不到配置" in l and l.startswith("⚠️") for l in lines))
+        self.assertFalse(svc.verify(out=lines.append))
+        self.assertTrue(any("读不到配置" in l and l.startswith("❌") for l in lines))
+        clock.advance(25)
+        svc.tick()
+        self.assertTrue(svc.read_guard()["lockdown"])
 
     def test_rule_mode_fails_both(self):
         svc, pf, pr, clock, kills, notes = make_service(self)

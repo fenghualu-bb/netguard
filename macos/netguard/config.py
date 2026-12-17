@@ -76,7 +76,7 @@ def _cidrs(values, version, key):
 
 def validate(data):
     cfg = copy.deepcopy(DEFAULTS)
-    if data:
+    if data is not None:
         if not isinstance(data, dict):
             raise ConfigError("config.json 顶层必须是对象")
         for key, value in data.items():
@@ -92,12 +92,15 @@ def validate(data):
     for key in ("check_url", "claude_check_url"):
         if not isinstance(cfg[key], str) or not cfg[key].startswith("https://"):
             raise ConfigError("%s 必须是 https 地址" % key)
-    if not cfg["core_names"] or not all(isinstance(n, str) and n and "/" not in n for n in cfg["core_names"]):
+    if (not isinstance(cfg["core_names"], list) or not cfg["core_names"]
+            or not all(isinstance(n, str) and n and "/" not in n for n in cfg["core_names"])):
         raise ConfigError("core_names 必须是非空的程序名列表")
-    if not all(isinstance(p, str) and p.startswith("/") and p.endswith(".app") for p in cfg["claude_app_paths"]):
+    if (not isinstance(cfg["claude_app_paths"], list) or
+            not all(isinstance(p, str) and p.startswith("/") and p.endswith(".app") for p in cfg["claude_app_paths"])):
         raise ConfigError("claude_app_paths 必须是 .app 绝对路径")
     for key in ("require_claudeguard", "require_global_mode"):
-        cfg[key] = bool(cfg[key])
+        if not isinstance(cfg[key], bool):
+            raise ConfigError("%s 必须是布尔值" % key)
     try:
         cfg["config_version"] = int(cfg["config_version"])
     except (TypeError, ValueError):
@@ -110,9 +113,14 @@ def validate(data):
         raise ConfigError('exit_check 只能是 "both" 或 "claude"')
     if cfg["claude_cleanup"] not in ("full", "desktop", "off"):
         raise ConfigError('claude_cleanup 只能是 "full"、"desktop" 或 "off"')
+    if not isinstance(cfg["bypass_probe_targets"], list) or not cfg["bypass_probe_targets"]:
+        raise ConfigError("bypass_probe_targets 必须是非空地址列表")
     targets = []
     for value in cfg["bypass_probe_targets"]:
-        addr = ipaddress.ip_address(str(value))
+        try:
+            addr = ipaddress.ip_address(str(value))
+        except ValueError as exc:
+            raise ConfigError("bypass_probe_targets 地址无效") from exc
         if addr.is_private or addr.is_loopback:
             raise ConfigError("bypass_probe_targets 必须是公网地址")
         targets.append(str(addr))
@@ -173,7 +181,7 @@ def load(path=None):
     data = util.read_json(path or paths.CONFIG, None)
     if data is None and os.path.exists(path or paths.CONFIG):
         raise ConfigError("config.json 无法解析")
-    return validate(data or {})
+    return validate(data)
 
 
 def save(cfg, path=None):

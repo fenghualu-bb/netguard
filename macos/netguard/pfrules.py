@@ -225,11 +225,11 @@ class PF:
         return self._pf("-a", paths.ANCHOR, "-s", "labels", check=False).stdout
 
     def table_addresses(self):
-        out = self._pf("-a", paths.ANCHOR, "-t", CLAUDE_TABLE, "-T", "show", check=False).stdout
+        out = self._pf("-a", paths.ANCHOR, "-t", CLAUDE_TABLE, "-T", "show").stdout
         return [line.strip() for line in (out or "").splitlines() if line.strip()]
 
     def child_anchors(self, parent):
-        out = self._pf("-a", parent, "-sA", check=False).stdout
+        out = self._pf("-a", parent, "-sA").stdout
         names = []
         for line in (out or "").splitlines():
             name = line.strip()
@@ -257,8 +257,8 @@ class PF:
 
         def walk(name, depth):
             if depth > 4:
-                return
-            for line in self._pf("-a", name, "-sr", check=False).stdout.splitlines():
+                raise PFError("其他防火墙规则层级过深，无法确认完整性")
+            for line in self._pf("-a", name, "-sr").stdout.splitlines():
                 rule = line.strip()
                 if not rule:
                     continue
@@ -305,7 +305,7 @@ class PF:
         self._pf("-a", paths.ANCHOR, "-t", CLAUDE_TABLE, "-T", "kill", check=False)
 
     def direct_table(self):
-        out = self._pf("-a", paths.ANCHOR, "-t", DIRECT_TABLE, "-T", "show", check=False).stdout
+        out = self._pf("-a", paths.ANCHOR, "-t", DIRECT_TABLE, "-T", "show").stdout
         return sorted(line.strip() for line in (out or "").splitlines() if line.strip())
 
     def direct_table_add(self, address):
@@ -351,7 +351,7 @@ class PF:
         if token and token_in_references(token, self.references()):
             self._pf("-X", token, check=False)
 
-    def integrity(self, expected_fp, direct=False, direct_block=None):
+    def integrity(self, expected_fp, direct=False, direct_block=None, isolate=None, addresses=None):
         """direct_block: in direct mode the table contents must match too (pfctl -sr does not
         print table contents, so the fingerprint alone would miss a flushed table)."""
         out = {"pf_enabled": False, "main_anchor_ref": False, "rules_match": False,
@@ -361,11 +361,19 @@ class PF:
             out["main_anchor_ref"] = bool(MAIN_ANCHOR_RE.search(self.main_rules()))
             rules = self.anchor_rules()
             out["rule_count"] = len(normalize_rules(rules).splitlines())
-            out["rules_match"] = bool(expected_fp) and fingerprint(rules) == expected_fp \
-                and MARKER[bool(direct)] in rules
+            labels = set(re.findall(r'label "([^"]+)"', rules))
+            out["mode_match"] = (MARKER[bool(direct)] in labels and MARKER[not direct] not in labels
+                                 and (isolate is None or ("ng_claude" in labels) == isolate))
+            out["rules_match"] = bool(expected_fp and fingerprint(rules) == expected_fp and out["mode_match"])
             if direct and direct_block is not None and out["rules_match"]:
                 out["rules_match"] = self.direct_table() == sorted(set(direct_block))
+            if isolate:
+                out["table_match"] = False
+                if out["rules_match"]:
+                    actual = set(self.table_addresses())
+                    out["table_match"] = bool(addresses and actual == set(addresses))
         except PFError as exc:
             out["read_error"] = str(exc)
-        out["complete"] = bool(out["pf_enabled"] and out["main_anchor_ref"] and out["rules_match"])
+        out["complete"] = bool(not out["read_error"] and out["pf_enabled"] and out["main_anchor_ref"]
+                               and out["rules_match"] and out.get("table_match", True))
         return out

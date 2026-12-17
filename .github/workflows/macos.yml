@@ -73,6 +73,11 @@ jobs:
           xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
             -o /tmp/NetGuard macos/app/NetGuardApp.swift -framework AppKit -framework SwiftUI
           plutil -lint macos/app/Info.plist macos/launchd/*.plist
+      - name: Test status decoding and verification expiry
+        run: |
+          xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_UI_TESTS -target "$(uname -m)-apple-macos13.0" \
+            -o /tmp/NetGuardStatusTests macos/app/NetGuardApp.swift macos/tests/StatusTests.swift -framework AppKit -framework SwiftUI
+          /tmp/NetGuardStatusTests
 
   integration:
     name: Real pf integration (disposable VM)
@@ -82,6 +87,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install, probe, rollback, boot re-apply, recover, uninstall
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: sudo -E bash macos/ci/integration.sh
       - name: NetGuard logs on failure
         if: failure()

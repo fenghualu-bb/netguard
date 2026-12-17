@@ -27,7 +27,14 @@ fi
 
 echo "3/4 记录：断网保护已关闭、Claude 隔离与锁定已解除……"
 if [ -d "$ROOT" ]; then
-    (umask 022; cat > "$ROOT/state.json" <<'EOF'
+    # Replace even a corrupt guard export. Preserve an explicit guard-off setting.
+    enabled=$(/usr/bin/plutil -extract guard.enabled raw -expect bool -o - "$ROOT/state.json" 2>/dev/null) ||
+        enabled=$(/usr/bin/plutil -extract enabled raw -expect bool -o - "$ROOT/guard.json" 2>/dev/null) || enabled=true
+    [ "$enabled" = false ] || enabled=true
+    (umask 022
+    printf '{"enabled": %s, "lockdown": false}\n' "$enabled" > "$ROOT/guard.json.recover" &&
+        /bin/mv -f "$ROOT/guard.json.recover" "$ROOT/guard.json" || exit 1
+    cat > "$ROOT/state.json.recover" <<'EOF'
 {
   "claude_block": false,
   "core_gid": null,
@@ -42,10 +49,9 @@ if [ -d "$ROOT" ]; then
   "rules_fp": null
 }
 EOF
-    )
-    if [ -f "$ROOT/guard.json" ]; then
-        /usr/bin/sed -i '' -e 's/"lockdown": true/"lockdown": false/' -e 's/"bad_streak": [0-9]*/"bad_streak": 0/' "$ROOT/guard.json"
-    fi
+    [ "$?" -eq 0 ] || exit 1
+    /bin/mv -f "$ROOT/state.json.recover" "$ROOT/state.json"
+    ) || { echo "急救状态写入失败，保持后台停止，请检查磁盘空间和权限。"; exit 1; }
     printf '{"ts": %s, "source": "NetGuard", "type": "recover", "severity": "低", "summary": "执行了紧急恢复（脚本）：已移除 NetGuard 的 pf 规则并关闭断网保护", "reasons": [], "detail": null}\n' \
         "$(/bin/date +%s)" >> "$ROOT/events.jsonl" 2>/dev/null
     echo "$(/bin/date '+%Y-%m-%d %H:%M:%S') [recover] 紧急恢复（脚本）" >> "$ROOT/netguard.log" 2>/dev/null

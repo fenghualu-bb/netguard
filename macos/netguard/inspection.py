@@ -1,0 +1,194 @@
+"""Read-only collection of guard evidence. Never loads rules, saves state or ends a process."""
+import hashlib
+import json
+
+from . import config, events, pfrules, policy
+
+
+class Inspector:
+    def __init__(self, cfg, probes, pf, clock):
+        self.cfg, self.probes, self.pf, self.clock = cfg, probes, pf, clock
+
+    def identity(self, cores=None, profile=None):
+        """Detect a replaced process or changed proxy profile even on the same utun."""
+        if cores is None:
+            cores = self.probes.find_core()
+            profile = self.probes.proxy_config(cores)
+        keys = ("pid", "start", "uid", "gid", "path", "comm", "privileged", "proxy_client")
+        rows = [[core.get(k) for k in keys] for core in cores]
+        context = [rows, {k: profile.get(k) for k in ("client", "mode", "mtime", "ports", "ambiguous")}]
+        return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def because(why):
+        return "（%s）" % why if why else ""
+
+    def observe(self, state, integ=None, require=False):
+        f = []
+        obs = {"checked_at": int(self.clock())}
+        cfg = self.cfg
+        wl = cfg["whitelist"]
+        if require and not wl:
+            f.append(events.finding("egress", "白名单为空，无法验证安全解除"))
+        elif state.get("killswitch") and not wl:
+            # Without a whitelist no exit can be judged, so the exit guard would silently stop.
+            f.append(events.finding("egress", "白名单为空，无法核对出口是否安全"))
+        tun = self.probes.tun_interface()
+        route = self.probes.route_interface()
+        proxy_up = bool(tun) and route == tun
+        obs.update(tun=tun, route=route, proxy_up=proxy_up, policy_key=policy.config_key(cfg))
+        before = self.identity() if require else None
+        direct_down = policy.direct_on(state) and not proxy_up
+        obs["proxy_down_direct"] = direct_down
+        if direct_down:
+            # Direct mode with the proxy off: the exit IS the real IP by the user's choice, so it
+            # is not probed (nothing to learn, and no request needs to go out with it). Claude is
+            # isolated until the proxy carries traffic again and every check below passes.
+            obs.update(egress=None, egress_ok=False, claude_egress=None, claude_egress_ok=False)
+            f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
+        else:
+            ip = self.probes.egress(cfg["check_url"])
+            ordinary = policy.check_ordinary(cfg)
+            obs["egress"] = ip
+            obs["egress_ok"] = config.ip_in_whitelist(ip, wl)
+            obs["egress_checked"] = ordinary
+            why = self.probes.why.get("egress") if not ip else None
+            obs["egress_why"] = why
+            # exit_check "claude": the ordinary exit is informational (other traffic may use
+            # nodes whose address changes); only claude.ai's exit decides.
+            if require and not ip:
+                f.append(events.finding("unverified", "普通出口未取得%s，保持锁定" % self.because(why)))
+            if ordinary and ip and wl and not obs["egress_ok"]:
+                f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
+            isolated = bool(state.get("claude_block"))
+            if isolated and not state.get("killswitch"):
+                cip, cwhy = None, "锁定期间断网保护未开启，暂停 Claude 出口核验"
+            elif not tun or route != tun or self.probes.route_interface() != tun:
+                cip, cwhy = None, "未确认公网路由经过 TUN，暂停 Claude 出口核验"
+            else:
+                cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=isolated)
+                cwhy = self.probes.why.get("claude") if not cip else None
+            obs["claude_egress"] = cip
+            obs["claude_egress_ok"] = config.ip_in_whitelist(cip, wl)
+            obs["claude_egress_why"] = cwhy
+            if require and not cip:
+                f.append(events.finding("unverified", "claude.ai 出口未取得%s，保持锁定" % self.because(cwhy)))
+            if cip and wl and not obs["claude_egress_ok"]:
+                f.append(events.finding("egress_claude", "claude.ai 出口 %s 不在白名单" % cip))
+        cores = self.probes.find_core()
+        fl = self.probes.proxy_config(cores)
+        obs["identity"] = self.identity(cores, fl)
+        if require and before != obs["identity"]:
+            f.append(events.finding("core", "核验期间代理内核或配置发生变化"))
+        client = fl.get("client") or "代理"
+        privileged = [core for core in cores if core["privileged"]]
+        core = next(iter(privileged or cores), {})
+        obs["core"] = {"running": bool(cores), "privileged": bool(privileged) and not fl.get("ambiguous", False),
+                       "uid": core.get("uid"), "gid": core.get("gid"), "client": fl.get("client")}
+        version = self.probes.flclash_version() if client == "FlClash" else None
+        obs["flclash_version"] = version
+        obs["core"]["renamed"] = any(c.get("renamed") for c in cores)
+        # A FlClash update replaces the setuid core, so its TUN authorization is lost.
+        reauth = bool(version and state.get("flclash_authorized_version")
+                      and version != state.get("flclash_authorized_version"))
+        obs["flclash_reauth"] = reauth and not obs["core"]["privileged"]
+        if fl.get("ambiguous"):
+            f.append(events.finding("core", "同时检测到 FlClash 和 Clash Verge，无法确认当前代理"))
+        elif not cores:
+            f.append(events.finding("core", "未检测到受支持的代理内核（FlClash 或 Clash Verge）"))
+        elif not obs["core"]["privileged"]:
+            f.append(events.finding("core", "%s 内核未获授权（TUN 未开启），断网保护会拦住它的流量" % client + (
+                "。FlClash 刚从 %s 更新到 %s，请在 FlClash 里重新开启 TUN 并按提示输入密码授权内核"
+                % (state.get("flclash_authorized_version"), version) if reauth else "")))
+        elif state.get("killswitch") and {c["gid"] for c in privileged} != {state.get("core_gid")}:
+            f.append(events.finding("core", "代理内核身份与当前断网规则不一致，保持锁定"))
+        if direct_down:
+            pass  # reported once as proxy_down above
+        elif not tun:
+            others = self.probes.other_tunnels()
+            obs["other_tunnels"] = ["%s %s" % t for t in others]
+            f.append(events.finding("tun", "TUN 虚拟网卡未连接" + (
+                "（发现 %s 不在配置的 %s 内：FlClash 可能改了 TUN 地址，请核对 FlClash 的 TUN 设置或 config.json 的 tun_v4）"
+                % ("、".join("%s %s" % t for t in others[:3]), cfg["tun_v4"]) if others else "")))
+        elif route != tun:
+            f.append(events.finding("tun", "TUN 已连接，但公网流量没有经过它（路由指向 %s）" % route))
+        obs["flclash_ui"] = self.probes.flclash_ui() if client == "FlClash" else bool(cores) and not fl.get("ambiguous")
+        obs["flclash"] = fl
+        obs["mode_unknown"] = bool(cfg["require_global_mode"] and fl.get("mode") != "global")
+        if cfg["require_global_mode"] and fl.get("mode") in ("rule", "direct") and not direct_down:
+            f.append(events.finding("mode", "%s 是%s模式，不是全局模式" % (
+                client, {"rule": "规则", "direct": "直连"}[fl["mode"]])))
+        elif (cfg["require_global_mode"] and fl.get("mode") != "global" and not direct_down
+              and (require or client == "Clash Verge")):
+            f.append(events.finding("mode", "无法从 %s 正在运行的内核确认全局模式" % client))
+        moved = (state.get("direct_check") or {}).get("moved") if policy.direct_on(state) else None
+        if moved:
+            f.append(events.finding("anthropic_moved", "Claude 主站解析到 Anthropic 网段以外的地址：%s"
+                                    % "、".join(moved)[:160]))
+        if state.get("killswitch") and integ is not None:
+            obs["integrity"] = integ
+            if not integ.get("complete"):
+                f.append(events.finding("killswitch", "断网保护规则不完整" + (
+                    "（pf 主规则集缺少 com.apple/* 锚点，可能开启了“互联网共享”）"
+                    if integ.get("pf_enabled") and not integ.get("main_anchor_ref") else "")))
+            if integ.get("token_live") is not True:
+                f.append(events.finding("killswitch", "无法确认断网保护的 pf 启用引用有效"))
+            if integ.get("complete"):
+                permits = self.foreign_permits(direct=bool(state.get("direct")), tunnel=tun)
+                obs["foreign_permits"] = ["%s：%s" % p for p in permits]
+                if permits:
+                    f.append(events.finding("pf_bypass", "其他防火墙规则可能绕过断网保护（共 %d 条，第一条在 %s：%s）"
+                                            % (len(permits), permits[0][0], permits[0][1][:120])))
+        if cfg["require_claudeguard"]:
+            cg = self.probes.claudeguard(obs.get("egress"))
+            obs["claudeguard"] = cg
+            if not cg["installed"] or not cg["fresh"]:
+                f.append(events.finding("guard_daemon", "ClaudeGuard 未运行或状态过期"))
+            else:
+                if cg.get("mode") not in (None, "vpn"):
+                    f.append(events.finding("guard_mode", "ClaudeGuard 处于%s模式，请切回 VPN 模式" % (
+                        "代理" if cg.get("mode") == "proxy" else str(cg.get("mode"))[:20])))
+                if cg.get("protection_enabled") is False:
+                    f.append(events.finding("guard_off", "ClaudeGuard 的保护被关闭"))
+                elif cg.get("protection_enabled") is not True:
+                    f.append(events.finding("guard_off", "无法确认 ClaudeGuard 的保护已开启"))
+                if cg.get("error"):
+                    f.append(events.finding("guard_helper", "ClaudeGuard 执行出错：%s" % str(cg["error"])[:120]))
+                if require and cg.get("observed_exit_allowed") is False:
+                    f.append(events.finding("guard_egress", "ClaudeGuard 测到的出口 %s 不在其白名单，保持锁定" % cg["ip"]))
+                elif require and cg.get("ordinary_exit_allowed") is False:
+                    f.append(events.finding("guard_egress", "普通出口 %s 尚未加入 ClaudeGuard 白名单，保持锁定" % obs["egress"]))
+                elif require and (cg.get("network_blocked") is True or cg.get("network_ok") is False):
+                    f.append(events.finding("guard_egress", "ClaudeGuard 的网络助手仍在拦截或未确认放行，保持锁定"))
+                elif require and cg.get("state") != "allowed":
+                    f.append(events.finding("guard_egress", "ClaudeGuard 尚未放行 Claude（出口状态：%s），保持锁定"
+                                            % {"offline": "未验证", "blocked": "已拦截"}.get(cg.get("state"), "未知")))
+            if cg["installed"]:
+                if cg.get("helper_loaded") is not True:
+                    f.append(events.finding("guard_helper", "无法确认 ClaudeGuard 的 root 网络助手（com.claudeguard.helper）在运行"))
+                broken = []
+                if cg.get("cli_hooked") is False:
+                    loose = [l["path"] for l in cg.get("cli_links") or [] if not l["guarded"]]
+                    broken.append("claude 命令没有经过 ClaudeGuard" + ("（%s）" % "、".join(loose) if loose else "（缺少钩子）"))
+                if cg.get("cli_path_ok") is False:
+                    hint = ("" if cg.get("cg_patch") == "patched" else
+                            "（ClaudeGuard 61b61e1 不识别新版原生安装，运行 /Library/NetGuard/bin/claudeguard-patch 修复）")
+                    broken.append("Claude Code 已安装（%s），但 ClaudeGuard 记录的路径已失效%s"
+                                  % ("、".join(cg.get("cli_installed") or [])[:160], hint))
+                if cg.get("app_path_ok") is False:
+                    broken.append("Claude 桌面版已安装（%s），但 ClaudeGuard 记录的是 %s"
+                                  % ("、".join(cg.get("app_installed") or []), cg.get("app_path")))
+                if broken:
+                    f.append(events.finding("claude_path", "；".join(broken)))
+        if tun and not direct_down and (self.probes.tun_interface(), self.probes.route_interface()) != (tun, route):
+            obs["path_changed"] = True
+            f.append(events.finding("tun", "核验期间 TUN 或路由发生变化，保持锁定"))
+        if len(cores) > 1 and not fl.get("ambiguous"):
+            f.append(events.finding("core", "未确认唯一运行的代理内核"))
+        return f, obs
+
+    def foreign_permits(self, direct=False, tunnel=None):
+        try:
+            return self.pf.foreign_permits(direct=direct, tunnel=tunnel)
+        except pfrules.PFError:
+            return [("pf", "无法读取其他防火墙规则，需重新核验")]
