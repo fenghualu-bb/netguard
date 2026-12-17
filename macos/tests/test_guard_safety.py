@@ -410,6 +410,27 @@ class GuardSafety(unittest.TestCase):
 
 
 class EnableBothTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "flock checks use macOS semantics")
+    def test_interrupted_enable_holds_lock_until_exit_then_watch_removes_rules(self):
+        from fakes import make_service
+        s, pf, *_ = make_service(self)
+
+        def interrupt(*args, **kwargs):
+            self.assertTrue(pf.anchor_text and pf.tokens)
+            self.assertFalse(s.read_state()["pending"]["prev"]["killswitch"])
+            with self.assertRaises(util.CommandError), util.StateLock(timeout=0):
+                self.fail("concurrent writer entered an enable transaction")
+            raise SystemExit(73)
+
+        s.post_check = interrupt
+        with self.assertRaises(SystemExit):
+            s.enable(out=quiet)
+        s.tick()
+        self.assertIsNone(s.read_state()["pending"])
+        self.assertFalse(s.read_state()["killswitch"])
+        self.assertFalse(pf.anchor_text)
+        self.assertFalse(pf.tokens)
+
     def test_preflight_checks_claude_even_if_ordinary_is_good(self):
         from fakes import make_service
         s, pf, r, *_ = make_service(self)

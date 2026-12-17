@@ -13,6 +13,7 @@ from .launch_gate import check, Refused
 LOCAL = "127.0.0.1"
 LIMIT = 8192
 DOMAINS = frozenset(claude.DOMAINS)
+LIVE_TTL = 5
 
 
 def owner(table, local, foreign):
@@ -103,6 +104,7 @@ class Relay:
         self.stop = threading.Event()
         self.slots = threading.BoundedSemaphore(16)
         self.client = None
+        self.live_until = 0
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self.listener.bind((LOCAL, 0))
@@ -113,9 +115,28 @@ class Relay:
             self.listener.close()
             raise
 
+    def renew(self):
+        self.gate.refresh()
+        if not self.live_until or self.live():
+            self.live_until = time.monotonic() + LIVE_TTL
+
+    def monitor(self):
+        """Route and process probes may block. Never delay the main grant watchdog for them."""
+        try:
+            while not self.stop.wait(2):
+                self.renew()
+        except Exception:
+            self.stop.set()
+
+    def live(self):
+        if time.monotonic() >= self.live_until:
+            self.stop.set()
+        return not self.stop.is_set()
+
     def run(self, pid):
         self.client = pid
-        while not self.stop.is_set():
+        threading.Thread(target=self.monitor, daemon=True).start()
+        while self.live():
             try:
                 conn, _ = self.listener.accept()
             except socket.timeout:
@@ -134,18 +155,18 @@ class Relay:
                 conn.settimeout(5)
                 confirm_peer(conn, self.client)
                 name = target(header(conn))
-                if self.stop.is_set():
+                if not self.live():
                     return
                 with connect(self.gate, name) as upstream:
                     self.gate.verify()
-                    if self.stop.is_set():
+                    if not self.live():
                         return
                     conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    while not self.stop.is_set():
+                    while self.live():
                         ready, _, _ = select.select([conn, upstream], [], [], 0.2)
                         for src in ready:
                             chunk = src.recv(65536)
-                            if not chunk or self.stop.is_set():
+                            if not chunk or not self.live():
                                 return
                             (upstream if src is conn else conn).sendall(chunk)
         except (OSError, Refused):

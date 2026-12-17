@@ -53,6 +53,17 @@ def verify_relay(case, tmp, client_env, arguments):
         errors = []
         cut = threading.Event()
         dropped = []
+        probe_stalled = threading.Event()
+        resume = threading.Event()
+        original_route = probes.route_interface
+
+        def delayed_route():
+            if "post" in observed:
+                probe_stalled.set()
+                resume.wait(8)
+            return original_route()
+
+        probes.route_interface = delayed_route
 
         def endpoint():
             try:
@@ -90,6 +101,8 @@ def verify_relay(case, tmp, client_env, arguments):
                                                     b"Connection: close\r\n\r\n")
                                 continue
                             observed.append("post")
+                            case.assertTrue(probe_stalled.wait(6))
+                            probes.route_interface = original_route
                             # Keep the request open and the UI green while the durable grant is revoked.
                             probes.claude_ip = "192.0.2.87"
                             started = time.monotonic()
@@ -131,16 +144,19 @@ def verify_relay(case, tmp, client_env, arguments):
                     launcher.supervise(gate, binary, arguments())
             worker.join(timeout=6)
         finally:
+            resume.set()
             timer.cancel()
             print("Local mock stages:", observed, "errors:", errors, flush=True)
         case.assertEqual(observed[:3], ["connect", "tls", "trace"])
         case.assertEqual(observed[-3:], ["connect", "tls", "post"])
         case.assertTrue(cut.is_set() and not worker.is_alive() and not errors)
-        case.assertLess(dropped[0], 4)
+        case.assertTrue(probe_stalled.is_set())
+        case.assertLess(dropped[0], 2)
         with case.assertRaises(Refused):
             gate.verify()
         print("PASS native Claude Code sent a TLS POST to a local mock through the restricted relay")
-        print("PASS active tunnel closed in %.3fs on fixture lockdown, stale green UI refused" % dropped[0])
+        print("PASS active tunnel closed in %.3fs on fixture lockdown despite stalled route probe" % dropped[0])
+        print("PASS stale green UI could not reauthorize a locked session")
 
 
 def transport_controls(case, port):

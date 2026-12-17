@@ -3,6 +3,7 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 
 from . import config, control, policy, probes, state, util
@@ -58,6 +59,7 @@ def port_for(probe, profile):
 class Gate:
     def __init__(self, code, *, root=control.ROOT, owner=0, clock=time.time, factory=probes.Probes):
         self.root, self.owner, self.clock, self.code = root, owner, clock, code
+        self.lock = threading.Lock()
         self.binding = None
         self.port = None
         self.last_verified = 0
@@ -74,6 +76,10 @@ class Gate:
         self.refresh()
 
     def verify(self):
+        with self.lock:
+            return self._verify()
+
+    def _verify(self):
         """Read status before state. A newer restrictive commit wins over a green display."""
         status, _ = read(self.root, "status.json", self.owner)
         snapshot, _ = read(self.root, "state.json", self.owner)
@@ -86,7 +92,10 @@ class Gate:
         check(isinstance(grant, dict) and "guard" in snapshot and "pending" in snapshot,
               "后台未授权新连接，可能已锁定或正在切换。")
         current, guard = state.decode(snapshot)
-        stamp_now = stamp((self.root / "config.json").lstat())
+        info = (self.root / "config.json").lstat()
+        check(stat.S_ISREG(info.st_mode) and info.st_uid == self.owner and not info.st_mode & 0o022,
+              "保护配置权限已变化。")
+        stamp_now = stamp(info)
         obs = guard["observations"]
         verified = guard["last_verified"]
         check(stamp_now == self.stamp and grant == policy.flow_grant(current, guard, self.cfg, self.stamp, now)

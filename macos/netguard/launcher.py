@@ -5,7 +5,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 
 from . import claude, control, tunnel, util
 from .launch_gate import Gate, Refused, check
@@ -63,21 +62,16 @@ def supervise(gate, path, args):
     child = None
     previous = signal.getsignal(signal.SIGINT)
     try:
-        gate.refresh()
+        relay.renew()
         command = sandbox(relay.port) + [str(path)] + list(args)
         # Only the foreground CLI handles terminal interrupts. exec resets the caught handler.
         signal.signal(signal.SIGINT, lambda *_: None)
         child = subprocess.Popen(command, env=environment(relay.port, os.environ), close_fds=True)
         worker = threading.Thread(target=relay.run, args=(child.pid,), daemon=True)
         worker.start()
-        next_live = time.monotonic() + 2
         while child.poll() is None:
-            check(worker.is_alive() and not relay.stop.is_set(), "本次受限连接已关闭。")
-            if time.monotonic() >= next_live:
-                gate.refresh()
-                next_live = time.monotonic() + 2
-            else:
-                gate.verify()
+            check(worker.is_alive() and relay.live(), "本次受限连接已关闭。代理或路由核验未通过。")
+            gate.verify()
             try:
                 child.wait(timeout=0.25)
             except subprocess.TimeoutExpired:

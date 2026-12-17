@@ -210,6 +210,30 @@ class LaunchGate(unittest.TestCase):
 
 
 class RelayTests(unittest.TestCase):
+    def test_stalled_live_probe_expires_even_if_grant_remains_fresh(self):
+        with mock.patch.object(tunnel.socket, "socket"), mock.patch.object(tunnel.time, "monotonic") as clock:
+            relay = tunnel.Relay(mock.Mock())
+            clock.return_value = 101
+            relay.renew()
+            clock.return_value = 105
+            self.assertTrue(relay.live())
+            clock.return_value = 106
+            relay.renew()  # reply arrived too late
+            self.assertFalse(relay.live())
+            relay.renew()
+            self.assertFalse(relay.live())
+            relay.close()
+
+    def test_late_probe_error_cannot_reopen_the_tunnel(self):
+        with mock.patch.object(tunnel.socket, "socket"):
+            relay = tunnel.Relay(mock.Mock())
+            relay.renew()
+            relay.gate.refresh.side_effect = Refused("changed")
+            with mock.patch.object(relay.stop, "wait", return_value=False):
+                relay.monitor()
+            self.assertFalse(relay.live())
+            relay.close()
+
     def test_exact_tcp_peer_across_os_versions(self):
         for name, value in (("process:pid", "core:345"), ("pid", "345")):
             header = "Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat " + name

@@ -299,36 +299,55 @@ check "矩阵清理后网络可用" net_ok
 
 # ------------------------------------------------------------------------------
 section "4. enable 中途死掉：后台自动回滚"
+# Exercise the real enable transaction, including its StateLock. Hand-writing a
+# pending change without the lock races the daemon's own state commit. Only the
+# preflight inputs are fixtures. Crash after the real rules have been read back.
 py "
-from netguard import service, util
+import os
+from netguard import service
 s = service.Service()
-st = s.read_state()
-st.update({'pending': {'deadline': s.clock() + 120, 'prev': {'killswitch': False, 'core_gid': None}},
-           'killswitch': True, 'core_gid': $GID})
-s.write_state(st)
-st['rules_fp'] = s.apply_rules($GID)
-s.write_state(st)
-print('已模拟：规则已加载、pending 未完成、enable 进程已退出')"
-check "模拟后规则在位" anchor_loaded
-for _ in $(seq 1 30); do anchor_empty && ! state_has '"killswitch": true' && break; sleep 1; done
+assert not s.read_state()['killswitch'] and not s.read_state()['pending']
+s.preflight = lambda: ($GID, 'utun99', s.inspector().identity(), s.read_state()['claude_block'])
+s.probes.tun_interface = s.probes.route_interface = lambda: 'utun99'
+s.probes.tun_addresses = lambda domains: []
+def interrupt(*args, **kwargs):
+    st = s.read_state()
+    assert st['killswitch'] and st['pending']['prev']['killswitch'] is False
+    assert 'ng_block_all' in s.pf.anchor_rules() and s.token_live()
+    print('已确认开启事务尚未提交，规则和引用已在位，现在中断进程', flush=True)
+    os._exit(73)
+s.post_check = interrupt
+s.enable()
+"; rc=$?
+check "真实开启事务在规则加载、核验引用后中断" [ "$rc" -eq 73 ]
+for _ in $(seq 1 30); do
+    anchor_empty && ! state_has '"killswitch": true' && grep -q '"type": "rollback"' "$ROOT/events.jsonl" && break
+    sleep 1
+done
 check "后台已回滚：规则为空" anchor_empty
 check "后台已回滚：killswitch=false" bash -c "! grep -q '\"killswitch\": true' $ROOT/state.json"
 check "后台已回滚：token 已释放" test ! -s "$ROOT/pf-token"
+check "后台已回滚：待处理事务已清除且没有放行授权" py "
+import json
+st = json.load(open('$ROOT/state.json'))
+assert st['pending'] is None and st['killswitch'] is False and st['flow_grant'] is None"
 check "保护记录有 rollback" grep -q '"type": "rollback"' "$ROOT/events.jsonl"
 check "回滚后网络可用" net_ok
 
 # ------------------------------------------------------------------------------
 section "5. 重启后在 Python 之前重新加载规则（netguard-boot）"
-py "
-from netguard import service
+check "模拟重启后规则为空" py "
+from netguard import service, util
 s = service.Service()
-st = s.read_state()
-st.update({'killswitch': True, 'core_gid': $GID, 'pending': None})
-st['rules_fp'] = s.apply_rules($GID)
-s.write_state(st)
-s.pf.flush(); s.pf.release_token(s.read_token())
-print('已模拟重启：pf 里的规则和引用都没了，anchor.rules 与 state 保留')"
-check "模拟重启后规则为空" anchor_empty
+with util.StateLock():
+    st = s.read_state()
+    st.update({'killswitch': True, 'core_gid': $GID, 'pending': None})
+    st['rules_fp'] = s.apply_rules($GID, st)
+    s.write_state(st)
+    s.pf.flush()
+    s.pf.release_token(s.read_token())
+    assert not s.pf.anchor_rules().strip() and not s.token_live()
+    print('已模拟重启，内核中的规则和引用已清除，磁盘状态保留')"
 launchctl kickstart -k system/com.netguard.daemon
 for _ in $(seq 1 15); do anchor_loaded && break; sleep 1; done
 check "后台启动后规则已恢复" anchor_loaded
