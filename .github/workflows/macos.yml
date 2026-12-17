@@ -83,7 +83,15 @@ jobs:
       - name: Build optional content filter and test flow decisions offline
         run: bash macos/ci/test-extension.sh
 
-      # Reuse the non-privileged build VM before the separate real-pf job.
+  cli-peer:
+    name: Native Claude Code and process sandbox (no system extension)
+    # Keep the signed CLI comparison independent of the Apple Silicon pf VM.
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Verify signed CLI and exercise receiver-side decisions against loopback
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
