@@ -181,16 +181,34 @@ class HostTableTests(unittest.TestCase):
         self.assertTrue(g["lockdown"])
         self.assertIn("anthropic_moved", g["reason_codes"])
 
-    def test_proxy_off_resolves_with_the_system_resolver(self):
+    def test_proxy_off_never_resolves_vendor_hosts_and_keeps_all_denies(self):
         svc, pf, pr, clock, kills, notes = enabled(self)
         svc.tick()
+        before = list(pr.resolve_public_calls)
+        cached = list(pf.direct)
         pr.tun = None
-        pr.public_answers = {"assets.claude.ai": ["34.120.108.99"]}  # a CDN answering by location
+        pr.public_answers = {"assets.claude.ai": ["198.51.100.99"]}
         svc.tick()
-        clock.advance(10)
+        clock.advance(service.DIRECT_REFRESH + 1)
         svc.tick()
-        self.assertEqual(pr.resolve_public_calls[-1], "system")
-        self.assertIn("34.120.108.99", pf.direct)
+        self.assertEqual(pr.resolve_public_calls, before)
+        self.assertEqual(pf.direct, cached)
+        self.assertTrue(svc.read_guard()["lockdown"])
+        pr.tun = "utun5"
+        svc.tick()
+        svc.tick()
+        self.assertEqual(pr.resolve_public_calls, before + ["doh"])
+        self.assertIn("198.51.100.99", pf.direct)
+        self.assertTrue(set(cached).issubset(pf.direct))
+
+    def test_return_before_refresh_deadline_rechecks_through_proxy(self):
+        svc, pf, pr, clock, *_ = enabled(self)
+        pr.tun = None
+        svc.tick()
+        pr.tun = "utun5"
+        clock.advance(5)
+        svc.tick()
+        self.assertEqual(pr.resolve_public_calls, ["doh", "doh"])
 
     def test_table_is_emptied_although_a_reload_keeps_contents(self):
         svc, pf, pr, clock, kills, notes = enabled(self)

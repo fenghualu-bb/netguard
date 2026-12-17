@@ -134,7 +134,12 @@ class Service:
                 util.log("直连模式拦截表加载失败：%s" % exc, "direct")
         elif result:
             self.write_state(state)
-        via = "doh" if obs.get("proxy_up") else "system"
+        # A dropped tunnel must not cause an inventory of Claude names to be sent
+        # to the local resolver. Keep every cached deny entry while offline.
+        if not obs.get("proxy_up") or not obs.get("claude_egress_ok"):
+            self._direct["via"] = "paused"
+            return
+        via = "doh"
         check = state.get("direct_check") or {}
         last = max(float(check.get("at") or 0), float(self._direct["at"]))
         last_via = self._direct["via"] or check.get("via")
@@ -883,7 +888,18 @@ class Service:
         if self.checks_ordinary_exit():
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
         else:
-            ip, label = self.probes.egress(self.cfg["claude_check_url"], max_time=2), "claude.ai 出口"
+            ip, label = self.probes.claude_egress(self.cfg["claude_check_url"], max_time=2), "claude.ai 出口"
+            if not ip and state["killswitch"]:
+                # Confirm a missing result once, without letting the previous 30s
+                # lease mask a sustained upstream outage behind a live TUN.
+                if self.probes.tun_interface() == tun == self.probes.route_interface():
+                    ip = self.probes.claude_egress(self.cfg["claude_check_url"], max_time=2)
+                if not ip:
+                    down = self.direct_on(state) and (self.probes.tun_interface() != tun or
+                                                      self.probes.route_interface() != tun)
+                    self._fast_finding = events.finding("proxy_down" if down else "unverified",
+                                                        "快速核验未能确认 Claude 出口，保持隔离")
+                    return True
         if ip and not config.ip_in_whitelist(ip, wl):
             key = "egress" if self.checks_ordinary_exit() else "egress_claude"
             self._fast_finding = events.finding(key, "快速核验发现%s %s 不在白名单" % (label, ip))

@@ -170,7 +170,10 @@ class ParserTests(unittest.TestCase):
             seen.append(args)
             return subprocess.CompletedProcess(args, 0, answers[args[-2]], "")
 
-        got = probes.Probes(cfg, runner=runner).tun_addresses(["claude.ai"])
+        probe = probes.Probes(cfg, runner=runner)
+        probe.interfaces = lambda: {"utun5": {"inet": ["198.18.0.1"], "flags": {"UP"}}}
+        probe.route_interface = lambda *_: "utun5"
+        got = probe.tun_addresses(["claude.ai"])
         self.assertEqual(got, ["198.18.0.58", "fdfe:dcba:9876::3a"])
         self.assertTrue(all(a[0] == paths.DIG and a[1] == "@1.1.1.1" for a in seen))
 

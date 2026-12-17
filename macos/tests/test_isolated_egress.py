@@ -49,10 +49,34 @@ class IsolatedProbeTests(unittest.TestCase):
         self.assertNotIn('--insecure', curl)
 
     def test_unisolated_egress_still_uses_direct_tun_probe(self):
+        self.probe.tun_interface = lambda: 'utun3'
+        self.probe.route_interface = lambda *args: 'utun3'
+        self.probe.tun_addresses = mock.Mock(return_value=['198.18.0.9'])
         self.assertEqual(self.probe.claude_egress('https://claude.ai/cdn-cgi/trace'), '203.0.113.10')
+        self.probe.tun_addresses.assert_called_once_with(['claude.ai'], ipv4_only=True, interface='utun3')
+        self.assertIn('claude.ai:443:198.18.0.9', self.calls[0])
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn('--socks5-hostname', self.calls[0])
         self.assertEqual(self.calls[0][self.calls[0].index('--noproxy') + 1], '*')
+
+    def test_no_system_fallback_for_missing_or_ambiguous_tun_answer(self):
+        self.probe.tun_interface = lambda: 'utun3'
+        self.probe.route_interface = lambda *args: 'utun3'
+        for answers in ([], ['198.18.0.9', '198.18.0.10']):
+            self.probe.tun_addresses = mock.Mock(return_value=answers)
+            self.assertIsNone(self.probe.claude_egress('https://claude.ai/'))
+        self.assertEqual(self.probe.resolve_public(['claude.ai'], via='system'), {'claude.ai': []})
+        self.assertFalse(self.calls)
+
+    def test_bound_query_requires_an_interface_and_route(self):
+        self.probe.interfaces = lambda: {'utun3': {'inet': ['198.18.0.1']}}
+        self.probe.route_interface = lambda *_: 'en0'
+        self.assertEqual(self.probe.tun_addresses(['claude.ai'], interface='utun3'), [])
+        self.assertFalse(self.calls)
+        self.probe.route_interface = lambda *_: 'utun3'
+        self.probe.runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '198.18.0.7', ''))
+        self.assertEqual(self.probe.tun_addresses(['claude.ai'], interface='utun3', ipv4_only=True), ['198.18.0.7'])
+        self.assertIn('198.18.0.1', self.probe.runner.call_args.args[0])
 
     def test_untrusted_or_ambiguous_listener_never_gets_a_request(self):
         for owner in ('', 'p60\nu501\n', 'p50\nu501\n', 'p50\n',

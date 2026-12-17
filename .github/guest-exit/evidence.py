@@ -36,6 +36,7 @@ class Evidence:
         self.direct_control = self.tun_app = self.physical_app = 0
         self.dns = self.daemon_dns = self.dns_control = 0
         self.unknown = 0
+        self.loopback = self.tun_control = 0
 
     def observe(self, line):
         if not OUT.search(line):
@@ -43,13 +44,17 @@ class Evidence:
         physical = PHYSICAL.search(line)
         if physical and re.search(r'\bproc(?:ess)?\s+curl\b', line) and '.443:' in line:
             self.direct_control += 1
+        if TUN.search(line) and re.search(r'\bproc(?:ess)?\s+curl\b', line) and '.443:' in line:
+            self.tun_control += 1
         if APP.search(line):
             if physical:
                 self.physical_app += 1
                 self.counts[self.phase, 'app', category(line, self.networks)] += 1
             elif TUN.search(line):
                 self.tun_app += 1
-            elif 'lo0' not in line:
+            elif re.search(r'\blo0\b', line):
+                self.loopback += 1
+            else:
                 self.unknown += 1
         if physical and '.53:' in line:
             if 'www.apple.com.' in line:
@@ -65,12 +70,14 @@ class Evidence:
     def report(self):
         for key, count in sorted(self.counts.items()):
             print('OBS physical', *key, count, flush=True)
+        print('OBS desktop_loopback=%d tun_https_control=%d' % (self.loopback, self.tun_control), flush=True)
         print('OBS packets control=%d desktop_tun=%d desktop_physical=%d unknown=%d '
               'dns_control=%d vendor_dns=%d dig_vendor_dns=%d' %
               (self.direct_control, self.tun_app, self.physical_app, self.unknown,
                self.dns_control, self.dns, self.daemon_dns), flush=True)
         return self.valid()
 
-    def valid(self):
-        return self.direct_control and self.tun_app and self.dns_control and not (
+    def valid(self, explicit=False):
+        traffic = self.loopback and self.tun_control if explicit else self.tun_app
+        return self.direct_control and traffic and self.dns_control and not (
             self.physical_app or self.unknown or self.dns)

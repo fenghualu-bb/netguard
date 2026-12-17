@@ -35,6 +35,16 @@ class PacketTests(unittest.TestCase):
     def test_loopback(self):
         self.e.observe('(lo0, proc Claude:103, out) IP 127.0.0.1.2345 > 127.0.0.1.1111: Flags [S]')
         self.assertTrue(self.valid())
+        self.assertFalse(self.e.valid(explicit=True))
+        self.e.observe('(utun2, proc curl:103, out) IP 198.18.0.1.321 > 198.18.0.4.443: Flags [S]')
+        self.assertTrue(self.e.valid(explicit=True))
+
+    def test_physical_app_dns_fails_both_modes(self):
+        self.e.loopback = self.e.tun_control = 1
+        self.e.observe('(en0, proc Claude Helper:103, out) IP 192.0.2.2.123 > 10.0.0.1.53: 1+ A? claude.ai.')
+        self.assertEqual(self.e.counts['baseline', 'app', 'local-v4-udp-53'], 1)
+        self.assertFalse(self.e.valid())
+        self.assertFalse(self.e.valid(explicit=True))
 
     def test_unknown_interface(self):
         self.e.observe('(other0, proc Claude:103, out) IP 192.0.2.2.123 > 192.0.2.3.443: UDP')

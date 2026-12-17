@@ -5,6 +5,10 @@ on:
     paths:
       - .github/guest-exit/**
       - .github/workflows/guest-exit.yml
+      - macos/netguard/**
+      - macos/ci/desktop.py
+      - macos/ci/test-desktop.sh
+      - macos/install.sh
 permissions:
   contents: read
   actions: read

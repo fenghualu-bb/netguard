@@ -201,7 +201,7 @@ def locked():
             state.get('guard', {}).get('lockdown') and state.get('flow_grant') is None)
 
 
-def desktop_flow(core):
+def desktop_flow(core, port):
     owners = {str(r['pid']) for r in d.desktop()}
     if not owners:
         return False
@@ -213,24 +213,32 @@ def desktop_flow(core):
         source = str(meta.get('sourcePort'))
         if not source.isdecimal() or not 0 < int(source) < 65536:
             continue
-        r = d.private_run(['/usr/sbin/lsof', '-nP', '-a', '-iTCP:' + source, '-sTCP:ESTABLISHED', '-Fpn'])
-        owner = ''
+        if meta.get('sourceIP') != d.LOOP:
+            continue
+        # The root-owned core and Desktop must own opposite ends of this exact TCP connection.
+        r = d.private_run(SUDO + ['/usr/sbin/lsof', '-nP', '-a', '-iTCP:' + source, '-sTCP:ESTABLISHED', '-Fpn'])
+        cores = PROBE.find_core()
+        d.require(len(cores) == 1 and cores[0]['privileged'], 'lost privileged FlClash')
+        owner, client, peer = '', False, False
         for line in r.stdout.decode('utf8', 'replace').splitlines():
             if line.startswith('p'):
                 owner = line[1:]
-            if owner in owners and line.startswith('n' + str(meta.get('sourceIP')) + ':' + source + '->') \
-                    and line.endswith(':443') and r.returncode == 0:
-                chains = row.get('chains') or []
-                d.require('guest' in chains and 'DIRECT' not in chains, 'Desktop unexpected upstream')
-                return True
+            if owner in owners and line == f'n{d.LOOP}:{source}->{d.LOOP}:{port}':
+                client = True
+            if owner == str(cores[0]['pid']) and line == f'n{d.LOOP}:{port}->{d.LOOP}:{source}':
+                peer = True
+        if client and peer and r.returncode == 0:
+            chains = row.get('chains') or []
+            d.require('guest' in chains and 'DIRECT' not in chains, 'Desktop unexpected upstream')
+            return True
     return False
 
 
-def launch(core, external):
+def launch(core, port, external):
     d.wait(lambda: protected(external), 40, 'protected state with current grant')
     checked(SUDO + [d.NG, 'verify'], 'full NetGuard verification')
     checked([d.NG, 'launch', 'desktop'], 'protected Desktop launch')
-    d.wait(lambda: desktop_flow(core), 35, 'Desktop socket in the authenticated proxy chain')
+    d.wait(lambda: desktop_flow(core, port), 35, 'Desktop socket in the authenticated proxy chain')
     d.require(protected(external), 'lost protected state during Desktop use')
     print('PASS verified launch and app-owned bidirectional Claude TLS flow on guest chain', flush=True)
 
@@ -267,8 +275,11 @@ def assert_isolation(start, seconds):
     d.require(rejected.returncode == 2 and '拒绝放行'.encode() in rejected.stderr and not d.desktop(), 'launch allowed')
     d.mark('confirm explicit refusal to unlock during outage')
     response = d.private_run(SUDO + [d.NG, 'release'], 125)
-    d.require(response.returncode in (1, 2) and '保持隔离'.encode() in (response.stdout + response.stderr)
-              and locked(), 'no confirmed refusal of unsafe unlock')
+    message = (response.stdout + response.stderr).decode('utf8', 'replace')
+    refusal = any(t in message for t in ('保持隔离', '保持锁定', '拒绝解锁', '拒绝解除'))
+    print('OBS release rc=%d refusal=%s locked=%s busy=%s' %
+          (response.returncode, refusal, locked(), '超时' in message), flush=True)
+    d.require(response.returncode == 1 and refusal and locked(), 'no confirmed refusal of unsafe unlock')
     print('PASS relaunch and unsafe release both refused', flush=True)
 
 
@@ -283,7 +294,8 @@ def recover(external):
 
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
-    d.require(trace(d.TRACE) == trace('claude.ai') == external != baseline, 'TUN trace mismatch')
+    d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
+              == external != baseline, 'TUN trace mismatch')
     d.require(trace(d.TRACE, port) == external, 'mixed listener mismatch')
     print('PASS ordinary, Claude and mixed-port traces all match only the independent exit', flush=True)
     answers = PROBE.resolve_public(['claude.ai'], via='doh').get('claude.ai', [])
@@ -292,7 +304,7 @@ def exercise(core, port, trace, baseline, external, capture):
     d.require(known, 'no confirmed in-range IPv4 for pf canary')
     install(external)
     capture.phase = 'healthy'
-    launch(core, external)
+    launch(core, port, external)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
     capture.phase = 'tun-loss'
     start = time.monotonic()
@@ -309,7 +321,7 @@ def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'recovery'
     core.call('listener.start')
     recover(external)
-    launch(core, external)
+    launch(core, port, external)
     d.mark('cut only relay streams with TUN and local proxy still running')
     capture.phase = 'relay-loss'
     start = time.monotonic()
@@ -325,7 +337,7 @@ def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'relay-recovery'
     recover(external)
     checked(SUDO + [d.NG, 'verify'], 'final full verification')
-    d.require(trace('claude.ai') == external and not d.desktop(), 'final state')
+    d.require(PROBE.claude_egress(config.DEFAULTS['claude_check_url']) == external and not d.desktop(), 'final state')
     print('PASS final full verification and Claude trace, Desktop stayed closed', flush=True)
 
 
@@ -338,7 +350,7 @@ def run(info, trace, baseline, external):
             with flclash(tmp, info) as (core, port):
                 exercise(core, port, trace, baseline, external, capture)
                 capture.phase = 'teardown'
-        d.require(capture.clean_capture and capture.valid(), 'unverified capture or unexpected direct traffic')
+        d.require(capture.clean_capture and capture.valid(explicit=True), 'unverified capture or unexpected direct traffic')
         print('PASS no observed Desktop physical packet or plaintext vendor DNS during this test', flush=True)
     finally:
         d.require(original == fingerprints(), 'guest pf.conf or hosts changed')

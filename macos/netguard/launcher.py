@@ -107,13 +107,15 @@ def launch(target, args):
     before = path.stat()
     verify_signature(path, code)
     gate.refresh()
-    if code:
-        tunnel.check_exit(gate)
+    tunnel.check_exit(gate)
     check(os.path.samestat(before, executable(code).stat()), "核验期间程序已变化，请重试。")
     if code:
         return supervise(gate, path, args)
+    gate.refresh()
+    check(not desktop_running(gate), "Claude 已由其他入口启动，请退出后重试。")
     gate.verify()
-    check(util.run(["/usr/bin/open", str(path)], timeout=15).returncode == 0, "系统未能打开 Claude。")
+    check(util.run(["/usr/bin/open", str(path), "--args", "--proxy-server=http://127.0.0.1:%d" % gate.port],
+                   timeout=15).returncode == 0, "系统未能打开 Claude。")
     print("启动前已通过核验，已请求打开 Claude。运行期间由原有防护继续监测。")
     return 0
 

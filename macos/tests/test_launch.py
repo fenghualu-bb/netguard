@@ -118,7 +118,8 @@ class LaunchGate(unittest.TestCase):
             self.p.flclash_ports = lambda *_: ports
             with self.subTest(ports=ports), self.assertRaises(Refused):
                 self.gate.refresh()
-        self.assertIsNone(self.make(False).port)
+        with self.assertRaises(Refused):
+            self.make(False)
 
     def test_mixed_is_not_socks(self):
         p = Probes(self.s.cfg)
@@ -163,12 +164,21 @@ class LaunchGate(unittest.TestCase):
             yield run
 
     def test_desktop_only_after_signature_and_policy(self):
-        with self.as_user() as run:
+        with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
             self.assertEqual(launcher.launch("desktop", []), 0)
+            trace.assert_called_once_with(self.gate)
+            self.assertEqual(run.call_args_list[-1].args[0][-2:],
+                             ["--args", "--proxy-server=http://127.0.0.1:7890"])
             self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign", "/usr/bin/open"])
             self.assertIn("com.anthropic.claudefordesktop", run.call_args_list[0].args[0][3])
             run.reset_mock()
             run.return_value.returncode = 1
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            self.assertEqual(run.call_count, 1)
+
+    def test_desktop_never_falls_back_on_failed_proxy_trace(self):
+        with self.as_user() as run, mock.patch.object(tunnel, "check_exit", side_effect=Refused("peer")):
             with self.assertRaises(Refused):
                 launcher.launch("desktop", [])
             self.assertEqual(run.call_count, 1)

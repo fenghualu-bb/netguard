@@ -51,7 +51,7 @@ jobs:
           set -e
           FAKE=$(mktemp -d)
           mkdir -p "$FAKE/.local/share/ClaudeGuard/src" "$FAKE/.local/share/claude/versions"
-          curl -fsSL https://raw.githubusercontent.com/ivblz/ClaudeGuard/61b61e11a4e05d86a75213abecceb13d80e8acbf/src/integrity.py -o "$FAKE/.local/share/ClaudeGuard/src/integrity.py"
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors --max-time 30 https://raw.githubusercontent.com/ivblz/ClaudeGuard/61b61e11a4e05d86a75213abecceb13d80e8acbf/src/integrity.py -o "$FAKE/.local/share/ClaudeGuard/src/integrity.py"
           [ "$(HOME=$FAKE bash macos/patches/claudeguard/apply.sh --check)" = original ]
           HOME=$FAKE bash macos/patches/claudeguard/apply.sh
           [ "$(HOME=$FAKE bash macos/patches/claudeguard/apply.sh --check)" = patched ]

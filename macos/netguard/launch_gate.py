@@ -52,7 +52,7 @@ def port_for(probe, profile):
         port = ports[0] if ports and len(ports) == 1 else None
     else:
         port = profile.get("mixed_port")
-    check(type(port) is int and 1 <= port <= 65535, "未确认代理混合端口，无法启动受限的 Claude Code。")
+    check(type(port) is int and 1 <= port <= 65535, "未确认代理混合端口，无法安全启动。")
     return port
 
 
@@ -132,8 +132,7 @@ class Gate:
               and p.tun_interface() == obs["tun"] == p.route_interface()
               and (p.wake_time() or 0) < self.last_verified, "代理配置或 TUN 路由已变化，等待下一次检查。")
         self.pid = core["pid"]
-        if self.code:
-            port = port_for(p, profile)
-            check(self.port in (None, port), "代理端口已变化，请重新启动。")
-            self.port = port
+        port = port_for(p, profile)
+        check(self.port in (None, port), "代理端口已变化，请重新启动。")
+        self.port = port
         self.verify()

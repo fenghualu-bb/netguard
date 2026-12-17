@@ -88,6 +88,24 @@ class GuardSafety(unittest.TestCase):
         self.assert_locked()
         self.assertEqual(self.s.read_guard()["reason_codes"], ["egress_claude"])
 
+    def test_fast_upstream_outage_rejects_stale_grant(self):
+        self.r.claude_ip = None
+        self.assertTrue(self.s.fast_egress_due())
+        self.r.claude_ip = GOOD
+        self.tick(0)
+        self.assert_locked()
+        self.assertEqual(self.s.read_guard()["reason_codes"], ["unverified"])
+        self.assertIsNone(util.read_json(paths.STATE)["flow_grant"])
+
+    def test_fast_transient_needs_confirmation_but_wrong_exit_locks(self):
+        self.r.claude_egress = mock.Mock(side_effect=[None, GOOD, None, BAD])
+        self.assertFalse(self.s.fast_egress_due())
+        self.clock.advance(4)
+        self.assertTrue(self.s.fast_egress_due())
+        self.tick(0)
+        self.assert_locked()
+        self.assertEqual(self.s.read_guard()["reason_codes"], ["egress_claude"])
+
     def test_unrelated_failures_do_not_accumulate(self):
         self.r.mode = "rule"
         self.tick()

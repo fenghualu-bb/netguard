@@ -7,6 +7,7 @@ import re
 import socket
 import stat
 import time
+from urllib.parse import urlsplit
 
 from . import config, control, paths, procs, util
 
@@ -257,10 +258,12 @@ class Probes:
         return found
 
     # ---- network checks ----
-    def egress(self, url, max_time=8, interface=None):
+    def egress(self, url, max_time=8, interface=None, resolve=None):
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", str(max_time)]
         if interface:
             args += ["--interface", interface, "--proxy", "", "--fail"]
+        if resolve:
+            args += ["--resolve", resolve]
         result = self.runner(args + [url], timeout=max_time + 4)
         # A slow node now and then fails one TLS handshake or drops one connection. Try once
         # more so a single hiccup is not reported as "exit not obtained" (and does not refuse
@@ -376,7 +379,22 @@ class Probes:
         egress and all TUN/whitelist/guard checks remain independent requirements.
         """
         if not isolated:
-            return self.egress(url, max_time=max_time)
+            # Keep the TUN check independent of the mixed-port check. Request an
+            # A record only from the tunnel and never fall back to system DNS.
+            parsed = urlsplit(url)
+            name = parsed.hostname or ""
+            tun = self.tun_interface()
+            if (parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name)
+                    or parsed.netloc.lower() not in (name, name + ":443")
+                    or not tun or self.route_interface() != tun):
+                self._note("claude", "无法确认 TUN 解析路径")
+                return None
+            answers = self.tun_addresses([name], ipv4_only=True, interface=tun)
+            if (len(answers) != 1 or self.route_interface(answers[0]) != tun
+                    or self.tun_interface() != tun or self.route_interface() != tun):
+                self._note("claude", "没有取得唯一的 TUN 代理地址")
+                return None
+            return self.egress(url, max_time=max_time, resolve=name + ":443:" + answers[0])
         proxies = self.isolated_proxies()[:4]
         reasons = []
         retry = None
@@ -414,7 +432,7 @@ class Probes:
                               "-w", "%{http_code}", "https://%s/cdn-cgi/trace" % target], timeout=10)
         return result.returncode == 0 and (result.stdout or "").strip() not in ("", "000")
 
-    def tun_addresses(self, domains, resolver="1.1.1.1"):
+    def tun_addresses(self, domains, resolver="1.1.1.1", *, ipv4_only=False, interface=None):
         """Fake-ip answers for `domains`: addresses inside the TUN range, sorted.
 
         dig asks `resolver` directly (bypassing /etc/hosts, which ClaudeGuard may have
@@ -425,13 +443,22 @@ class Probes:
         nets = [ipaddress.ip_network(self.cfg["tun_v4"], strict=False),
                 ipaddress.ip_network(self.cfg["tun_v6"], strict=False)]
 
+        interface = interface or self.tun_interface()
+        if not interface or not re.fullmatch(r"utun[0-9]+", interface):
+            return []
+        sources = [a for a in self.interfaces().get(interface, {}).get("inet", [])
+                   if ipaddress.ip_address(a) in nets[0]]
+        if len(sources) != 1 or self.route_interface(resolver) != interface:
+            return []
+        bind = ["-b", sources[0]]
+
         def one(job):
             name, rtype = job
-            result = self.runner([paths.DIG, "@" + resolver, "+short", "+time=1", "+tries=1", rtype, name],
+            result = self.runner([paths.DIG, "@" + resolver] + bind + ["+short", "+time=1", "+tries=1", rtype, name],
                                  timeout=4)
             return result.stdout if result.returncode == 0 else ""
 
-        jobs = [(d, t) for d in domains for t in ("A", "AAAA")]
+        jobs = [(d, t) for d in domains for t in (("A",) if ipv4_only else ("A", "AAAA"))]
         with ThreadPoolExecutor(max_workers=16) as pool:
             outputs = list(pool.map(one, jobs))
         found = set()
@@ -441,7 +468,7 @@ class Probes:
                     addr = ipaddress.ip_address(line.strip())
                 except ValueError:
                     continue  # CNAME lines
-                if any(addr.version == n.version and addr in n for n in nets):
+                if (not ipv4_only or addr.version == 4) and any(addr.version == n.version and addr in n for n in nets):
                     found.add(str(addr))
         return sorted(found)
 
@@ -451,9 +478,8 @@ class Probes:
         """Real public addresses of `domains` -> {domain: [ip, ...]}.
 
         via="doh": DNS over HTTPS through the proxy, which bypasses FlClash's fake-ip
-        answers. via="system": the Mac's own resolver, i.e. what a browser gets when the
-        proxy is off (a CDN may answer differently by location). Private, loopback and
-        TUN-range answers are dropped.
+        answers. Never fall back to plaintext DNS. Private, loopback and TUN-range
+        answers are dropped.
         """
         from concurrent.futures import ThreadPoolExecutor
         tun = [ipaddress.ip_network(self.cfg["tun_v4"], strict=False),
@@ -470,8 +496,7 @@ class Probes:
                     return [str(a.get("data", "")) for a in answers if a.get("type") in (1, 28)]
                 except (ValueError, AttributeError):
                     return []
-            result = self.runner([paths.DIG, "+short", "+time=2", "+tries=1", rtype, name], timeout=6)
-            return (result.stdout or "").split() if result.returncode == 0 else []
+            return []
 
         jobs = [(d, t) for d in domains for t in ("A", "AAAA")]
         with ThreadPoolExecutor(max_workers=16) as pool:
