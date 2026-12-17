@@ -228,17 +228,46 @@ func serve() {
 	}
 }
 
+func peerAddress(host string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 48*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+		if err == nil {
+			for _, ip := range ips {
+				if public(ip) {
+					return ip.String()
+				}
+			}
+		}
+		time.Sleep(3 * time.Second)
+	}
+	log.Fatal("FAIL transport not published")
+	return ""
+}
+
 func connect() {
 	cfg, key, _ := identity()
 	plain, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, key, read("peer/route.bin"), label)
-	check(err == nil && hostname.Match(plain), "rendezvous")
+	host, addr, found := strings.Cut(string(plain), "|")
+	ip, parseErr := netip.ParseAddr(addr)
+	check(err == nil && found && hostname.MatchString(host) && parseErr == nil && ip.Is4() && public(ip), "rendezvous")
+	// Only the encrypted handshake uses the peer's lookup. Preserve TLS hostname validation.
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != host+":443" {
+				return nil, fmt.Errorf("unexpected transport destination")
+			}
+			return (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(addr, "443"))
+		},
+	}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 	var ws *websocket.Conn
 	last := ""
 	for ctx.Err() == nil {
 		var response *http.Response
-		ws, response, err = websocket.Dial(ctx, "wss://"+string(plain)+"/ci", nil)
+		ws, response, err = websocket.Dial(ctx, "wss://"+host+"/ci", &websocket.DialOptions{HTTPClient: client})
 		if err == nil {
 			break
 		}
@@ -275,14 +304,7 @@ func connect() {
 	check(err == nil, "local listener")
 	defer listener.Close()
 	// Persist only a VM-private ephemeral port and the transport peer for route exclusion.
-	ips, err := net.LookupIP(string(plain))
-	check(err == nil, "transport resolution")
-	addrs := []string{}
-	for _, ip := range ips {
-		if ip.To4() != nil {
-			addrs = append(addrs, ip.String()+"/32")
-		}
-	}
+	addrs := []string{addr + "/32"}
 	data, err := json.Marshal(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "transport": addrs})
 	check(err == nil && len(addrs) > 0, "route info")
 	write("ready", data)
@@ -314,7 +336,7 @@ func main() {
 		_, _, other := identity()
 		host := strings.TrimSpace(string(read("route")))
 		check(hostname.MatchString(host), "tunnel host")
-		encrypted, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, other, []byte(host), label)
+		encrypted, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, other, []byte(host+"|"+peerAddress(host)), label)
 		check(err == nil, "seal")
 		write("route.bin", encrypted)
 	case "exit":
