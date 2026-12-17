@@ -56,7 +56,7 @@ finally:
     p.send_signal(signal.SIGINT)
     sys.exit(p.wait(timeout=6))
 """
-    evidence = Evidence()
+    evidence = Evidence(config.ANTHROPIC_V4 + config.ANTHROPIC_V6)
     p = subprocess.Popen(ADMIN + [wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def observe():
@@ -262,9 +262,13 @@ def assert_isolation(start, seconds):
     duration = time.monotonic() - start
     d.require(duration <= seconds, 'late isolation')
     print('PASS isolation, revoked grant and Desktop tree gone after %.2fs' % duration, flush=True)
+    d.mark('confirm locked launch refusal')
     rejected = d.private_run([d.NG, 'launch', 'desktop'])
     d.require(rejected.returncode == 2 and '拒绝放行'.encode() in rejected.stderr and not d.desktop(), 'launch allowed')
-    d.require(d.private_run(SUDO + [d.NG, 'release'], 70).returncode != 0 and locked(), 'unsafe unlock')
+    d.mark('confirm explicit refusal to unlock during outage')
+    response = d.private_run(SUDO + [d.NG, 'release'], 125)
+    d.require(response.returncode in (1, 2) and '保持隔离'.encode() in (response.stdout + response.stderr)
+              and locked(), 'no confirmed refusal of unsafe unlock')
     print('PASS relaunch and unsafe release both refused', flush=True)
 
 
@@ -277,7 +281,8 @@ def recover(external):
     print('PASS fresh protected state after verified recovery', flush=True)
 
 
-def exercise(core, port, trace, baseline, external):
+def exercise(core, port, trace, baseline, external, capture):
+    capture.phase = 'tun-check'
     d.require(trace(d.TRACE) == trace('claude.ai') == external != baseline, 'TUN trace mismatch')
     d.require(trace(d.TRACE, port) == external, 'mixed listener mismatch')
     print('PASS ordinary, Claude and mixed-port traces all match only the independent exit', flush=True)
@@ -286,22 +291,27 @@ def exercise(core, port, trace, baseline, external):
                                             for net in config.ANTHROPIC_V4)]
     d.require(known, 'no confirmed in-range IPv4 for pf canary')
     install(external)
+    capture.phase = 'healthy'
     launch(core, external)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
+    capture.phase = 'tun-loss'
     start = time.monotonic()
     core.call('listener.stop')
     d.wait(lambda: not PROBE.tun_interface(), 8, 'TUN still present')
     assert_isolation(start, 15)
+    capture.phase = 'locked'
     d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong isolation cause')
     d.online()
     d.require(trace(d.TRACE) == baseline != external, 'non-Claude guest egress did not return to baseline')
     print('PASS unrelated HTTPS on original VM egress while Claude remains isolated', flush=True)
     canaries(known[0])
     d.require(locked(), 'lost isolation during negative controls')
+    capture.phase = 'recovery'
     core.call('listener.start')
     recover(external)
     launch(core, external)
     d.mark('cut only relay streams with TUN and local proxy still running')
+    capture.phase = 'relay-loss'
     start = time.monotonic()
     OUTAGE.touch(exist_ok=False)
     try:
@@ -312,6 +322,7 @@ def exercise(core, port, trace, baseline, external):
         d.require(tunnel_up(), 'TUN changed during upstream outage')
     finally:
         OUTAGE.unlink()
+    capture.phase = 'relay-recovery'
     recover(external)
     checked(SUDO + [d.NG, 'verify'], 'final full verification')
     d.require(trace('claude.ai') == external and not d.desktop(), 'final state')
@@ -325,8 +336,9 @@ def run(info, trace, baseline, external):
         with tempfile.TemporaryDirectory(dir='/tmp') as tmp, monitor() as capture:
             d.mark('FlClash TUN and independent egress')
             with flclash(tmp, info) as (core, port):
-                exercise(core, port, trace, baseline, external)
-        d.require(capture.clean_capture and capture.report(), 'unverified capture or unexpected direct traffic')
+                exercise(core, port, trace, baseline, external, capture)
+                capture.phase = 'teardown'
+        d.require(capture.clean_capture and capture.valid(), 'unverified capture or unexpected direct traffic')
         print('PASS no observed Desktop physical packet or plaintext vendor DNS during this test', flush=True)
     finally:
         d.require(original == fingerprints(), 'guest pf.conf or hosts changed')

@@ -1,4 +1,6 @@
 """Evaluate only the disposable Mac's outbound packet metadata. Never print packet data."""
+from collections import Counter
+import ipaddress
 import re
 
 PHYSICAL = re.compile(r'\b(?:en|bridge)\d+\b')
@@ -6,10 +8,31 @@ TUN = re.compile(r'\butun\d+\b')
 APP = re.compile(r'\bproc(?:ess)?\s+Claude\b', re.I)
 OUT = re.compile(r'\bout(?:bound)?\b', re.I)
 DNS = re.compile(r'\.53:.*\b(?:claude(?:\.usercontent)?|anthropic)\.(?:ai|com)\.', re.I)
+TARGET = re.compile(r' > ([\da-f:.]+)(?:%\w+)?\.(\d+):', re.I)
+
+
+def category(line, networks):
+    match = TARGET.search(line)
+    if not match:
+        return 'unknown'
+    try:
+        addr = ipaddress.ip_address(match[1])
+    except ValueError:
+        return 'unknown'
+    scope = ('vendor' if any(addr in n for n in networks) else
+             'multicast' if addr.is_multicast else 'public' if addr.is_global else 'local')
+    proto = ('udp' if 'UDP' in line or match[2] in ('53', '5353') else 'syn' if 'Flags [S]' in line
+             else 'close' if re.search(r'Flags \[[RF]', line) else
+             'payload' if re.search(r'length [1-9]', line) else 'other')
+    port = match[2] if match[2] in ('53', '443', '80', '5353') else 'misc'
+    return '%s-v%d-%s-%s' % (scope, addr.version, proto, port)
 
 
 class Evidence:
-    def __init__(self):
+    def __init__(self, networks=()):
+        self.networks = tuple(ipaddress.ip_network(n) for n in networks)
+        self.phase = 'baseline'
+        self.counts = Counter()
         self.direct_control = self.tun_app = self.physical_app = 0
         self.dns = self.daemon_dns = self.dns_control = 0
         self.unknown = 0
@@ -23,6 +46,7 @@ class Evidence:
         if APP.search(line):
             if physical:
                 self.physical_app += 1
+                self.counts[self.phase, 'app', category(line, self.networks)] += 1
             elif TUN.search(line):
                 self.tun_app += 1
             elif 'lo0' not in line:
@@ -32,13 +56,21 @@ class Evidence:
                 self.dns_control += 1
             if DNS.search(line):
                 self.dns += 1
-                if re.search(r'\bproc(?:ess)?\s+dig\b', line):
+                origin = next((name for name in ('dig', 'mDNSResponder', 'Claude', 'FlClashCore')
+                               if re.search(r'\bproc(?:ess)?\s+' + name + r'\b', line)), 'unknown')
+                self.counts[self.phase, 'dns', origin] += 1
+                if origin == 'dig':
                     self.daemon_dns += 1
 
     def report(self):
+        for key, count in sorted(self.counts.items()):
+            print('OBS physical', *key, count, flush=True)
         print('OBS packets control=%d desktop_tun=%d desktop_physical=%d unknown=%d '
               'dns_control=%d vendor_dns=%d dig_vendor_dns=%d' %
               (self.direct_control, self.tun_app, self.physical_app, self.unknown,
                self.dns_control, self.dns, self.daemon_dns), flush=True)
+        return self.valid()
+
+    def valid(self):
         return self.direct_control and self.tun_app and self.dns_control and not (
             self.physical_app or self.unknown or self.dns)
