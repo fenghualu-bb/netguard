@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	hostname = regexp.MustCompile("^(?:[a-z0-9-]+[.]trycloudflare[.]com|[a-f0-9]{8,32}[.]lhr[.]life)$")
+	hostname = regexp.MustCompile("^(?:[a-z0-9-]+[.]trycloudflare[.]com|[a-f0-9]{8,32}[.](?:app[.])?lhr[.]life)$")
 	label    = []byte(os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT"))
 	side     = map[string]string{"linux": "exit", "darwin": "guest"}[runtime.GOOS]
 )

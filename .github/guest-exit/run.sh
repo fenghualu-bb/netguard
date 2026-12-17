@@ -64,7 +64,7 @@ PY
                     -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ExitOnForwardFailure=yes \
                     -o BatchMode=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o PreferredAuthentications=none \
                     -o ConnectTimeout=10 -o ServerAliveInterval=15 -R 80:127.0.0.1:18941 \
-                    nokey@localhost.run >transport.log 2>&1 </dev/null &
+                    nokey@localhost.run -- --output json >transport.log 2>&1 </dev/null &
             fi
             transport=$!
             echo "$transport" > transport.pid
@@ -73,7 +73,7 @@ PY
                 if [ "$attempt" = 1 ]; then
                     pattern='https://([a-z0-9]+-){2,}[a-z0-9]+\.trycloudflare\.com'
                 else
-                    pattern='https://[0-9a-f]{8,32}\.lhr\.life'
+                    pattern='https://[0-9a-f]{8,32}\.(app\.)?lhr\.life'
                 fi
                 if grep -Eo "$pattern" transport.log | cut -d/ -f3 | sed -n '1p' > route && [ -s route ] &&
                    { [ "$attempt" = 2 ] || grep -q 'Registered tunnel connection' transport.log; }; then
@@ -124,7 +124,7 @@ PY
         /usr/bin/python3 -IB "$src/accept.py" ;;
     cleanup)
         if [ -f transport.log ]; then
-            for tag in 'Registered tunnel connection' 'Failed to dial' 'failed to serve' 'Unable to reach' 'connection refused' 'context canceled' 'timeout' 'ERR '; do
+            for tag in 'Registered tunnel connection' 'Failed to dial' 'failed to serve' 'Unable to reach' 'connection refused' 'context canceled' 'timeout' 'ERR ' 'tunnel.registered' 'tunnel.notice' 'Permission denied' 'forwarding failed' 'closed by remote host'; do
                 if grep -q "$tag" transport.log; then echo "OBS transport $tag"; fi
             done
             grep -E '^(PASS|FAIL) ' server.log || true

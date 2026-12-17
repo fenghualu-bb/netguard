@@ -6,7 +6,8 @@ import (
 )
 
 func TestGuestOnly(t *testing.T) {
-	for _, host := range []string{"fresh-guest-name-here.trycloudflare.com", "0123456789abcd.lhr.life"} {
+	for _, host := range []string{"fresh-guest-name-here.trycloudflare.com", "0123456789abcd.lhr.life",
+		"0123456789abcd.app.lhr.life"} {
 		if !hostname.MatchString(host) {
 			t.Fatal("guest transport hostname")
 		}
