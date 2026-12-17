@@ -14,38 +14,46 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def client(binary, home, port, sandbox=False):
+def client_env(home, endpoint):
+    return {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin",
+            "LANG": "en_US.UTF-8", "TERM": "dumb", "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+            "ANTHROPIC_API_KEY": "local-test-placeholder", "ANTHROPIC_BASE_URL": endpoint,
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1", "CLAUDE_CODE_MAX_RETRIES": "0",
+            "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"}
+
+
+def arguments():
+    return ["--bare", "--no-session-persistence", "--tools", "",
+            "--model", "claude-sonnet-4-6", "-p", "local test"]
+
+
+def client(binary, home, port, sandbox=None):
     endpoint = "http://127.0.0.1:%d" % port
-    env = {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin",
-           "LANG": "en_US.UTF-8", "TERM": "dumb", "CLAUDE_CONFIG_DIR": str(home / ".claude"),
-           "ANTHROPIC_API_KEY": "local-test-placeholder", "ANTHROPIC_BASE_URL": endpoint,
-           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
-           "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1", "CLAUDE_CODE_MAX_RETRIES": "0",
-           "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"}
+    env = client_env(home, endpoint)
     if binary:
-        args = [str(binary), "--bare", "--no-session-persistence", "--tools", "",
-                "--model", "claude-sonnet-4-6", "-p", "local test"]
+        args = [str(binary)] + arguments()
         if sandbox:
             require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted", "Disposable VM only")
             args.extend(["--debug-file", str(home / "diagnostic")])
-            args = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)"] + args
+            args = sandbox + args
     else:
         args = ["/usr/bin/curl", "-q", "--max-time", "10", "-s", endpoint + "/control"]
     channel = subprocess.PIPE if sandbox else subprocess.DEVNULL
     return subprocess.Popen(args, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=channel, stderr=channel)
 
 
-def sandbox_control(port, tmp):
+def sandbox_control(port, tmp, profile, stage):
     """Independent negative control. The OS restricts only this new child.
     No running process is reconfigured, and no global policy is installed.
     """
-    home = tmp / "sandbox-control"
+    home = tmp / stage
     home.mkdir(mode=0o700)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", port))
         listener.listen()
-        proc = client(tmp / "claude", home, port, sandbox=True)
+        proc = client(tmp / "claude", home, port, sandbox=profile)
         try:
             stdout, stderr = proc.communicate(timeout=35)
         except subprocess.TimeoutExpired:
@@ -66,7 +74,7 @@ def sandbox_control(port, tmp):
         kernel = any("deny" in line and "network-outbound" in line and "claude(%d)" % proc.pid in line
                      and "127.0.0.1:%d" % port in line for line in records.stdout.splitlines())
         require(kernel or explicit, "Missing explicit connection rejection. Result inconclusive")
-        print("PASS sandbox-exec child only: zero connections, explicit denial from",
+        print("PASS", stage, "child only: zero connections, explicit denial from",
               "sandbox log" if kernel else "CLI socket error", flush=True)
 
 
@@ -134,7 +142,7 @@ def main():
             os.geteuid() != 0 and not Path("/Library/NetGuard").exists(), "VM only")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
     from test_direct_mode import enabled
-    from netguard import paths
+    from netguard import launcher, paths
     tmp = Path(sys.argv[1]).resolve(strict=True)
     require(tmp.parent == Path(os.environ["RUNNER_TEMP"]).resolve() and
             tmp.name.startswith("ng-peer."), "expected private runner directory")
@@ -161,13 +169,20 @@ def main():
             port = run_peer(port, tmp, root, clock(), stage, "target " + decision, True)
             run_peer(port, tmp, root, clock(), stage, "control allow", False)
         print("PASS live socket attribution and fixture decisions. NE NOT LOADED.")
-        sandbox_control(port, tmp)
+        sandbox_control(port, tmp, ["/usr/bin/sandbox-exec", "-p",
+                                    "(version 1)(allow default)(deny network-outbound)"], "sandbox-control")
+        with socket.socket() as allowed:
+            allowed.bind(("127.0.0.1", 0))
+            sandbox_control(port, tmp, launcher.sandbox(allowed.getsockname()[1]), "netguard-profile")
         run_peer(port, tmp, root, clock(), "after-sandbox", "control allow", False)
         probes.claude_ip = "203.0.113.10"
         service.release(out=lambda *_: None)
         service.tick()
         require(service.write_status()["phase"] == "protected", "release failed")
         run_peer(port, tmp, root, clock(), "after-release", "target allow", True)
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from cli_relay import verify_relay
+        verify_relay(case, tmp, client_env, arguments)
     finally:
         case.doCleanups()
 

@@ -1,0 +1,130 @@
+"""A read-only consumer of the daemon's atomic grant. Never starts a service or changes pf."""
+import json
+import os
+import re
+import stat
+import time
+
+from . import config, control, policy, probes, state, util
+from .inspection import Inspector
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def check(ok, reason):
+    if not ok:
+        raise Refused(reason)
+
+
+def stamp(info):
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def read(root, name, owner):
+    path = root / name
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        check(stat.S_ISREG(info.st_mode) and info.st_uid == owner and not info.st_mode & 0o022
+              and 0 < info.st_size <= 1024 * 1024, "保护文件的权限或大小异常。")
+        obj = json.loads(f.read(info.st_size))
+        check(isinstance(obj, dict), "保护文件损坏。")
+        return obj, stamp(info)
+
+
+def started(core, expected):
+    """Non-root libproc omits a root process's start time. ps can confirm it to the second."""
+    if (not isinstance(expected, list) or len(expected) != 2 or
+            any(type(n) is not int or n < 0 for n in expected) or expected[0] == 0):
+        return False
+    if core.get("start"):
+        return list(core["start"]) == expected
+    row = util.run(["/bin/ps", "-p", str(core["pid"]), "-o", "lstart="], timeout=2, env={"TZ": "UTC"})
+    return row.returncode == 0 and row.stdout.split() == time.asctime(time.gmtime(expected[0])).split()
+
+
+def port_for(probe, profile):
+    if profile.get("client") == "FlClash":
+        ports = probe.flclash_ports(profile, ("mixed-port",))
+        port = ports[0] if ports and len(ports) == 1 else None
+    else:
+        port = profile.get("mixed_port")
+    check(type(port) is int and 1 <= port <= 65535, "未确认代理混合端口，无法启动受限的 Claude Code。")
+    return port
+
+
+class Gate:
+    def __init__(self, code, *, root=control.ROOT, owner=0, clock=time.time, factory=probes.Probes):
+        self.root, self.owner, self.clock, self.code = root, owner, clock, code
+        self.binding = None
+        self.port = None
+        self.last_verified = 0
+        directory = root.lstat()
+        check(stat.S_ISDIR(directory.st_mode) and directory.st_uid == owner and
+              not directory.st_mode & 0o022, "NetGuard 目录不可信。")
+        raw, self.stamp = read(root, "config.json", owner)
+        self.cfg = config.validate(raw)
+        self.probe = factory(self.cfg)
+        self.boot = self.probe.boot_time()
+        check(self.boot > 0, "无法确认本次开机时间。")
+        if code:
+            check(not self.cfg["require_claudeguard"], "当前策略要求经过 ClaudeGuard，请保留其原有启动入口。")
+        self.refresh()
+
+    def verify(self):
+        """Read status before state. A newer restrictive commit wins over a green display."""
+        status, _ = read(self.root, "status.json", self.owner)
+        snapshot, _ = read(self.root, "state.json", self.owner)
+        now = self.clock()
+        status = policy.status_view(status, now)
+        check(status and status.get("status_version") == 2 and status.get("phase") == "protected"
+              and status.get("pending") is None and status.get("claude_block") is False,
+              "保护未就绪或检查已过期。请查看 NetGuard 概览，等待核验通过。")
+        grant = snapshot.get("flow_grant")
+        check(isinstance(grant, dict) and "guard" in snapshot and "pending" in snapshot,
+              "后台未授权新连接，可能已锁定或正在切换。")
+        current, guard = state.decode(snapshot)
+        stamp_now = stamp((self.root / "config.json").lstat())
+        obs = guard["observations"]
+        verified = guard["last_verified"]
+        check(stamp_now == self.stamp and grant == policy.flow_grant(current, guard, self.cfg, self.stamp, now)
+              and self.boot < verified <= guard["last_check"] and status["updated_at"] > self.boot
+              and verified >= self.last_verified and re.fullmatch(r"utun[0-9]+", obs["tun"])
+              and obs["integrity"]["complete"] is True and obs["integrity"]["token_live"] is True
+              and config.ip_in_whitelist(obs["claude_egress"], self.cfg["whitelist"]),
+              "出口、规则或配置的核验结果已失效。")
+        if self.cfg["require_claudeguard"]:
+            cg = obs.get("claudeguard") or {}
+            check(cg.get("state") == "allowed" and cg.get("protection_enabled") is True
+                  and cg.get("helper_loaded") is True and cg.get("fresh") is True
+                  and not cg.get("network_blocked") and cg.get("network_ok") is not False,
+                  "ClaudeGuard 尚未放行。")
+        check(obs["flclash"]["mode"] == "global", "安全启动需要确认代理正在全局模式运行。")
+        binding = (obs["identity"], obs["tun"], obs["claude_egress"])
+        check(self.binding is None or binding == self.binding, "代理、隧道或出口已变化，请重新核验后启动。")
+        self.binding = binding
+        self.last_verified = verified
+        return obs
+
+    def refresh(self):
+        obs = self.verify()
+        p = self.probe
+        cores = p.find_core()
+        claim = obs["core"]
+        check(len(cores) == 1 and cores[0].get("privileged") is True and cores[0]["uid"] == 0
+              and cores[0]["pid"] == claim["pid"] and started(cores[0], claim["start"]),
+              "代理内核已更换或身份无法确认。")
+        core = dict(cores[0], start=claim["start"])
+        profile = p.proxy_config(cores)
+        check(profile.get("mode") == "global" and profile.get("client") in ("FlClash", "Clash Verge")
+              and obs["identity"] == Inspector(self.cfg, p, None, self.clock).identity([core], profile)
+              and p.tun_interface() == obs["tun"] == p.route_interface()
+              and (p.wake_time() or 0) < self.last_verified, "代理配置或 TUN 路由已变化，等待下一次检查。")
+        self.pid = core["pid"]
+        if self.code:
+            port = port_for(p, profile)
+            check(self.port in (None, port), "代理端口已变化，请重新启动。")
+            self.port = port
+        self.verify()

@@ -52,6 +52,11 @@ def _read(path):
 
 def read():
     data = _read(paths.STATE)
+    return decode(data)
+
+
+def decode(data):
+    """Validate a single snapshot. As with read(), consume its one-use permission field."""
     if data is not None and not {"killswitch", "claude_block", "direct"} <= data.keys():
         raise SnapshotError("保护状态缺少关键字段")
     data = data or {}

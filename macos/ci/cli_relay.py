@@ -1,0 +1,164 @@
+"""End-to-end in a disposable macOS VM. All peers bind to IPv4 loopback."""
+import contextlib
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+from unittest import mock
+
+from test_direct_mode import enabled
+from netguard import launcher, paths, tunnel
+from netguard.launch_gate import Gate, Refused
+
+
+def verify_relay(case, tmp, client_env, arguments):
+    case.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
+    case.assertNotEqual(os.geteuid(), 0)
+    home = tmp / "relay"
+    home.mkdir(mode=0o700)
+    # A throwaway self-signed test certificate, trusted only by the two test clients.
+    cfg = home / "server.cnf"
+    cfg.write_text("[req]\ndistinguished_name=dn\nx509_extensions=leaf\nprompt=no\n"
+                   "[dn]\nCN=api.anthropic.com\n[leaf]\nbasicConstraints=CA:TRUE\n"
+                   "subjectAltName=DNS:api.anthropic.com,DNS:claude.ai\n")
+    pem = str(home / "cert.pem")
+    key = str(home / "key")
+    subprocess.run(["/usr/bin/openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509",
+                    "-days", "1", "-config", str(cfg), "-out", pem, "-keyout", key],
+                   timeout=20, capture_output=True, check=True)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(pem, key)
+    client = ssl.create_default_context(cafile=pem)
+    binary = tmp / "claude"
+    launcher.verify_signature(binary, True)
+    with socket.socket() as proxy:
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen(16)
+        proxy.settimeout(20)
+        port = proxy.getsockname()[1]
+        service, _, probes, clock, *_ = enabled(case, require_claudeguard=False, exit_check="claude",
+                                               claude_cleanup="off")
+        probes.cores[0].update(pid=os.getpid(), start=(int(clock()) - 60, 123))
+        probes.boot = int(clock()) - 300
+        probes.flclash_ports = lambda *_: [port]
+        service.tick()
+        case.assertEqual(service.write_status()["phase"], "protected")
+        gate = Gate(True, root=Path(paths.STATE).parent, owner=os.getuid(), clock=clock, factory=lambda _: probes)
+        observed = []
+        errors = []
+        cut = threading.Event()
+
+        def endpoint():
+            try:
+                for name in ("claude.ai", "api.anthropic.com"):
+                    conn, _ = proxy.accept()
+                    with conn:
+                        conn.settimeout(8)
+                        if tunnel.target(tunnel.header(conn)) != name:
+                            raise RuntimeError("Unexpected local CONNECT target")
+                        observed.append("connect")
+                        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        with server.wrap_socket(conn, server_side=True) as tls:
+                            observed.append("tls")
+                            buf = b""
+                            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                                chunk = tls.recv(8192)
+                                if not chunk:
+                                    break
+                                buf += chunk
+                            if name == "claude.ai":
+                                if not buf.startswith(b"GET /cdn-cgi/trace "):
+                                    raise RuntimeError("No trace")
+                                body = b"ip=203.0.113.10\n"
+                                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                                observed.append("trace")
+                                continue
+                            if not buf.startswith(b"POST /v1/messages"):
+                                raise RuntimeError("No message")
+                            observed.append("post")
+                            # Keep the request open and the UI green while the durable grant is revoked.
+                            probes.claude_ip = "192.0.2.87"
+                            service.tick()
+                            case.assertTrue(service.read_guard()["lockdown"])
+                            tls.settimeout(4)
+                            try:
+                                while tls.recv(4096):
+                                    pass
+                            except ConnectionResetError:
+                                pass
+                            cut.set()
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+
+        worker = threading.Thread(target=endpoint, daemon=True)
+        worker.start()
+        env = client_env(home, "https://api.anthropic.com")
+        env.update(NODE_EXTRA_CA_CERTS=pem, SSL_CERT_FILE=pem, NO_PROXY="*", all_proxy="http://127.0.0.1:1")
+        timer = threading.Timer(35, lambda: clock.advance(31))
+        timer.daemon = True
+        timer.start()
+        try:
+            with mock.patch.object(ssl, "create_default_context", return_value=client):
+                tunnel.check_exit(gate)
+            print("PASS loopback CONNECT, peer PID check, TLS and simulated egress preflight", flush=True)
+            original = subprocess.Popen
+
+            def quiet(*args, **kwargs):
+                return original(*args, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, **kwargs)
+
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(launcher, "subprocess") as sp:
+                sp.Popen = quiet
+                sp.TimeoutExpired = subprocess.TimeoutExpired
+                with contextlib.suppress(Refused):
+                    launcher.supervise(gate, binary, arguments())
+            worker.join(timeout=6)
+        finally:
+            timer.cancel()
+            print("Local mock stages:", observed, "errors:", errors, flush=True)
+        case.assertEqual(observed, ["connect", "tls", "trace", "connect", "tls", "post"])
+        case.assertTrue(cut.is_set() and not worker.is_alive() and not errors)
+        with case.assertRaises(Refused):
+            gate.verify()
+        print("PASS native Claude Code sent a TLS POST to a local mock through the restricted relay")
+        print("PASS active tunnel closed on daemon fixture lockdown and stale green UI could not reauthorize")
+        transport_controls(case, port)
+
+
+def transport_controls(case, port):
+    """Test the production Seatbelt profile on TCP v4/v6 and UDP without an external destination."""
+    script = """
+import errno, socket, sys
+for family, addr, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREAM, int(sys.argv[1])),
+                                 (socket.AF_INET6, '::1', socket.SOCK_STREAM, int(sys.argv[2])),
+                                 (socket.AF_INET, '127.0.0.1', socket.SOCK_DGRAM, int(sys.argv[3]))]:
+    with socket.socket(family, kind) as sock:
+        try:
+            if kind == socket.SOCK_DGRAM:
+                sock.sendto(b'x',(addr, port))
+            else:
+                sock.connect((addr, port))
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES):
+                raise
+        else:
+            sys.exit(1)
+"""
+    with socket.socket() as tcp, socket.socket(socket.AF_INET6) as v6, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen()
+        v6.bind(("::1", 0))
+        v6.listen()
+        udp.bind(("127.0.0.1", port))
+        ports = [str(s.getsockname()[1]) for s in (tcp, v6, udp)]
+        case.assertNotEqual(ports[1], ports[2])
+        command = launcher.sandbox(port) + [sys.executable, "-IB", "-c", script] + ports
+        subprocess.run(command, timeout=10, check=True)
+        with socket.create_connection(tcp.getsockname(), timeout=4):
+            peer, _ = tcp.accept()
+            peer.close()
+    print("PASS child IPv4, IPv6, UDP denied; independent TCP client still connected")

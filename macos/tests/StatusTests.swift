@@ -20,12 +20,18 @@ struct StatusTests {
             let data = try JSONSerialization.data(withJSONObject: fields)
             model.status = try JSONDecoder().decode(NGStatus.self, from: data)
             precondition(model.overall == overall, "expected \(overall), saw \(model.overall)")
+            precondition(model.canLaunchClaude == (overall == .ok && model.status?.claude?.main_running != true))
             if overall != .ok {
                 precondition(!model.headline.contains("当前检查通过"))
                 precondition(!model.summaryTitle.contains("当前检查通过"))
             }
         }
         try expect(.ok)
+        try expect(.ok, ["claude": ["main_running": true]])
+        try expect(.ok, ["claude": ["main_running": false]])
+        model.busy = true
+        precondition(!model.canLaunchClaude)
+        model.busy = false
         precondition(model.status?.verificationFresh(at: now + 29) == true)
         precondition(model.status?.verificationFresh(at: now + 30) == false)
         for field in ["last_check", "last_verified"] {

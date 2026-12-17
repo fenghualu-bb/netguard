@@ -81,6 +81,16 @@ check "安装没有加载任何断网规则" anchor_empty
 check "安装后网络可用" net_ok
 check "代码目录 root 所有、他人不可写" bash -c "[ \"\$(stat -f '%Su %Sp' $ROOT/lib/netguard/service.py)\" = 'root -rw-r--r--' ]"
 check "普通用户能读 status" sudo -u "$RUNNER" /Library/NetGuard/bin/netguard status
+for target in desktop code; do
+    out=$(sudo -u "$RUNNER" "$ROOT/bin/netguard" launch "$target" 2>&1); rc=$?
+    if [ "$rc" -eq 2 ] && [[ "$out" == *"NetGuard 拒绝放行"* ]]; then
+        ok "未开启保护时拒绝启动 $target"
+    else
+        bad "未开启保护时未明确拒绝启动 $target"
+    fi
+done
+check "两次启动被拒后未加载断网规则" anchor_empty
+check "拒绝启动未影响其他程序上网" net_ok
 echo "  -- 模拟旧版（v1）配置：block_lan_dns=false 且没有 config_version"
 py "
 import json

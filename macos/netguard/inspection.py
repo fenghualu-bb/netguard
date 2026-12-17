@@ -16,7 +16,7 @@ class Inspector:
             profile = self.probes.proxy_config(cores)
         keys = ("pid", "start", "uid", "gid", "path", "comm", "privileged", "proxy_client")
         rows = [[core.get(k) for k in keys] for core in cores]
-        context = [rows, {k: profile.get(k) for k in ("client", "mode", "mtime", "ports", "ambiguous")}]
+        context = [rows, {k: profile.get(k) for k in ("client", "mode", "mtime", "ports", "mixed_port", "ambiguous")}]
         return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
@@ -84,7 +84,8 @@ class Inspector:
         privileged = [core for core in cores if core["privileged"]]
         core = next(iter(privileged or cores), {})
         obs["core"] = {"running": bool(cores), "privileged": bool(privileged) and not fl.get("ambiguous", False),
-                       "uid": core.get("uid"), "gid": core.get("gid"), "client": fl.get("client")}
+                       "uid": core.get("uid"), "gid": core.get("gid"), "client": fl.get("client"),
+                       "pid": core.get("pid"), "start": core.get("start")}
         version = self.probes.flclash_version() if client == "FlClash" else None
         obs["flclash_version"] = version
         obs["core"]["renamed"] = any(c.get("renamed") for c in cores)

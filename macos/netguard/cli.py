@@ -106,6 +106,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="netguard", description="NetGuard for macOS %s" % VERSION)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("status", help="显示状态").add_argument("--json", action="store_true")
+    launch = sub.add_parser("launch", help="以当前用户核验后启动 Claude 桌面版或受限的原生 Claude Code")
+    launch.add_argument("target", choices=("desktop", "code"))
+    launch.add_argument("arguments", nargs=argparse.REMAINDER)
     sub.add_parser("enable", help="开启断网保护（先预检，失败自动回滚）")
     sub.add_parser("disable", help="关闭断网保护（同时解除锁定与隔离）")
     sub.add_parser("release", help="解除自动防护锁定（先完整检查）")
@@ -134,6 +137,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     command = args.command or "status"
 
+    if command == "launch":
+        from . import launcher
+        return launcher.main(args.target, args.arguments)
     if command == "update":
         from . import updater
         return updater.main([args.op])

@@ -194,6 +194,8 @@ class Probes:
             return result
         mode = data.get("mode")
         ports = [data.get(key) for key in ("mixed-port", "socks-port")]
+        if type(ports[0]) is int and 1 <= ports[0] <= 65535:
+            result["mixed_port"] = ports[0]
         result.update(mode=mode if mode in ("global", "rule", "direct") else None,
                       ports=[port for port in ports if type(port) is int and 1 <= port <= 65535],
                       path=path, source="controller")
@@ -308,6 +310,10 @@ class Probes:
         return self.verified_loopback_ports(remaining, pids)
 
     def flclash_socks_ports(self, fl):
+        return self.flclash_ports(fl, ("mixed-port", "socks-port"))
+
+    @staticmethod
+    def flclash_ports(fl, keys):
         if fl.get("source") != "config.yaml" or not fl.get("path"):
             return None
         try:
@@ -316,7 +322,7 @@ class Probes:
         except (OSError, UnicodeError):
             return None
         ports = []
-        for key in ("mixed-port", "socks-port"):
+        for key in keys:
             values = re.findall(r"^" + key + r":([^\n]*)$", text, re.M)
             if len(values) > 1:
                 return None

@@ -481,6 +481,17 @@ final class Model: ObservableObject {
         }
     }
 
+    var canLaunchClaude: Bool {
+        !busy && overall == .ok && status?.claude?.main_running != true
+    }
+
+    func launchClaude() {
+        guard canLaunchClaude else { return }
+        runProcess(ngCLI, ["launch", "desktop"]) { ok, text in
+            if !ok { showResult(false, text) }
+        }
+    }
+
     // NETGUARD_LOCAL_RELEASE_V1
     /// The local root helper accepts only release and retains all original checks.
     func releaseWithoutPassword() {
@@ -2186,6 +2197,11 @@ struct WorkbenchView: View {
                 Button("开启保护…") { model.changeKillswitch(true) }
                     .buttonStyle(InkButtonStyle())
                     .disabled(model.busy)
+            } else if model.overall == .ok && model.status?.claude?.main_running != true {
+                Button("核验并启动 Claude") { model.launchClaude() }
+                    .buttonStyle(InkButtonStyle())
+                    .disabled(!model.canLaunchClaude)
+                    .help("启动前复核签名、代理与出口。运行期间沿用现有防护，直接从 Dock 打开会跳过本次预检。")
             }
         }
         .fixedSize()
@@ -2316,6 +2332,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(header)
         menu.addItem(.separator())
         addMenuItem("打开工作台…", symbol: "macwindow", action: #selector(openOverview), key: "w", to: menu)
+        if model.canLaunchClaude {
+            addMenuItem("核验并启动 Claude", symbol: "play.shield", action: #selector(launchClaude), to: menu)
+        }
         if s?.guardInfo?.lockdown == true {
             addMenuItem("解除锁定…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
@@ -2392,6 +2411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openWorkbench()
         model.verify()
     }
+    @objc func launchClaude() { model.launchClaude() }
     @objc func enableKillswitch() { model.changeKillswitch(true) }
     @objc func disableKillswitch() { model.changeKillswitch(false) }
     @objc func releaseLockdown() { model.releaseWithoutPassword() }
