@@ -38,8 +38,20 @@ def check_socket_owner(peer, pid, port):
             "n127.0.0.1:%d->127.0.0.1:%d" % (peer[1], port) in fields, "cannot prove socket owner")
 
 
-def run_peer(listener, tmp, root, now, stage, expectation, use_cli):
-    port = listener.getsockname()[1]
+def run_peer(port, tmp, root, now, stage, expectation, use_cli):
+    # The CLI may queue more than one connection. Discard any pending sockets
+    # before comparing the next process at the same loopback endpoint.
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        listener.settimeout(20)
+        port = listener.getsockname()[1]
+        exercise(listener, port, tmp, root, now, stage, expectation, use_cli)
+        return port
+
+
+def exercise(listener, port, tmp, root, now, stage, expectation, use_cli):
     home = tmp / (stage + "-" + expectation.replace(" ", "-"))
     home.mkdir(mode=0o700)
     proc = client(tmp / "claude" if use_cli else None, home, port)
@@ -47,10 +59,10 @@ def run_peer(listener, tmp, root, now, stage, expectation, use_cli):
         conn, peer = listener.accept()
         with conn:
             conn.settimeout(6)
+            check_socket_owner(peer, proc.pid, port)
             header = conn.recv(4096, socket.MSG_PEEK)
             require(header.startswith(b"POST /v1/messages") if use_cli else
-                    header.startswith(b"GET /control "), "unexpected request path")
-            check_socket_owner(peer, proc.pid, port)
+                    header.startswith(b"GET /control "), "unexpected request from " + expectation)
             decision = subprocess.run([str(tmp / "decision"), str(proc.pid), str(root), str(now)],
                                       text=True, capture_output=True, timeout=6)
             if decision.returncode:
@@ -91,19 +103,16 @@ def main():
         service.tick()
         require(service.write_status()["phase"] == "protected", "bad service fixture")
         root = Path(paths.STATE).parent
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen()
-            listener.settimeout(20)
-            for stage, decision in [("healthy", "allow"), ("expired", "deny"), ("locked", "deny")]:
-                if stage == "expired":
-                    clock.advance(31)
-                elif stage == "locked":
-                    probes.claude_ip = "192.0.2.73"
-                    service.tick()
-                    require(service.read_guard()["lockdown"], "bad lock fixture")
-                run_peer(listener, tmp, root, clock(), stage, "target " + decision, True)
-                run_peer(listener, tmp, root, clock(), stage, "control allow", False)
+        port = 0
+        for stage, decision in [("healthy", "allow"), ("expired", "deny"), ("locked", "deny")]:
+            if stage == "expired":
+                clock.advance(31)
+            elif stage == "locked":
+                probes.claude_ip = "192.0.2.73"
+                service.tick()
+                require(service.read_guard()["lockdown"], "bad lock fixture")
+            port = run_peer(port, tmp, root, clock(), stage, "target " + decision, True)
+            run_peer(port, tmp, root, clock(), stage, "control allow", False)
         print("PASS live socket attribution and fixture decisions. NE NOT LOADED.")
     finally:
         case.doCleanups()
