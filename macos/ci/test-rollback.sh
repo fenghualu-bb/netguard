@@ -101,9 +101,13 @@ fi
 test -r /Applications/NetGuard.app/Contents/_CodeSignature/CodeResources
 version=$(/usr/bin/python3 -IB -c 'import sys; sys.path.insert(0,"macos"); import netguard; print(netguard.VERSION)')
 status "$version" "$new" "$then"
-backup=$(cat "$root/last-backup")
+# The updater reads its backup as root. Do not make its private pointer
+# world-readable to accommodate a test. The live app and status are still
+# verified without privileges by status() above and below.
+backup=$(sudo /bin/cat "$root/last-backup")
 case "$backup" in /Library/NetGuard/backup-*) ;; *) exit 1;; esac
-test -d "$backup/NetGuard.app" && test -f "$backup/lib/netguard/__init__.py"
+sudo /bin/test -d "$backup/NetGuard.app"
+sudo /bin/test -f "$backup/lib/netguard/__init__.py"
 unchanged | cmp "$tmp/initial" -
 echo 'PASS upgrade, automatic backup, lockdown, policies, services, ordinary HTTPS'
 # Make a fresh restrictive commit AFTER backup. Neither a stale status nor a
@@ -136,8 +140,8 @@ status 1.3.8-mac "$old" "$now"
 check_state
 unchanged | cmp "$tmp/initial" -
 for file in lib bin source.json python-path; do
-    diff -qr -x __pycache__ "$backup/$file" "$root/$file" >/dev/null
+    sudo /usr/bin/diff -qr -x __pycache__ "$backup/$file" "$root/$file" >/dev/null
 done
-diff -qr "$backup/NetGuard.app" /Applications/NetGuard.app >/dev/null
+sudo /usr/bin/diff -qr "$backup/NetGuard.app" /Applications/NetGuard.app >/dev/null
 echo 'PASS restored 1.3.8, current isolation retained, program bytes, policies, services and HTTPS'
 echo 'Partial only. No protected TUN or independent exit in this rollback drill.'
