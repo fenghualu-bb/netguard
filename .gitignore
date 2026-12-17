@@ -33,3 +33,6 @@ dist/
 # Local Apple signing profiles
 *.provisionprofile
 *.mobileprovision
+*.p8
+*.cer
+*.certSigningRequest

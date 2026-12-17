@@ -92,18 +92,23 @@ def bundles(app):
     return [(PROVIDER, app / "Contents/Library/SystemExtensions" / (PROVIDER + ".systemextension")), (HOST, app)]
 
 
+def read_signature(bundle):
+    actual = plistlib.loads(output("/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(bundle)))
+    with tempfile.TemporaryDirectory() as directory:
+        prefix = str(Path(directory) / "chain")
+        output("/usr/bin/codesign", "-d", "--extract-certificates=" + prefix, str(bundle))
+        digest = hashlib.sha1(Path(prefix + "0").read_bytes()).hexdigest().upper()
+    return actual, digest
+
+
 def verify(bundle, team, identifier, fingerprint):
     rule = ('anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
             'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and '
             'certificate leaf[subject.OU] = "%s" and identifier "%s"' % (team, identifier))
     output("/usr/bin/codesign", "--verify", "--strict", "-R=" + rule, str(bundle))
-    actual = plistlib.loads(output("/usr/bin/codesign", "-d", "--entitlements", "-", str(bundle)))
+    actual, digest = read_signature(bundle)
     require(actual == entitlements(team, identifier), "Signed entitlements differ from required set")
-    with tempfile.TemporaryDirectory() as directory:
-        prefix = str(Path(directory) / "chain")
-        output("/usr/bin/codesign", "-d", "--extract-certificates", prefix, str(bundle))
-        digest = hashlib.sha1(Path(prefix + "0").read_bytes()).hexdigest().upper()
-        require(digest == fingerprint, "Unexpected signing certificate")
+    require(digest == fingerprint, "Unexpected signing certificate")
 
 
 def build(app, mode):

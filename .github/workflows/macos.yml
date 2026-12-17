@@ -83,7 +83,7 @@ jobs:
 
   cli-peer:
     name: Real Claude Code socket attribution (no system extension)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v5

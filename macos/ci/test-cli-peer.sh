@@ -18,6 +18,15 @@ hash=a9d237949db816a0b7afd88a9a8e1df36b3a597a30f5a41d1c0539eb180a3450
 chmod 700 "$tmp/claude"
 codesign --verify --strict -R='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "Q6L2SF6YDW" and identifier "com.anthropic.claude-code"' "$tmp/claude"
 echo "PASS native Claude Code 2.1.322 verified by SHA-256 and Developer ID"
+/usr/bin/python3 -IB - "$tmp/claude" <<'PY'
+import sys
+sys.path.insert(0, "extension")
+from signing import read_signature
+claims, digest = read_signature(sys.argv[1])
+if not claims or len(digest) != 40:
+    sys.exit("Failed to read the signed CLI entitlements or leaf certificate")
+print("PASS Developer ID signature readback against a real signed executable")
+PY
 xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_FILTER_TESTS -target arm64-apple-macos13.0 \
     -o "$tmp/decision" ci/ProbeDecision.swift extension/FlowPolicy.swift extension/Identity.swift -framework Security
 /usr/bin/python3 -IB ci/cli_peer.py "$tmp"
