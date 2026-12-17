@@ -875,21 +875,27 @@ class Service:
         def attempt(deadline, stop):
             return p.quick_trace(url, tun, deadline, stop)
 
+        def same_path():
+            return (self._cfg_stamp == self._config_stamp() and not self._config_error
+                    and p.tun_interface() == tun == p.route_interface())
+
+        def still_valid():
+            return same_path() and policy.fresh(guard["last_verified"], self.clock())
+
         try:
-            result = quick.check(attempt, whitelist)
+            result = quick.check(attempt, whitelist, still_valid=still_valid)
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
                 return events.finding("egress_claude", "快速核验发现 Claude 出口不在白名单")
             if not result.ip:
                 reason = result.reason
-            elif (self._cfg_stamp != self._config_stamp() or self._config_error
-                  or obs.get("policy_key") != policy.config_key(self.cfg)
+            elif (obs.get("policy_key") != policy.config_key(self.cfg)
                   or obs.get("identity") != self.inspector().identity()
-                  or p.tun_interface() != tun or p.route_interface() != tun):
+                  or not same_path()):
                 reason = "代理、路由或配置变化"
             elif not policy.fresh(guard["last_verified"], self.clock()):
                 reason = "上次完整核验已过期"
-            elif result.ip != obs.get("claude_egress"):
+            elif obs.get("claude_egress") and result.ip != obs["claude_egress"]:
                 reason = "出口与上次完整核验不一致"
             else:
                 return None
@@ -923,7 +929,9 @@ class Service:
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
         elif state["killswitch"]:
             self._fast_finding = self._quick_claude(state, guard, tun)
-            return self._fast_finding is not None
+            # A missing observation has already withheld the grant. Confirm a
+            # recovered path with a full check, never grant on a quick trace.
+            return self._fast_finding is not None or not guard["observations"].get("claude_egress")
         else:
             ip, label = self.probes.claude_egress(self.cfg["claude_check_url"], max_time=2), "claude.ai 出口"
         if ip and not config.ip_in_whitelist(ip, wl):

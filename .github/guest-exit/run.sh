@@ -50,14 +50,33 @@ PY
         # Only mTLS-authenticated traffic may create an outbound test socket.
         ./channel exit >server.log 2>&1 </dev/null &
         echo $! > server.pid
-        # Retry only an unpublished temporary name, before the Mac starts any
-        # checks. Keep the same one-use mTLS identities and destination rules.
-        for attempt in 1 2 3; do
-            ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18941 >transport.log 2>&1 </dev/null &
+        # Try a second guest-only rendezvous if the primary service doesn't
+        # publish a working endpoint. No credentials or general proxy access.
+        for attempt in 1 2; do
+            if [ "$attempt" = 1 ]; then
+                ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18941 >transport.log 2>&1 </dev/null &
+            else
+                # Pin the SSH host key published at https://localhost.run/docs/security
+                ssh-keyscan -T 8 -t ed25519 localhost.run 2>/dev/null | sort -u > transport.host
+                test "$(ssh-keygen -lf transport.host -E sha256 | awk '{print $2}')" = 'SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM'
+                echo 'PASS verified alternate service public host key'
+                ssh -F /dev/null -T -o UserKnownHostsFile="$PWD/transport.host" -o GlobalKnownHostsFile=/dev/null \
+                    -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ExitOnForwardFailure=yes \
+                    -o BatchMode=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o PreferredAuthentications=none \
+                    -o ConnectTimeout=10 -o ServerAliveInterval=15 -R 80:127.0.0.1:18941 \
+                    nokey@localhost.run >transport.log 2>&1 </dev/null &
+            fi
             transport=$!
             echo "$transport" > transport.pid
             for i in $(seq 1 50); do
-                if grep -Eo 'https://([a-z0-9]+-){2,}[a-z0-9]+\.trycloudflare\.com' transport.log | cut -d/ -f3 | head -1 > route && [ -s route ] && grep -q 'Registered tunnel connection' transport.log; then
+                kill -0 "$transport" 2>/dev/null || break
+                if [ "$attempt" = 1 ]; then
+                    pattern='https://([a-z0-9]+-){2,}[a-z0-9]+\.trycloudflare\.com'
+                else
+                    pattern='https://[0-9a-f]{8,32}\.lhr\.life'
+                fi
+                if grep -Eo "$pattern" transport.log | cut -d/ -f3 | sed -n '1p' > route && [ -s route ] &&
+                   { [ "$attempt" = 2 ] || grep -q 'Registered tunnel connection' transport.log; }; then
                     test "$(curl -q -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18941/)" = 404
                     echo "PASS registered transport and local service (attempt $attempt)"
                     if ./channel seal; then
@@ -113,10 +132,10 @@ PY
         for pid in transport.pid server.pid client.pid; do
             if [ -s "$pid" ]; then
                 owner=$(ps -p "$(cat "$pid")" -o comm= || true)
-                case "$owner" in *cloudflared|*channel) kill "$(cat "$pid")" || true ;; esac
+                case "$owner" in *cloudflared|*channel|ssh) kill "$(cat "$pid")" || true ;; esac
             fi
         done
-        for file in private public.der peer/public.der peer/route.bin route route.bin ready transport.log; do
+        for file in private public.der peer/public.der peer/route.bin route route.bin ready transport.log transport.host; do
             if [ -f "$file" ]; then unlink "$file"; fi
         done ;;
     *) exit 2 ;;

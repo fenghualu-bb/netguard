@@ -6,6 +6,17 @@ import (
 )
 
 func TestGuestOnly(t *testing.T) {
+	for _, host := range []string{"fresh-guest-name-here.trycloudflare.com", "0123456789abcd.lhr.life"} {
+		if !hostname.MatchString(host) {
+			t.Fatal("guest transport hostname")
+		}
+	}
+	for _, host := range []string{"localhost", "guest.example", "guest.trycloudflare.com.invalid",
+		"0123456789abcd.lhr.life:443", "user@0123456789abcd.lhr.life", "localhost.run", "127.0.0.1"} {
+		if hostname.MatchString(host) {
+			t.Fatal("unexpected guest transport")
+		}
+	}
 	allowed := map[string]bool{"claude.ai": true}
 	if destination("CONNECT claude.ai:443 HTTP/1.1", allowed) != "claude.ai" {
 		t.Fatal("valid probe denied")

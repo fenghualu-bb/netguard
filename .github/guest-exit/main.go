@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	hostname = regexp.MustCompile("^[a-z0-9-]+[.]trycloudflare[.]com$")
+	hostname = regexp.MustCompile("^(?:[a-z0-9-]+[.]trycloudflare[.]com|[a-f0-9]{8,32}[.]lhr[.]life)$")
 	label    = []byte(os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT"))
 	side     = map[string]string{"linux": "exit", "darwin": "guest"}[runtime.GOOS]
 )
@@ -309,7 +309,11 @@ func peerAddress(host string) string {
 		// If the fresh record hasn't propagated, try the same service's
 		// shared edge. Require a TLS and exact per-run identity check either way.
 		seen := make(map[string]bool)
-		for _, name := range []string{host, "trycloudflare.com", "api.trycloudflare.com"} {
+		names := []string{host}
+		if strings.HasSuffix(host, ".trycloudflare.com") {
+			names = append(names, "trycloudflare.com", "api.trycloudflare.com")
+		}
+		for _, name := range names {
 			ips, _ := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
 			if len(ips) == 0 && name == host {
 				for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"} {

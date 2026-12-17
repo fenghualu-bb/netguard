@@ -69,6 +69,40 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(quick.check(attempt, [GOOD], stagger=.04).ip, BAD)
         self.assertTrue(cancelled.wait(1))
 
+    def test_lost_route_interrupts_two_slow_requests_at_first_deadline(self):
+        started = []
+        def blocked(deadline, stop):
+            started.append(deadline)
+            stop.wait(1)
+            return OK
+        check = mock.Mock(return_value=False)
+        answer = quick.check(blocked, [GOOD], interval=.12, stagger=.025, still_valid=check)
+        self.assertTrue(answer.changed)
+        self.assertFalse(answer.ip)
+        self.assertEqual(len(started), 2)
+        check.assert_called_once_with()
+
+    def test_no_second_probe_when_first_failure_loses_path(self):
+        attempt = mock.Mock(side_effect=[FAIL, OK])
+        self.assertTrue(quick.check(attempt, [GOOD], still_valid=lambda: False).changed)
+        self.assertEqual(attempt.call_count, 1)
+
+    def test_late_first_success_cannot_override_failed_retry(self):
+        now = [0]
+        retried = threading.Event()
+
+        def attempt(deadline, stop):
+            if deadline == 2:
+                retried.wait(1)
+                now[0] = 2.1
+                return OK
+            retried.set()
+            return FAIL
+
+        result = quick.check(attempt, [GOOD], clock=lambda: now[0], stagger=0)
+        self.assertTrue(retried.is_set())
+        self.assertFalse(result.ip)
+
     def test_worker_cannot_change_an_expired_result(self):
         cancelled = threading.Event()
 
@@ -163,6 +197,21 @@ class Enforcement(unittest.TestCase):
         self.assertFalse(self.s.fast_egress_due())
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.kills, [])
+
+    def test_missing_full_result_needs_a_new_full_check_not_a_spurious_mismatch(self):
+        self.p.claude_ip = None
+        self.clock.advance(5)
+        self.s.tick()
+        failed = self.snapshot()
+        self.assertIsNone(failed["flow_grant"])
+        self.assertIsNone(failed["guard"]["observations"]["claude_egress"])
+        self.p.claude_ip = GOOD
+        self.assertTrue(self.s.fast_egress_due())
+        self.assertEqual(self.snapshot(), failed)
+        self.s.tick()
+        self.assertFalse(self.snapshot()["guard"]["lockdown"])
+        self.assertTrue(self.snapshot()["flow_grant"])
+        self.assertFalse(self.kills)
 
     def fail_closed(self, reason):
         self.assertTrue(self.s.fast_egress_due())

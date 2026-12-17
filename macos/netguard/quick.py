@@ -13,7 +13,7 @@ class Sample(NamedTuple):
     changed: bool = False
 
 
-def check(attempt, whitelist, *, clock=time.monotonic, interval=2.0, stagger=1.0):
+def check(attempt, whitelist, *, still_valid=None, clock=time.monotonic, interval=2.0, stagger=1.0):
     """Overlap a slow first request with one independent connection.
 
     No race-to-first-success: an out-of-policy observation on either connection
@@ -39,19 +39,27 @@ def check(attempt, whitelist, *, clock=time.monotonic, interval=2.0, stagger=1.0
 
     results = {}
     second = False
+    midpoint = start + interval
+    rechecked = False
     try:
-        launch(1, start + interval)
+        launch(1, midpoint)
         while True:
             now = clock()
             if now >= end:
                 return expired()
+            # Retain the route check that used to precede the serial retry.
+            # A second request in flight cannot defer it to the end of the round.
+            if not rechecked and (now >= midpoint or 1 in results):
+                rechecked = True
+                if still_valid is not None and not still_valid():
+                    return Sample(reason="TUN 路由、配置或授权变化", changed=True)
+                continue
             if not second and (results or now >= start + stagger):
                 second = True
-                # Two quick failures must not turn into a four-second wait.
-                if results:
-                    end = min(end, now + interval)
                 launch(2, end)
             until = end if second else start + stagger
+            if not rechecked:
+                until = min(until, midpoint)
             try:
                 number, sample = replies.get(timeout=max(0, until - clock()))
             except queue.Empty:
@@ -60,8 +68,16 @@ def check(attempt, whitelist, *, clock=time.monotonic, interval=2.0, stagger=1.0
                 return sample
             if sample.changed:
                 return Sample(reason=sample.reason, changed=True)
-            if clock() >= end:
+            now = clock()
+            if now >= end:
                 return expired()
+            if number == 1:
+                if sample.ip and now > midpoint:
+                    sample = Sample(reason="首轮核验超时")
+                if not sample.ip:
+                    # Even with a retry in flight, never wait longer after a
+                    # first failure than a sequential two-second retry.
+                    end = min(end, now + interval)
             results[number] = sample
             if not second and sample.ip:
                 return sample
