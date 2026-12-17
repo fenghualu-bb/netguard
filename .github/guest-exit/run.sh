@@ -27,7 +27,7 @@ case "$1" in
         # Look only inside this run, never read an artifact from a fork or another attempt.
         name="$2-$GITHUB_RUN_ATTEMPT"
         # Wait for this run's single allocated address, including DNS publication.
-        for i in $(seq 1 126); do
+        for i in $(seq 1 218); do
             if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir peer 2>/dev/null; then
                 test -s peer/public.der
                 exit 0

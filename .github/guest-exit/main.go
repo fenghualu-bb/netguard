@@ -60,7 +60,7 @@ func initIdentity() {
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(now.UnixNano()), Subject: pkix.Name{CommonName: side},
 		DNSNames: []string{side + ".test"}, KeyUsage: x509.KeyUsageDigitalSignature,
-		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(20 * time.Minute),
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(26 * time.Minute),
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
@@ -229,7 +229,7 @@ func serve() {
 	select {
 	case <-done:
 		fmt.Println("PASS authenticated session ended")
-	case <-time.After(13*time.Minute + 30*time.Second):
+	case <-time.After(23 * time.Minute):
 		log.Fatal("FAIL peer timed out")
 	}
 }
@@ -303,7 +303,7 @@ func ready(ctx context.Context, host, addr string) bool {
 func peerAddress(host string) string {
 	// Keep the same registered name. New DNS records may take several
 	// minutes to appear. This wait precedes all protection checks.
-	ctx, cancel := context.WithTimeout(context.Background(), 570*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 17*time.Minute)
 	defer cancel()
 	started := time.Now()
 	for ctx.Err() == nil {

@@ -23,7 +23,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # A newly registered temporary name can take minutes to propagate.
+    # This bound only covers guest setup and the isolated test run.
+    timeout-minutes: 25
     steps:
       - name: Require a GitHub-hosted runner
         run: |
