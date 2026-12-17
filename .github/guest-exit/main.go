@@ -1,0 +1,311 @@
+// One authenticated connection between the two disposable jobs. No credentials,
+// real destinations, response bodies or endpoint details are written to the log.
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+var (
+	hostname = regexp.MustCompile("^[a-z0-9-]+[.]trycloudflare[.]com$")
+	label    = []byte(os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT"))
+	side     = map[string]string{"linux": "exit", "darwin": "guest"}[runtime.GOOS]
+)
+
+func check(ok bool, message string) {
+	if !ok {
+		log.Fatal("FAIL ", message)
+	}
+}
+
+func read(path string) []byte {
+	b, err := os.ReadFile(path)
+	check(err == nil && len(b) > 0, "missing guest material")
+	return b
+}
+
+func write(path string, data []byte) {
+	check(os.WriteFile(path+".tmp", data, 0600) == nil && os.Rename(path+".tmp", path) == nil, "guest file")
+}
+
+func initIdentity() {
+	key, err := rsa.GenerateKey(rand.Reader, 3072)
+	check(err == nil, "key generation")
+	now := time.Now()
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(now.UnixNano()), Subject: pkix.Name{CommonName: side},
+		DNSNames: []string{side + ".test"}, KeyUsage: x509.KeyUsageDigitalSignature,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(20 * time.Minute),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	check(err == nil, "ephemeral certificate")
+	write("private", x509.MarshalPKCS1PrivateKey(key))
+	write("public.der", der)
+}
+
+func identity() (*tls.Config, *rsa.PrivateKey, *rsa.PublicKey) {
+	key, err := x509.ParsePKCS1PrivateKey(read("private"))
+	check(err == nil, "private key")
+	peer, err := x509.ParseCertificate(read("peer/public.der"))
+	check(err == nil, "peer certificate")
+	other, ok := peer.PublicKey.(*rsa.PublicKey)
+	check(ok && other.N.BitLen() == 3072, "peer key")
+	pool := x509.NewCertPool()
+	pool.AddCert(peer)
+	cfg := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{read("public.der")}, PrivateKey: key}},
+		MinVersion: tls.VersionTLS13, RootCAs: pool, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert, ServerName: "exit.test"}
+	return cfg, key, other
+}
+
+func public(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() &&
+		!netip.MustParsePrefix("100.64.0.0/10").Contains(ip) && !netip.MustParsePrefix("198.18.0.0/15").Contains(ip)
+}
+
+func destination(line string, allowed map[string]bool) string {
+	fields := strings.Fields(line)
+	if len(fields) != 3 || fields[0] != "CONNECT" || (fields[2] != "HTTP/1.1" && fields[2] != "HTTP/1.0") {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(fields[1])
+	host = strings.ToLower(host)
+	if err != nil || port != "443" || !allowed[host] || net.ParseIP(host) != nil {
+		return ""
+	}
+	return host
+}
+
+func pipe(a, b net.Conn) {
+	defer a.Close()
+	defer b.Close()
+	deadline := time.Now().Add(150 * time.Second)
+	a.SetDeadline(deadline)
+	b.SetDeadline(deadline)
+	done := make(chan struct{}, 2)
+	pump := func(dst, src net.Conn) { io.Copy(dst, io.LimitReader(src, 32<<20)); done <- struct{}{} }
+	go pump(a, b)
+	go pump(b, a)
+	<-done
+}
+
+// Only named HTTPS tests. Never resolve a caller-supplied arbitrary hostname.
+func forward(stream net.Conn, allowed map[string]bool) {
+	defer stream.Close()
+	stream.SetDeadline(time.Now().Add(10 * time.Second))
+	reader := bufio.NewReaderSize(stream, 8192)
+	line, err := reader.ReadSlice('\n')
+	if err != nil {
+		return
+	}
+	host := destination(string(line), allowed)
+	if host == "" {
+		io.WriteString(stream, "HTTP/1.1 403 Forbidden\r\n\r\n")
+		return
+	}
+	for i := 0; ; i++ {
+		data, err := reader.ReadSlice('\n')
+		if err != nil || i > 24 {
+			return
+		}
+		if string(data) == "\r\n" {
+			break
+		}
+	}
+	if reader.Buffered() != 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return
+	}
+	for _, ip := range ips {
+		if !public(ip) {
+			continue
+		}
+		out, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), "443"))
+		if err != nil {
+			continue
+		}
+		io.WriteString(stream, "HTTP/1.1 200 Connection established\r\n\r\n")
+		pipe(stream, out)
+		return
+	}
+	io.WriteString(stream, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+}
+
+func muxConfig() *yamux.Config {
+	c := yamux.DefaultConfig()
+	c.LogOutput = io.Discard
+	c.KeepAliveInterval = 7 * time.Second
+	c.ConnectionWriteTimeout = 12 * time.Second
+	c.MaxStreamWindowSize = 1024 * 1024
+	return c
+}
+
+func serve() {
+	cfg, _, _ := identity()
+	allowed := map[string]bool{}
+	for _, s := range strings.Fields(string(read("hosts"))) {
+		allowed[s] = true
+	}
+	var active atomic.Bool
+	done := make(chan struct{})
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ci" || active.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		conn := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
+		ws.SetReadLimit(2 << 20)
+		secure := tls.Server(conn, cfg)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		if secure.HandshakeContext(ctx) != nil || !active.CompareAndSwap(false, true) {
+			return
+		}
+		defer close(done)
+		session, err := yamux.Server(secure, muxConfig())
+		if err != nil {
+			return
+		}
+		defer session.Close()
+		fmt.Println("PASS one authenticated guest connected")
+		slots := make(chan struct{}, 64)
+		for count := 0; count < 1600; count++ {
+			stream, err := session.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case slots <- struct{}{}:
+				go func() { defer func() { <-slots }(); forward(stream, allowed) }()
+			default:
+				stream.Close()
+			}
+		}
+	}
+	server := &http.Server{Addr: "127.0.0.1:18941", Handler: http.HandlerFunc(handler),
+		ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
+	go func() { server.ListenAndServe() }()
+	select {
+	case <-done:
+		fmt.Println("PASS authenticated session ended")
+	case <-time.After(9 * time.Minute):
+		log.Fatal("FAIL peer timed out")
+	}
+}
+
+func connect() {
+	cfg, key, _ := identity()
+	plain, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, key, read("peer/route.bin"), label)
+	check(err == nil && hostname.Match(plain), "rendezvous")
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+	defer cancel()
+	var ws *websocket.Conn
+	for ctx.Err() == nil {
+		ws, _, err = websocket.Dial(ctx, "wss://"+string(plain)+"/ci", nil)
+		if err == nil {
+			break
+		}
+		time.Sleep(3 * time.Second)
+	}
+	check(ws != nil && err == nil, "test transport unavailable")
+	defer ws.CloseNow()
+	raw := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
+	ws.SetReadLimit(2 << 20)
+	secure := tls.Client(raw, cfg)
+	check(secure.HandshakeContext(ctx) == nil, "exit identity")
+	session, err := yamux.Client(secure, muxConfig())
+	check(err == nil, "test session")
+	defer session.Close()
+	_, err = session.Ping()
+	check(err == nil, "peer confirmation")
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(err == nil, "local listener")
+	defer listener.Close()
+	// Persist only a VM-private ephemeral port and the transport peer for route exclusion.
+	ips, err := net.LookupIP(string(plain))
+	check(err == nil, "transport resolution")
+	addrs := []string{}
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			addrs = append(addrs, ip.String()+"/32")
+		}
+	}
+	data, err := json.Marshal(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "transport": addrs})
+	check(err == nil && len(addrs) > 0, "route info")
+	write("ready", data)
+	go func() { <-session.CloseChan(); listener.Close() }()
+	for {
+		c, err := listener.Accept()
+		check(err == nil, "test channel closed")
+		go func() {
+			stream, err := session.Open()
+			if err != nil {
+				c.Close()
+				return
+			}
+			pipe(c, stream)
+		}()
+	}
+}
+
+func main() {
+	log.SetFlags(0)
+	check(os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("GUEST_HOSTING") == "github-hosted" &&
+		os.Getenv("GITHUB_REF") == "refs/heads/test/macos-pf-ne-20261217" && os.Getenv("GITHUB_RUN_ID") != "" &&
+		os.Geteuid() != 0 && len(os.Args) == 2 && side != "", "requires a disposable hosted test runner")
+	switch os.Args[1] {
+	case "init":
+		initIdentity()
+	case "seal":
+		check(side == "exit", "server only")
+		_, _, other := identity()
+		host := strings.TrimSpace(string(read("route")))
+		check(hostname.MatchString(host), "tunnel host")
+		encrypted, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, other, []byte(host), label)
+		check(err == nil, "seal")
+		write("route.bin", encrypted)
+	case "exit":
+		check(side == "exit", "server only")
+		serve()
+	case "guest":
+		check(side == "guest", "client only")
+		connect()
+	default:
+		check(false, "unknown command")
+	}
+}

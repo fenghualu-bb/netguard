@@ -1,0 +1,76 @@
+name: NetGuard independent exit
+on:
+  push:
+    branches: [test/macos-pf-ne-20261217]
+    paths:
+      - .github/guest-exit/**
+      - .github/workflows/guest-exit.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: netguard-guest-exit
+  cancel-in-progress: false
+jobs:
+  pair:
+    if: github.repository == 'fenghualu-bb/netguard' && github.event_name == 'push'
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Require a GitHub-hosted runner
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          echo "GUEST_HOSTING=${{ runner.environment }}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Prepare separate one-run identities and test destination restrictions
+        run: bash .github/guest-exit/run.sh setup
+      - name: Publish only the Mac's ephemeral public certificate
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pair/public.der
+          retention-days: 1
+          if-no-files-found: error
+      - name: Match the Mac in this run
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/guest-exit/run.sh peer guest
+      - name: Start the limited HTTPS test service
+        if: runner.os == 'Linux'
+        run: bash .github/guest-exit/run.sh seal
+      - name: Publish the exit public certificate and encrypted rendezvous
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: exit-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pair/public.der
+            ${{ runner.temp }}/pair/route.bin
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait for authenticated session termination
+        if: runner.os == 'Linux'
+        run: bash .github/guest-exit/run.sh finish
+      - name: Match the exit in this run
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/guest-exit/run.sh peer exit
+      - name: Check egress on the disposable Mac
+        if: runner.os == 'macOS'
+        run: bash .github/guest-exit/run.sh guest
+      - name: End test services and remove ephemeral keys
+        if: always()
+        run: bash .github/guest-exit/run.sh cleanup
