@@ -4,11 +4,8 @@ on:
     branches: [test/macos-pf-ne-20261217]
     paths:
       - .github/guest-exit/**
-      - .github/workflows/guest-exit.yml
-      - macos/netguard/**
-      - macos/ci/desktop.py
-      - macos/ci/test-desktop.sh
-      - macos/install.sh
+      - .github/workflows/**
+      - macos/**
 permissions:
   contents: read
   actions: read

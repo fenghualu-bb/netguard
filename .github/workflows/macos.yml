@@ -4,7 +4,8 @@ on:
   push:
     paths:
       - "macos/**"
-      - ".github/workflows/macos.yml"
+      - ".github/workflows/**"
+      - ".github/guest-exit/**"
   pull_request:
     paths:
       - "macos/**"

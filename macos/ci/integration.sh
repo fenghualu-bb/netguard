@@ -307,8 +307,9 @@ import os
 from netguard import service
 s = service.Service()
 assert not s.read_state()['killswitch'] and not s.read_state()['pending']
-s.preflight = lambda: ($GID, 'utun99', s.inspector().identity(), s.read_state()['claude_block'])
 s.probes.tun_interface = s.probes.route_interface = lambda: 'utun99'
+s.probes.tun_binding = lambda name: 'fixture-tun-99' if name == 'utun99' else None
+s.preflight = lambda: ($GID, 'utun99', 'fixture-tun-99', s.inspector().identity(), s.read_state()['claude_block'])
 s.probes.tun_addresses = lambda domains: []
 def interrupt(*args, **kwargs):
     st = s.read_state()
