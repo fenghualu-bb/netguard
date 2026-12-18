@@ -196,22 +196,22 @@ class Transport(unittest.TestCase):
                     self.assertFalse(result.ip or result.timed_out)
                     self.assertNotIn(BAD, str(result))
 
-    def test_curl_has_time_to_report_before_process_and_round_deadlines(self):
+    def test_curl_has_time_to_report_before_worker_cleanup(self):
         def limits(budget):
             with mock.patch.object(probes.time, "monotonic", return_value=10.0):
                 self.trace(budget=budget)
             args = self.runner.call_args.args[0]
             duration = float(args[args.index("--max-time") + 1])
             process = self.runner.call_args.kwargs["timeout"]
-            self.assertGreaterEqual(process - duration, .048)
-            self.assertLess(process, budget)
+            self.assertAlmostEqual(process - duration, .25)
+            self.assertLess(duration, budget)
             return duration
 
         first = limits(2)
         second = .15 + limits(4 - .15)
         self.assertGreaterEqual(first, 1.95)
-        self.assertGreaterEqual(second, 3.90)
-        self.assertGreater(first + 2 - second, .04)
+        self.assertGreaterEqual(second, 3.85)
+        self.assertGreater(first + 2 - second, .09)
 
     def test_stage_timings_record_only_completed_parts(self):
         x = self.trace(data="ip=" + GOOD + "\n\n200 0.020000 0.130000 0.231000")
@@ -233,7 +233,7 @@ class Transport(unittest.TestCase):
         self.assertEqual(args[-1], self.cfg["claude_check_url"])
         self.assertEqual(args[args.index("--resolve")+1], "claude.ai:443:198.18.0.8")
         self.assertEqual(args[args.index("--noproxy")+1], "*")
-        self.assertLessEqual(self.runner.call_args.kwargs["timeout"], 2)
+        self.assertLessEqual(float(args[args.index("--max-time")+1]), 2)
         self.assertFalse(set(args).intersection(("-k", "--insecure", "--proxy", "--location", "--socks5-hostname")))
         self.assertEqual(self.p.why, {})
 

@@ -456,10 +456,9 @@ class Probes:
         current, name, addr = target
         if current != tun:
             return quick.Sample(stages=stages, reason="TUN 变化", changed=True)
-        # The overlapping retry has a longer budget. Finish it ~50 ms ahead
-        # of first-timeout + 2 s instead of racing that decision timer. Give
-        # curl time to emit its structured result before Python kills it.
-        reserve = 0.100 if deadline - started > 2.0 else 0.050
+        # The overlapping retry has a longer budget. Reserve time for curl
+        # startup, the final route lookup and dispatch even on a busy host.
+        reserve = 0.150 if deadline - started > 2.0 else 0.050
         left = deadline - time.monotonic() - reserve
         if stop.is_set() or left < 0.05:
             return quick.Sample(stages=stages, reason="解析耗时过长")
@@ -468,7 +467,10 @@ class Probes:
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", "%.3f" % left,
                 "--resolve", name + ":443:" + addr, "--max-filesize", "8192",
                 "--write-out", "\\n%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}", url]
-        result = self.runner(args, timeout=left + 0.049)
+        # Do not race curl's own timer while collecting its final status.
+        # This bounds worker cleanup only. quick.check owns the independent
+        # hard decision deadline and rejects late or incomplete responses.
+        result = self.runner(args, timeout=left + 0.250)
         data = result.stdout if isinstance(result.stdout, str) else ""
         body, _, summary = data.rpartition("\n")
         code, stages = trace_stages(summary, resolved)

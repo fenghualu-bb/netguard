@@ -430,6 +430,9 @@ def rescue_test(external):
         delayed = STALL.exists()
         sample = probe.quick_trace(config.DEFAULTS['claude_check_url'], tun, deadline, stop)
         samples.append((delayed, sample))
+        print('OBS guest trace', 'delayed' if delayed else 'fresh',
+              'timeout' if sample.timed_out else 'matched' if sample.ip == external else
+              'veto' if sample.changed else 'missing', '%.3fs' % (time.monotonic() - start), flush=True)
         return sample
 
     def midpoint():
