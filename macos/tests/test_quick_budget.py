@@ -107,6 +107,22 @@ class QuickBudget(unittest.TestCase):
         self.assertEqual(trace.now, 2)
         self.assertTrue(trace.stop.is_set())
 
+    def test_scheduler_stall_past_both_deadlines_never_accepts_queued_success(self):
+        class Stalled(Schedule):
+            def get(self, timeout):
+                if len(self.requests) == 2:
+                    self.now = 4.01
+                    raise queue.Empty
+                return super().get(timeout)
+
+        trace = Stalled((1, GOOD), (1, GOOD))
+        result = trace.run(valid=False)
+        self.assertIn("超时", result.reason)
+        self.assertFalse(result.ip)
+        self.assertEqual(trace.requests, [(0, 2), (.15, 4)])
+        self.assertEqual(trace.validated, [])
+        self.assertTrue(trace.stop.is_set())
+
     def test_early_failure_retains_shorter_retry_deadline(self):
         trace = Schedule((.05, TIMEOUT), (2.1, GOOD))
         self.assertFalse(trace.run().ip)

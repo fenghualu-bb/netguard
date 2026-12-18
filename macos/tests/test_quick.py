@@ -1,6 +1,7 @@
 """Scripted probes, no real sockets, processes, system DNS, or firewall changes."""
 import json
 from pathlib import Path
+import queue
 import subprocess
 import threading
 import time
@@ -70,16 +71,32 @@ class Scheduling(unittest.TestCase):
         self.assertTrue(cancelled.wait(1))
 
     def test_lost_route_interrupts_two_slow_requests_at_first_deadline(self):
-        started = []
+        # Synchronize actual worker threads, but advance the scheduler to
+        # each timer explicitly. Host load must not skip the midpoint.
+        started, cancelled = queue.Queue(), queue.Queue()
+        now, deadlines = [0.0], []
+
         def blocked(deadline, stop):
-            started.append(deadline)
-            stop.wait(1)
+            started.put(deadline)
+            if stop.wait(5):
+                cancelled.put(deadline)
             return OK
+
+        def timer(timeout):
+            deadlines.append(started.get(timeout=5))
+            now[0] += timeout
+            raise queue.Empty
+
+        replies = queue.Queue()
         check = mock.Mock(return_value=False)
-        answer = quick.check(blocked, [GOOD], interval=.12, stagger=.025, still_valid=check)
+        with mock.patch.object(replies, 'get', side_effect=timer), \
+                mock.patch.object(quick.queue, 'Queue', return_value=replies):
+            answer = quick.check(blocked, [GOOD], clock=lambda: now[0], still_valid=check)
         self.assertTrue(answer.changed)
         self.assertFalse(answer.ip)
-        self.assertEqual(len(started), 2)
+        self.assertEqual(now[0], 2)
+        self.assertEqual(deadlines, [2, 4])
+        self.assertEqual(sorted(cancelled.get(timeout=5) for _ in range(2)), deadlines)
         check.assert_called_once_with()
 
     def test_no_second_probe_when_first_failure_loses_path(self):
