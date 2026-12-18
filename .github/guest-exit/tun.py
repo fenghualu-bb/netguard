@@ -677,6 +677,17 @@ def timeout_test(external, capture):
     print('PASS same path and exit recovered automatically, fresh grant and no Desktop restart', flush=True)
 
 
+def reconnect_guest(core, external, capture):
+    # During this guest-only outage the physical connection can carry
+    # Actions worker heartbeats. Do not exempt additional destinations.
+    d.require(locked() and not d.desktop(), 'expected guest isolation')
+    time.sleep(12)
+    d.require(locked() and not d.desktop(), 'lost isolation during outage')
+    capture.phase = 'recovery'
+    core.call('listener.start')
+    recover(external, auto=True)
+
+
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
     d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
@@ -690,11 +701,9 @@ def exercise(core, port, trace, baseline, external, capture):
     rescue_test(external)
     install(external)
     d.wait(lambda: protected(external), 40, 'initial protected grant')
-    timeout_test(external, capture)
     capture.phase = 'healthy'
     launch(core, port, external)
     desktop_timeout_test(external, capture)
-    delay_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
     capture.phase = 'tun-loss'
     start = time.monotonic()
@@ -709,9 +718,18 @@ def exercise(core, port, trace, baseline, external, capture):
     print('PASS unrelated HTTPS on original VM egress while Claude remains isolated', flush=True)
     canaries(known[0])
     d.require(locked(), 'lost isolation during negative controls')
-    capture.phase = 'recovery'
-    core.call('listener.start')
-    recover(external, auto=True)
+    reconnect_guest(core, external, capture)
+    launch(core, port, external)
+    delay_test(external, capture)
+    d.mark('repeat guest TUN outage with the same Desktop after sustained jitter')
+    capture.phase = 'tun-loss-after-jitter'
+    start = time.monotonic()
+    core.call('listener.stop')
+    d.wait(lambda: not PROBE.tun_interface(), 8, 'TUN still present after jitter')
+    assert_isolation(start, 15)
+    d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong isolation cause after jitter')
+    d.online()
+    reconnect_guest(core, external, capture)
     launch(core, port, external)
     d.mark('cut only relay streams with TUN and local proxy still running')
     capture.phase = 'relay-loss'
@@ -727,6 +745,13 @@ def exercise(core, port, trace, baseline, external, capture):
         OUTAGE.unlink()
     capture.phase = 'relay-recovery'
     recover(external)
+    d.mark('verify idle guest TUN loss before the sustained timeout drill')
+    core.call('listener.stop')
+    d.wait(lambda: not PROBE.tun_interface() and locked(), 15, 'missing idle isolation')
+    d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong idle isolation cause')
+    d.online()
+    reconnect_guest(core, external, capture)
+    timeout_test(external, capture)
     checked(SUDO + [d.NG, 'verify'], 'final full verification')
     d.require(PROBE.claude_egress(config.DEFAULTS['claude_check_url']) == external and not d.desktop(), 'final state')
     print('PASS final full verification and Claude trace, Desktop stayed closed', flush=True)
