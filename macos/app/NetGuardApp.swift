@@ -1509,7 +1509,7 @@ struct ProcessCard: View {
     let sample: ProcessSample
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 9) {
                 Kicker("Claude 进程")
                 Spacer(minLength: 0)
@@ -1524,7 +1524,7 @@ struct ProcessCard: View {
             Button { model.showProcesses() } label: {
                 HStack(alignment: .lastTextBaseline, spacing: 14) {
                     Text(sample.countText)
-                        .font(.system(size: 64, weight: .bold)).kerning(-2.5).monospacedDigit()
+                        .font(.system(size: 56, weight: .bold)).kerning(-2).monospacedDigit()
                         .foregroundStyle(sample.count == nil ? Color.secondary : processAccent)
                         .lineLimit(1).minimumScaleFactor(0.45)
                     VStack(alignment: .leading, spacing: 3) {
@@ -1564,7 +1564,7 @@ struct ProcessCard: View {
             }
             .font(.caption).foregroundStyle(quietText)
         }
-        .padding(.horizontal, 20).padding(.vertical, 18)
+        .padding(.horizontal, 20).padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .card()
     }
@@ -1625,13 +1625,13 @@ struct ProtectionCard: View {
                 Text(model.summaryTitle).font(.callout).foregroundStyle(Color.primary.opacity(0.8))
                     .lineLimit(2).help(model.summaryTitle)
             }
-            Spacer(minLength: 0)
             if model.overall == .stale {
                 Text(model.headline).font(.callout).foregroundStyle(quietText)
                     .lineLimit(3).help(model.headline)
             } else {
-                exitBlock
+                exitBlock.padding(.top, 2)
             }
+            Spacer(minLength: 0)
             Rectangle().fill(color.opacity(0.18)).frame(height: 1)
             HStack(spacing: 5) {
                 Button { model.page = .records } label: {
@@ -1646,9 +1646,8 @@ struct ProtectionCard: View {
             }
             .font(.caption).foregroundStyle(quietText)
         }
-        .padding(.horizontal, 20).padding(.vertical, 18)
+        .padding(.horizontal, 20).padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .frame(minHeight: 218)
         .background {
             ZStack(alignment: .topTrailing) {
                 panelFill
@@ -2917,6 +2916,7 @@ struct WorkbenchView: View {
                     HStack(spacing: 10) {
                         Image(systemName: page.icon)
                             .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(selected ? processAccent : quietText)
                             .frame(width: 18).accessibilityHidden(true)
                         Text(page.rawValue)
                         Spacer(minLength: 0)
@@ -2924,12 +2924,12 @@ struct WorkbenchView: View {
                             Text(model.sample.countText)
                                 .font(.system(size: 12, weight: .bold)).monospacedDigit()
                                 .padding(.horizontal, 7).frame(minWidth: 24, minHeight: 20)
-                                .foregroundStyle(selected ? inkText : processAccent)
-                                .background((selected ? inkText.opacity(0.16) : processAccent.opacity(0.12)), in: Capsule())
+                                .foregroundStyle(processAccent)
+                                .background(processAccent.opacity(0.12), in: Capsule())
                                 .help(model.sample.desktopLabel)
                         } else if page == .whitelist, let count = model.status?.whitelist?.count {
                             Text("\(count)").font(.caption.monospacedDigit())
-                                .foregroundStyle(selected ? inkText.opacity(0.75) : quietText)
+                                .foregroundStyle(quietText)
                                 .frame(minWidth: 24)
                         } else if page == .records, model.status?.guardInfo?.lockdown == true {
                             Circle().fill(Color.red).frame(width: 7, height: 7)
@@ -2939,12 +2939,14 @@ struct WorkbenchView: View {
                     .padding(.horizontal, 11).frame(height: 34)
                     .background {
                         if selected {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(inkFill)
-                                .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(panelFill)
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.07)))
+                                .shadow(color: .black.opacity(0.06), radius: 3, y: 1)
                         }
                     }
                     .contentShape(Rectangle())
-                    .foregroundStyle(selected ? inkText : Color.primary.opacity(0.82))
+                    .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.72))
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
