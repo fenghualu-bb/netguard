@@ -41,6 +41,7 @@ class FakePfctl:
         self.direct_ops = []
         self.main_extra = []      # extra main-ruleset lines after the com.apple/* anchor
         self.foreign = {}         # other anchor name -> rules text (siblings or main anchors)
+        self.packets = {"ng_block_all": 0, "ng_direct_block": 0}
 
     def rules_output(self):
         out = []
@@ -130,7 +131,8 @@ class FakePfctl:
                 self.tokens.remove(a[1])
             return ok()
         if a[-2:] == ["-s", "labels"]:
-            return ok()
+            return ok("".join("%s 900 %d 0 0 0 0 0 0\n" % (name, count)
+                               for name, count in self.packets.items()))
         raise AssertionError("unexpected pfctl call %r" % args)
 
     def reboot(self):
@@ -228,6 +230,13 @@ class FakeProbes:
     def direct_bypass(self, iface, target):
         return self.bypass
 
+    def direct_probe(self, iface, target):
+        if self.bypass:
+            return subprocess.CompletedProcess([], 0, "200", "")
+        label = "ng_direct_block" if target in (self.pf.direct or ()) else "ng_block_all"
+        self.pf.packets[label] += 1
+        return subprocess.CompletedProcess([], 7, "000", "")
+
     def dns_ok(self, name="www.apple.com"):
         return self.dns
 
@@ -296,6 +305,7 @@ def make_service(testcase, whitelist=("203.0.113.10",), **cfg_overrides):
     cfg = config.validate(data)
     pf_runner = FakePfctl()
     probes = FakeProbes(cfg)
+    probes.pf = pf_runner
     clock = Clock()
     kills = []
     notes = []

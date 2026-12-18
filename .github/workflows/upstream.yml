@@ -10,6 +10,10 @@ on:
       - .github/workflows/upstream.yml
       - macos/ci/upstream.py
       - macos/netguard/pkgtrust.py
+      - macos/netguard/updater.py
+      - macos/upstream/claudeguard.json
+      - macos/tests/test_updater.py
+      - macos/tests/test_upstream_compat.py
       - macos/tests/test_upstream_supply.py
 
 permissions:
@@ -24,7 +28,10 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
-      - run: cd macos && /usr/bin/python3 -B -m unittest discover -s tests -p 'test_upstream_supply.py' -v
+      - run: |
+          cd macos
+          /usr/bin/python3 -B -m unittest discover -s tests -p 'test_upstream_supply.py' -v
+          /usr/bin/python3 -B -m unittest discover -s tests -p 'test_updater.py' -v
 
   discover:
     name: Resolve release without executing upstream code

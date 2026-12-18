@@ -55,6 +55,14 @@ def read():
     return decode(data)
 
 
+def read_with_grant():
+    """For reporting only. Compare permission against the very same snapshot."""
+    data = _read(paths.STATE)
+    issued = (data or {}).get("flow_grant")
+    state, guard = decode(data)
+    return state, guard, issued
+
+
 def decode(data):
     """Validate a single snapshot. As with read(), consume its one-use permission field."""
     if data is not None and not {"killswitch", "claude_block", "direct"} <= data.keys():

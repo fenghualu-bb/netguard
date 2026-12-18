@@ -138,23 +138,27 @@ def normalize_whitelist_entry(entry):
         raise ConfigError("白名单含无效 IP：%r" % (entry,))
 
 
-def ip_in_whitelist(ip, whitelist):
-    if not ip:
-        return False
+def matching_entry(ip, whitelist):
+    if not isinstance(ip, str) or not ip:
+        return None
     try:
         addr = ipaddress.ip_address(ip.strip())
     except ValueError:
-        return False
+        return None
     for entry in whitelist:
         try:
             if "/" in entry:
                 if addr in ipaddress.ip_network(entry, strict=False):
-                    return True
+                    return entry
             elif addr == ipaddress.ip_address(entry):
-                return True
+                return entry
         except ValueError:
             continue
-    return False
+    return None
+
+
+def ip_in_whitelist(ip, whitelist):
+    return matching_entry(ip, whitelist) is not None
 
 
 def migrate(data):

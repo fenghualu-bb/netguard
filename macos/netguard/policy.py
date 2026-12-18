@@ -41,13 +41,14 @@ def status_view(status, now):
     elif phase in ("protected", "isolated") and not fresh(status.get("updated_at"), now):
         phase = "unverified"
     elif phase == "protected" and not (
+            status.get("flow_authorized", True) is True and
             fresh(guard.get("last_verified"), now) and fresh(guard.get("last_check"), now)
             and guard.get("enabled") is True and not guard.get("lockdown") and not guard.get("last_findings")
             and status.get("wanted_killswitch") is True and status.get("killswitch_complete") is True
             and not status.get("claude_block")):
         phase = "unverified"
     if phase != status.get("phase"):
-        return dict(status, phase=phase, observations={})
+        return dict(status, phase=phase, observations={}, flow_authorized=False)
     return status
 
 

@@ -13,9 +13,11 @@ class Sample(NamedTuple):
     changed: bool = False
 
 
-def check(attempt, whitelist, *, still_valid=None, stats=None, clock=time.monotonic, interval=2.0, stagger=0.5):
+def check(attempt, whitelist, *, still_valid=None, stats=None, clock=time.monotonic, interval=2.0, stagger=0.15):
     """Overlap a slow first request with one independent connection.
 
+    A 150 ms head start keeps a single request on the fast path and leaves
+    the retry up to 3.85 s within the same 4 s absolute deadline.
     No race-to-first-success: an out-of-policy observation on either connection
     vetoes a good one. Only the caller consumes results, never a late worker.
     """

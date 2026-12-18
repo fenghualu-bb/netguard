@@ -78,6 +78,12 @@ struct NGClaudeGuard: Decodable {
 }
 
 struct NGObs: Decodable {
+    var checked_at: Double?
+    var identity: String?
+    var tun_binding: String?
+    var path_changed: Bool?
+    var ordinary_whitelist_entry: String?
+    var claude_whitelist_entry: String?
     var egress: String?
     var egress_ok: Bool?
     var claude_egress: String?
@@ -98,8 +104,17 @@ struct NGObs: Decodable {
 
     /// Whether the ordinary exit decides anything; false = shown for information only.
     var ordinaryChecked: Bool { egress_checked != false }
-    /// The ordinary exit's verdict as the UI weighs it (passes when it is not checked).
-    var ordinaryOK: Bool? { ordinaryChecked ? egress_ok : true }
+    /// The daemon parses CIDR and IPv6. Keep a matched probe distinct from an authorized flow.
+    func matchLabel(_ entry: String) -> String {
+        var routes = [String]()
+        if entry == ordinary_whitelist_entry && egress_ok == true && egress?.isEmpty == false {
+            routes.append("普通流量")
+        }
+        if entry == claude_whitelist_entry && claude_egress_ok == true && claude_egress?.isEmpty == false {
+            routes.append("claude.ai")
+        }
+        return routes.joined(separator: " · ")
+    }
 
     var exitMissingFromClaudeGuard: String? {
         guard egress_ok == true, claudeguard?.fresh == true,
@@ -203,6 +218,26 @@ struct NGDirectCheck: Decodable {
     var at: Double?
     var via: String?
     var moved: [String]?
+    var primary: Bool?
+    var main_complete: Int?
+    var main_total: Int?
+
+    var anomaly: Bool { moved?.isEmpty == false }
+    var primaryVerified: Bool { primary == true && moved?.isEmpty == true }
+
+    var summary: (text: String, tone: Tone) {
+        if let ips = moved, !ips.isEmpty {
+            return ("发现官方网段外的主站地址 " + ips.joined(separator: "、"), .bad)
+        }
+        guard primaryVerified else { return ("claude.ai 的地址尚未完整核验", .warn) }
+        guard let done = main_complete, let count = main_total, done > 0, count >= done,
+              let at, at > 0, at <= Date().timeIntervalSince1970 else {
+            return ("主站域名核验记录不完整", .warn)
+        }
+        let label = "\(done)/\(count) 个主站域名已核验"
+        if done < count { return ("\(label)，其余待确认", .warn) }
+        return ("\(label)，均在官方网段内（\(fmtTime(at))）", .ok)
+    }
 }
 
 struct NGSource: Decodable {
@@ -291,6 +326,8 @@ struct NGQuick: Decodable {
 }
 
 struct NGStatus: Decodable {
+    var status_version: Int?
+    var flow_authorized: Bool?
     var phase: String?
     var verification_ttl: Double?
 
@@ -309,10 +346,63 @@ struct NGStatus: Decodable {
 
     func verificationFresh(at now: Double) -> Bool {
         guard let proof = guardInfo?.last_verified, let check = guardInfo?.last_check,
-              let heartbeat = updatedAt, let ttl = verification_ttl, ttl > 0 else { return false }
+              let heartbeat = updatedAt, let ttl = verification_ttl, ttl > 0, ttl <= 30,
+              proof <= check, check <= heartbeat else { return false }
         return guardInfo?.check_error == nil && [proof, check, heartbeat].allSatisfy {
             $0 > 0 && now >= $0 && now - $0 < ttl
         }
+    }
+
+    var proxyVerified: Bool {
+        guard let o = observations, let tun = o.tun, !tun.isEmpty else { return false }
+        return o.proxy_up == true && o.proxy_down_direct != true && o.path_changed != true
+            && o.core?.running == true && o.core?.privileged == true && o.route == tun
+            && o.tun_binding?.isEmpty == false && o.identity?.isEmpty == false
+            && o.flclash?.ambiguous != true && (requireGlobalMode == false || o.flclash?.mode == "global")
+    }
+
+    var rulesVerified: Bool {
+        wantedKillswitch == true && killswitchComplete == true && integrity?.complete == true
+            && integrity?.token_live == true && integrity?.pf_enabled == true
+            && integrity?.main_anchor_ref == true && integrity?.rules_match == true
+            && (integrity?.rule_count ?? 0) > 0
+    }
+
+    var exitsVerified: Bool {
+        guard let o = observations, let list = whitelist, o.egress_checked != nil,
+              let entry = o.claude_whitelist_entry, list.contains(entry),
+              o.claude_egress?.isEmpty == false, o.claude_egress_ok == true else { return false }
+        if !o.ordinaryChecked { return true }
+        guard let ordinary = o.ordinary_whitelist_entry, list.contains(ordinary) else { return false }
+        return o.egress?.isEmpty == false && o.egress_ok == true
+    }
+
+    var directSummary: (text: String, tone: Tone) {
+        directCheck?.summary ?? ("待核对主站地址", .warn)
+    }
+
+    var directPending: Bool {
+        direct == true && directSummary.tone == .warn
+    }
+
+    /// A partial secondary DNS report is a warning, independent of the daemon's launch decision.
+    var authorizationIssue: String? {
+        if !proxyVerified { return "代理或 TUN 路由未确认" }
+        if direct == true && directCheck?.primaryVerified != true { return directSummary.text }
+        if status_version != 2 || flow_authorized == nil { return "尚未收到新连接授权状态" }
+        if flow_authorized != true { return "后台未授权 Claude 新连接" }
+        if !exitsVerified { return "出口与白名单的匹配记录不完整" }
+        if observations?.checked_at != guardInfo?.last_verified { return "出口与授权的核验时间不一致" }
+        return nil
+    }
+
+    func ready(at now: Double) -> Bool {
+        guard phase == "protected", verificationFresh(at: now), rulesVerified,
+              guardInfo?.enabled == true, guardInfo?.lockdown == false,
+              guardInfo?.last_findings?.isEmpty == true, guardInfo?.manual_required != true,
+              claudeBlock == false, realip != true, directCheck?.anomaly != true,
+              authorizationIssue == nil else { return false }
+        return requireClaudeguard == false || claudeGuardStatus(self).tone == .ok
     }
 
     var version: String?
@@ -340,6 +430,7 @@ struct NGStatus: Decodable {
     var quick_checks: [NGQuick]?
 
     enum CodingKeys: String, CodingKey {
+        case status_version, flow_authorized
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
         case directBlock = "direct_block"
@@ -541,7 +632,7 @@ final class Model: ObservableObject {
     }
 
     var displayColor: Color {
-        if status?.phase == "isolated" && status?.killswitchComplete == true &&
+        if status?.phase == "isolated" && status?.rulesVerified == true && status?.directCheck?.anomaly != true &&
             status?.guardInfo?.check_error == nil && (lockCause == .timeout || lockCause == .missing) {
             return adaptive(0xA85A07, 0xFFAB51)
         }
@@ -560,16 +651,18 @@ final class Model: ObservableObject {
 
     var resolution: String {
         guard let s = status, let g = s.guardInfo else { return "等待后台返回状态。" }
-        if s.killswitchComplete != true || g.check_error != nil || s.phase == "degraded" {
+        if !s.rulesVerified || g.check_error != nil || s.phase == "degraded" {
             return "保持隔离，先完成自检并确认保护规则完整。"
         }
         if proxyOffIsolation { return "其他程序可能直连。代理恢复后会重新核验，全部检查通过才会解除隔离。" }
-        if s.observations?.proxy_up != true { return "等待代理隧道和出口恢复，再重新核验。" }
+        if !s.proxyVerified { return "等待代理隧道和出口恢复，再重新核验。" }
+        if s.directCheck?.anomaly == true || (s.direct == true && s.directCheck?.primaryVerified != true) {
+            return "保持隔离，等待 Claude 主站地址核验通过。"
+        }
         if s.observations?.claude_egress_ok == false, s.observations?.claude_egress != nil {
             return "请先恢复已加入白名单的代理出口。"
         }
-        if s.observations?.claude_egress_ok == true, s.observations?.claude_egress != nil,
-           g.last_findings?.isEmpty == true {
+        if s.exitsVerified && g.last_findings?.isEmpty == true {
             return "最近检测的 Claude 出口已匹配。仍在隔离，点击“核验并解锁”完成全部检查。"
         }
         return "保持隔离，等异常消失后点击“核验并解锁”。"
@@ -583,20 +676,14 @@ final class Model: ObservableObject {
     var overall: Overall {
         guard let s = status, age >= 0, age < 60 else { return .stale }
         if s.phase == "degraded" || s.guardInfo?.check_error != nil { return .bad }
-        if s.phase == "initializing" || s.phase == "unverified" { return .warn }
         if s.phase == "protected" && !s.verificationFresh(at: Date().timeIntervalSince1970) { return .stale }
         if s.phase == "isolated" && age >= 30 { return .stale }
+        if s.directCheck?.anomaly == true { return .bad }
+        if s.wantedKillswitch == true && !s.rulesVerified { return .bad }
         if proxyOffIsolation { return .warn }
         if s.guardInfo?.lockdown == true { return .bad }
-        if s.wantedKillswitch == true && s.killswitchComplete != true { return .bad }
-        if s.wantedKillswitch != true { return .off }
-        if s.realip == true || s.claudeBlock == true || s.guardInfo?.enabled == false { return .warn }
-        if !(s.guardInfo?.last_findings ?? []).isEmpty { return .warn }
-        if s.observations?.ordinaryOK != true || s.observations?.claude_egress_ok != true { return .warn }
-        let guardStatus = claudeGuardStatus(s)
-        if guardStatus.tone != .ok && guardStatus.tone != .neutral { return .warn }
-        return s.phase == "protected" && s.guardInfo?.enabled == true && s.guardInfo?.lockdown == false
-            && s.claudeBlock == false ? .ok : .warn
+        if s.wantedKillswitch == false { return .off }
+        return s.ready(at: Date().timeIntervalSince1970) && !s.directPending ? .ok : .warn
     }
 
     var headline: String {
@@ -606,6 +693,8 @@ final class Model: ObservableObject {
         if let error = s.guardInfo?.check_error { return error }
         if s.phase == "degraded" { return "无法确认保护完整性，请保持当前网络设置并检查防护记录" }
         if overall == .stale { return "上次验证已过期，正在等待可信出口" }
+        if s.directCheck?.anomaly == true { return s.directSummary.text }
+        if s.wantedKillswitch == true && !s.rulesVerified { return "断网保护未完整核验" }
         if s.phase == "initializing" { return "等待首次完整核验" }
         if s.phase == "unverified" { return s.guardInfo?.last_findings?.first ?? "当前出口尚未通过核验" }
         if proxyOffIsolation { return "代理已断开：Claude 已隔离，其他程序可直连" }
@@ -613,13 +702,14 @@ final class Model: ObservableObject {
             return "已锁定 Claude：" + first + (reasons.count > 1 ? "（等 \(reasons.count) 项）" : "")
         }
         if s.guardInfo?.lockdown == true { return "已锁定 Claude：" + (s.guardInfo?.reasons ?? []).joined(separator: "；") }
-        if s.wantedKillswitch == true && s.killswitchComplete != true { return "断网保护不完整！" }
         if s.wantedKillswitch != true { return "断网保护未开启" }
         if s.realip == true { return "真实 IP 模式：Claude 已隔离" }
         if s.claudeBlock == true { return "Claude 已隔离" }
         if s.guardInfo?.enabled == false { return "自动防护已关闭" }
         let f = s.guardInfo?.last_findings ?? []
         if !f.isEmpty { return "有异常：" + f.joined(separator: "；") }
+        if let issue = s.authorizationIssue { return issue }
+        if s.directPending { return s.directSummary.text }
         if let issue = exitIssues(s.observations).first { return issue }
         let guardStatus = claudeGuardStatus(s)
         if guardStatus.tone != .ok && guardStatus.tone != .neutral { return "ClaudeGuard · " + guardStatus.text }
@@ -629,15 +719,18 @@ final class Model: ObservableObject {
 
     var summaryTitle: String {
         if overall == .stale { return "验证结果已过期或不可用" }
+        if status?.directCheck?.anomaly == true { return "Claude 主站地址异常" }
         if status?.phase == "degraded" { return "保护未完整核验" }
         if status?.phase == "initializing" { return "正在核验保护" }
-        if status?.phase == "unverified" { return "等待重新核验" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
         if let cause = lockCause { return cause.title }
         if overall == .warn {
             if status?.realip == true { return "真实 IP 模式" }
             if status?.claudeBlock == true { return "Claude 已隔离" }
             if status?.guardInfo?.enabled == false { return "自动防护已关闭" }
+            if status?.phase == "unverified" { return "等待重新核验" }
+            if let issue = status?.authorizationIssue { return issue }
+            if status?.directPending == true { return "部分主站地址待核验" }
         }
         switch overall {
         case .ok: return status?.claude?.main_running == true ? "Claude 正在运行" : "Claude 出口已确认"
@@ -654,9 +747,12 @@ final class Model: ObservableObject {
         }
     }
 
-    var canLaunchClaude: Bool {
-        !busy && overall == .ok && status?.claude?.main_running != true
+    var launchAvailable: Bool {
+        status?.ready(at: Date().timeIntervalSince1970) == true
+            && status?.observations?.flclash?.mode == "global" && status?.claude?.main_running != true
     }
+
+    var canLaunchClaude: Bool { !busy && launchAvailable }
 
     func launchClaude() {
         guard canLaunchClaude else { return }
@@ -1331,11 +1427,9 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let proxyOff = o?.proxy_down_direct == true
     let profile = o?.flclash
     let proxyName = profile?.client ?? (profile?.ambiguous == true ? "代理" : "FlClash")
-    let modeOK = s?.requireGlobalMode != true || profile?.mode == "global"
-    let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun && modeOK
-    let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
-    let exitOK = overall != .stale && s?.phase != "degraded" && (o?.ordinaryChecked == false || o?.egress != nil) && o?.claude_egress != nil
-        && o?.ordinaryOK == true && o?.claude_egress_ok == true
+    let proxyOK = s?.proxyVerified == true
+    let rulesOK = s?.rulesVerified == true
+    let exitOK = overall != .stale && s?.phase != "degraded" && s?.exitsVerified == true
     let claudeOnly = o?.ordinaryChecked == false
     let shownExit = claudeOnly ? o?.claude_egress : o?.egress
     let shownWhy = claudeOnly ? o?.claude_egress_why : o?.egress_why
@@ -1350,12 +1444,16 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     } else if s?.requireClaudeguard != false && o?.claudeguard?.fresh == true
                 && o?.claudeguard?.state == "blocked" {
         claude = ("已受限", .warn)
+    } else if s?.directCheck?.anomaly == true {
+        claude = ("主站地址异常", .bad)
+    } else if !proxyOK {
+        claude = ("代理待核实", .warn)
+    } else if s?.phase == "protected" && s?.flow_authorized != true {
+        claude = (s?.flow_authorized == false ? "新连接未授权" : "授权状态未知", .warn)
     } else if !exitOK || cgStatus.tone == .warn {
         claude = ("出口待核验", .warn)
-    } else if overall == .ok && proxyOK && rulesOK && exitOK
-                && (cgStatus.tone == .ok || cgStatus.tone == .neutral)
-                && s?.guardInfo?.enabled == true && s?.guardInfo?.lockdown == false {
-        claude = ("防护检查通过", .ok)
+    } else if s?.ready(at: Date().timeIntervalSince1970) == true {
+        claude = s?.directPending == true ? ("已授权 · 主站待核", .warn) : ("新连接已授权", .ok)
     } else {
         claude = ("待确认", .warn)
     }
@@ -1369,7 +1467,7 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
                   tone: rulesOK ? .ok : (s?.wantedKillswitch == true ? .bad : .warn)),
         ChainNode(symbol: "globe", title: claudeOnly ? "Claude 出口" : "出口 IP",
                   detail: proxyOff ? "暂停检测" : (shownExit ?? (shownWhy ?? "未取得")),
-                  tone: proxyOff ? .neutral : (exitMissing ? .warn : (exitOK ? .ok : .bad))),
+                  tone: proxyOff ? .neutral : (exitMissing || !proxyOK ? .warn : (exitOK ? .ok : .bad))),
     ] + (s?.requireClaudeguard == false ? [] : [
         ChainNode(symbol: "checkmark.seal", title: "ClaudeGuard",
                   detail: cgStatus.text, tone: cgStatus.tone),
@@ -1652,9 +1750,8 @@ struct OverviewView: View {
         let proxyName = o?.flclash?.client ?? (o?.flclash?.ambiguous == true ? "代理" : "FlClash")
         let direct = s?.proxyDown == "direct"
         let proxyOff = o?.proxy_down_direct == true
-        let proxyOK = o?.core?.privileged == true && o?.tun != nil && o?.route == o?.tun
-        let modeOK = s?.requireGlobalMode != true || o?.flclash?.mode == "global"
-        let rulesOK = s?.wantedKillswitch == true && s?.killswitchComplete == true
+        let proxyOK = s?.proxyVerified == true
+        let rulesOK = s?.rulesVerified == true
         let cgStatus = claudeGuardStatus(s)
         let isolated = s?.claudeBlock == true
         let attention = attentionItems(s)
@@ -1737,7 +1834,7 @@ struct OverviewView: View {
                     Text("运行详情").font(.headline).padding(.top, 4)
                     DetailSection(icon: "arrow.left.arrow.right", title: "\(proxyName) 连接",
                                   summary: proxyOff ? "代理已断开" : modeName(o?.flclash?.mode),
-                                  summaryTone: proxyOff ? .warn : (proxyOK && modeOK ? .ok : .bad), expanded: $openExit) {
+                                  summaryTone: proxyOff ? .warn : (proxyOK ? .ok : .bad), expanded: $openExit) {
                         Line(label: "代理内核", value: o?.flclash?.ambiguous == true ? "检测到多个代理" :
                              (o?.core?.running == true ? (o?.core?.privileged == true ? "已授权（root）" : "未授权") : "未运行"),
                              ok: o?.core?.privileged == true)
@@ -1759,10 +1856,10 @@ struct OverviewView: View {
                         Line(label: "pf", value: "\(i?.pf_enabled == true ? "已启用" : "未启用") · 锚点引用\(i?.main_anchor_ref == true ? "存在" : "缺失") · token \(i?.token_live == true ? "有效" : "无")")
                         Line(label: "代理断开时", value: direct ? "允许直连：浏览器等用真实 IP，Claude 立即隔离，恢复后自动解除" : "整机断网：只剩局域网")
                         if direct {
-                            let check = s?.directCheck
+                            let check = s?.directSummary
                             Line(label: "拦截表", value: "Claude 的其他地址 \(plain(s?.directBlock)) 个（只能经代理访问）")
-                            Line(label: "主站网段", value: check == nil ? "尚未核对" : ((check?.moved ?? []).isEmpty ? "在 Anthropic 网段内（\(fmtTime(check?.at)) 核对）" : "不在官方网段：" + (check?.moved ?? []).joined(separator: "、")),
-                                 ok: check == nil ? nil : (check?.moved ?? []).isEmpty)
+                            Line(label: "主站网段", value: check?.text ?? "尚未核对",
+                                 ok: check?.tone == .ok ? true : (check?.tone == .bad ? false : nil))
                         } else {
                             Line(label: "局域网 DNS", value: s?.dnsBlock == true ? "拦截" : "放行（系统 DNS 是路由器时自动放行）")
                         }
@@ -1833,12 +1930,13 @@ struct OverviewView: View {
                 out.append("普通出口 \(ip) 已在 NetGuard 白名单，但未加入 ClaudeGuard。")
             }
         }
-        if s.wantedKillswitch == true && s.killswitchComplete != true { out.append("断网保护规则不完整。") }
+        if s.wantedKillswitch == true && !s.rulesVerified { out.append("断网保护未完整核验。") }
+        if s.phase == "protected", let issue = s.authorizationIssue { out.append(issue) }
         if let others = s.observations?.exempt_others, !others.isEmpty {
             out.append(others.joined(separator: "、") + " 与代理内核共用放行身份联网。")
         }
-        if let moved = s.directCheck?.moved, !moved.isEmpty {
-            out.append("Claude 主站解析到 Anthropic 网段以外：" + moved.joined(separator: "、"))
+        if s.directCheck?.anomaly == true || s.directPending {
+            out.append(s.directSummary.text)
         }
         if let failed = s.claude?.last_cleanup?.failed, !failed.isEmpty {
             out.append("上次清理有 \(failed.count) 个 Claude 残留进程未能结束：" + summarizeNames(failed))
@@ -2147,13 +2245,14 @@ struct WhitelistView: View {
                     }
                     ForEach(list, id: \.self) { address in
                         Divider()
-                        let inUse = address == current?.egress || address == current?.claude_egress
+                        let matches = current?.matchLabel(address) ?? ""
+                        let inUse = !matches.isEmpty && model.overall == .ok
                         HStack(alignment: .center, spacing: 12) {
                             IconBadge(symbol: address.contains("/") ? "square.grid.3x3" : "globe",
                                       color: inUse ? .green : NGStyle.orange, size: 30)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(address).font(.system(.body, design: .monospaced).weight(.medium)).textSelection(.enabled)
-                                Text(inUse ? "正在使用 · " + matchLabel(address, current) : (address.contains("/") ? "网段" : "单个出口"))
+                                Text(!matches.isEmpty ? "检测匹配 · " + matches : (address.contains("/") ? "网段" : "单个出口"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             if inUse { Chip(text: "当前出口", tone: .ok) }
@@ -2177,11 +2276,6 @@ struct WhitelistView: View {
         .disabled(model.busy)
     }
 
-    private func matchLabel(_ address: String, _ current: NGObs?) -> String {
-        let matches = [(current?.egress, "普通流量"), (current?.claude_egress, "claude.ai")]
-        return matches.compactMap { $0.0 == address ? $0.1 : nil }.joined(separator: " · ")
-    }
-
     private func add() {
         guard !entry.isEmpty, !model.busy else { return }
         model.admin(["whitelist", "add", entry]) { ok, text in
@@ -2200,7 +2294,7 @@ struct MaintenanceView: View {
         let s = model.status
         let direct = s?.proxyDown == "direct"
         let policy = s?.claude?.policy ?? "full"
-        let check = s?.directCheck
+        let check = s?.directSummary
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SettingsGroup(title: "外观") {
@@ -2216,7 +2310,7 @@ struct MaintenanceView: View {
                 }
                 SettingsGroup(title: "保护设置") {
                     let enabled = s?.wantedKillswitch == true
-                    SettingRow(title: "断网保护", detail: enabled ? (s?.killswitchComplete == true ? "规则完整" : "规则不完整") : "未开启") {
+                    SettingRow(title: "断网保护", detail: enabled ? (s?.rulesVerified == true ? "规则完整" : "规则待核验") : "未开启") {
                         Button(enabled ? "关闭…" : "开启…") { model.changeKillswitch(!enabled) }
                     }
                     SettingRow(title: "真实 IP 模式", detail: s?.realip == true ? "Claude 已隔离" : "临时用真实 IP 联网前，先隔离 Claude。") {
@@ -2232,8 +2326,8 @@ struct MaintenanceView: View {
                     }
                     if direct {
                         SettingRow(title: "Claude 主站网段",
-                                   detail: check == nil ? "尚未核对（每 10 分钟经代理核对一次）" : ((check?.moved ?? []).isEmpty ? "claude.ai 等主站仍在 Anthropic 网段内，\(fmtTime(check?.at)) 核对" : "不在官方网段：" + (check?.moved ?? []).joined(separator: "、"))) {
-                            let t = check == nil ? Tone.neutral : ((check?.moved ?? []).isEmpty ? Tone.ok : Tone.bad)
+                                   detail: check?.text ?? "待核对主站地址") {
+                            let t = check?.tone ?? Tone.neutral
                             Image(systemName: t.symbol).foregroundStyle(t.color).font(.title3)
                         }
                     }
@@ -2543,7 +2637,7 @@ struct WorkbenchView: View {
                 Button("开启保护…") { model.changeKillswitch(true) }
                     .buttonStyle(InkButtonStyle())
                     .disabled(model.busy)
-            } else if model.overall == .ok && model.status?.claude?.main_running != true {
+            } else if model.launchAvailable {
                 Button("核验并启动 Claude") { model.launchClaude() }
                     .buttonStyle(InkButtonStyle())
                     .disabled(!model.canLaunchClaude)

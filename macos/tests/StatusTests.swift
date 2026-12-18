@@ -8,25 +8,68 @@ struct StatusTests {
         let now = Date().timeIntervalSince1970
         let check: [String: Any] = ["enabled": true, "lockdown": false, "last_check": now,
                                     "last_verified": now, "last_findings": [String]()]
+        let proxy: [String: Any] = [
+            "checked_at": now, "proxy_up": true, "identity": "core", "tun_binding": "test",
+            "tun": "utun5", "route": "utun5", "core": ["running": true, "privileged": true],
+            "flclash": ["mode": "global", "client": "FlClash"], "egress_checked": false, "egress_ok": false,
+            "claude_egress": "203.0.113.8", "claude_egress_ok": true, "claude_whitelist_entry": "203.0.113.0/24"
+        ]
+        let integrity: [String: Any] = ["token_live": true, "complete": true, "rules_match": true,
+                                        "main_anchor_ref": true, "pf_enabled": true, "rule_count": 8]
         let valid: [String: Any] = [
+            "status_version": 2, "flow_authorized": true, "integrity": integrity, "direct": false,
             "version": "test", "phase": "protected", "verification_ttl": 30, "updated_at": now,
             "wanted_killswitch": true, "killswitch_complete": true, "guard": check,
             "claude_block": false, "require_claudeguard": false,
-            "observations": ["egress_checked": false, "egress_ok": false, "claude_egress_ok": true]
+            "whitelist": ["203.0.113.0/24", "2001:db8::1"], "observations": proxy
         ]
-        func expect(_ overall: Overall, _ changes: [String: Any] = [:], guardChanges: [String: Any] = [:]) throws {
+        func expect(_ overall: Overall, _ changes: [String: Any] = [:], guardChanges: [String: Any] = [:],
+                    launchable: Bool? = nil) throws {
             var fields = valid.merging(changes) { _, new in new }
             fields["guard"] = check.merging(guardChanges) { _, new in new }
             let data = try JSONSerialization.data(withJSONObject: fields)
             model.status = try JSONDecoder().decode(NGStatus.self, from: data)
             precondition(model.overall == overall, "expected \(overall), saw \(model.overall)")
-            precondition(model.canLaunchClaude == (overall == .ok && model.status?.claude?.main_running != true))
+            precondition(model.canLaunchClaude == (launchable ?? (overall == .ok && model.status?.claude?.main_running != true)))
             if overall != .ok {
+                precondition(chainNodes(model.status, overall: overall).last?.tone != .ok)
                 precondition(!model.headline.contains("当前检查通过"))
                 precondition(!model.summaryTitle.contains("当前检查通过"))
             }
         }
         try expect(.ok)
+        precondition(model.status?.observations?.matchLabel("203.0.113.0/24") == "claude.ai")
+        let dual: [String: Any] = ["egress_checked": true, "egress_ok": true, "egress": "2001:db8:0:0:0:0:0:1",
+                                   "ordinary_whitelist_entry": "2001:db8::1"]
+        try expect(.ok, ["observations": proxy.merging(dual) { _, new in new }])
+        precondition(model.status?.observations?.matchLabel("2001:db8::1") == "普通流量")
+        try expect(.warn, ["flow_authorized": false])
+        precondition(model.summaryTitle.contains("未授权") && model.exitVerdict.tone != .ok)
+        try expect(.warn, ["flow_authorized": NSNull()])
+        precondition(model.summaryTitle.contains("尚未收到"))
+        try expect(.warn, ["status_version": 1])
+        try expect(.warn, ["whitelist": ["203.0.113.10"]])
+        try expect(.warn, ["observations": proxy.merging(["egress_checked": true]) { _, new in new }])
+        try expect(.warn, ["observations": proxy.merging(["checked_at": now - 1]) { _, new in new }])
+        try expect(.warn, ["observations": proxy.merging(["route": "en0"]) { _, new in new }])
+        precondition(model.summaryTitle.contains("路由"))
+        for field in ["core", "proxy_up", "tun_binding", "identity", "claude_egress", "claude_whitelist_entry"] {
+            try expect(.warn, ["observations": proxy.merging([field: NSNull()]) { _, new in new }])
+        }
+        for field in integrity.keys {
+            try expect(.bad, ["integrity": integrity.merging([field: NSNull()]) { _, new in new }])
+        }
+        let complete: [String: Any] = ["primary": true, "main_complete": 10, "main_total": 10,
+                                       "moved": [String](), "at": now]
+        try expect(.ok, ["direct": true, "direct_check": complete])
+        precondition(model.status?.directSummary.tone == .ok)
+        try expect(.warn, ["direct": true, "direct_check": complete.merging(["main_complete": 7]) { _, v in v }],
+                   launchable: true)
+        precondition(model.status?.directSummary.text.contains("7/10") == true)
+        try expect(.warn, ["direct": true, "direct_check": complete.merging(["primary": false]) { _, v in v }])
+        try expect(.warn, ["direct": true, "direct_check": ["moved": [String]()]])
+        try expect(.bad, ["direct": true, "phase": "unverified", "direct_check": ["moved": ["192.0.2.10"]]])
+        precondition(model.status?.directSummary.tone == .bad && model.summaryTitle.contains("主站地址异常"))
         try expect(.ok, ["claude": ["main_running": true]])
         try expect(.ok, ["claude": ["main_running": false]])
         model.busy = true
@@ -56,8 +99,7 @@ struct StatusTests {
             ["at": now - 10, "ms": 2825, "attempts": 2, "timeouts": 1, "outcome": "confirmed"],
             ["at": now - 5, "ms": 3950, "attempts": 2, "timeouts": 2, "outcome": "unverified"]
         ]
-        let recovered: [String: Any] = ["proxy_up": true, "egress_checked": false,
-                                       "claude_egress": "203.0.113.8", "claude_egress_ok": true]
+        let recovered = proxy
         let isolated: [String: Any] = ["phase": "isolated", "claude_block": true, "observations": recovered,
                                       "quick_checks": history]
         let timeout: [String: Any] = ["lockdown": true, "reason_codes": ["unverified"],

@@ -156,7 +156,8 @@ def checked(args, label, timeout=105, data=None):
         # No output from installation, DNS, state or the proxy goes into public logs.
         output = (r.stdout + r.stderr).decode('utf8', 'replace')
         keys = ('DNS', 'TUN', 'pf', '出口', '白名单', '全局', '端口', '内核', '不在', '未通过',
-                '无法', '锁定', '过期', '未就绪', '拦截表', '保护状态', '拒绝放行', '主站', '签名')
+                '无法', '锁定', '过期', '未就绪', '拦截表', '保护状态', '拒绝放行', '主站', '签名',
+                '探测返回码 7', '探测返回码 28', '包计数增加', '未观察到包', '活动的物理网卡', '无法判定')
         print('OBS', label, 'rc', r.returncode, 'tags', [key for key in keys if key in output], flush=True)
     d.require(r.returncode == 0, label)
 
@@ -189,11 +190,30 @@ def get(name):
 def protected(external):
     info, state = get('status'), get('state')
     obs = info.get('observations') or {}
-    return (info.get('phase') == 'protected' and info.get('active_killswitch') and
+    return (info.get('phase') == 'protected' and info.get('flow_authorized') and info.get('active_killswitch') and
             info.get('whitelist') == [external] and obs.get('claude_egress') == external and
             obs.get('claude_egress_ok') and obs.get('proxy_up') and state.get('flow_grant') and
             not state.get('claude_block') and not state.get('guard', {}).get('lockdown')
             and policy.fresh(state['flow_grant']['verified'], time.time()))
+
+
+def diagnostics():
+    # Counts, booleans, and enum membership only. No addresses or paths.
+    state, info = get('state'), get('status')
+    guard = state.get('guard') or {}
+    obs = guard.get('observations') or {}
+    codes = ('proxy_down', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
+    print('OBS sampler', 'grant', bool(state.get('flow_grant')), 'blocked', bool(state.get('claude_block')),
+          'codes', [k for k in codes if k in guard.get('reason_codes', [])],
+          'age', int(time.time() - guard.get('last_check', 0)), 'verified', bool(guard.get('last_verified')),
+          'phase', [k for k in ('protected', 'unverified', 'degraded', 'isolated') if info.get('phase') == k],
+          'findings', len(guard.get('last_findings', [])), 'error', bool(guard.get('check_error')),
+          'identity', bool(obs.get('identity')), 'changed', bool(obs.get('path_changed')),
+          'exit', bool(obs.get('claude_egress_ok')), 'primary', bool((state.get('direct_check') or {}).get('primary')),
+          'iso DNS', bool(state.get('iso_unverified')), flush=True)
+    for row in info.get('quick_checks', [])[-4:]:
+        print('OBS daemon trace', int(row.get('ms', 0)), int(row.get('timeouts', 0)),
+              row.get('outcome') in ('matched', 'confirmed'), flush=True)
 
 
 def locked():
@@ -343,8 +363,12 @@ def delay_test(external, capture):
                       'locked', locked(), 'duration %.2fs' % elapsed, flush=True)
             d.require(answer.ip == external and len(results) == 2 and
                       any(s.reason == '超时' for s in results), 'unconfirmed delayed exit')
-            d.require(protected(external) and get('state')['guard']['triggers'] == original and
-                      owners.intersection(row['pid'] for row in d.desktop()), 'unnecessary lock or Desktop restart')
+            clean = protected(external)
+            same = bool(owners.intersection(row['pid'] for row in d.desktop()))
+            if not clean or not same or get('state')['guard']['triggers'] != original:
+                diagnostics()
+                print('OBS continuous protection', bool(clean), 'same Desktop', same, flush=True)
+                d.require(False, 'unnecessary lock or Desktop restart')
             print('PASS slow trace verified in %.2fs, Desktop stayed protected' % elapsed, flush=True)
         def renewed():
             d.require(not locked() and get('state')['guard']['triggers'] == original and

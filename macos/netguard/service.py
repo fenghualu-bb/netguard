@@ -18,7 +18,7 @@ import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
-from . import direct as domains, policy, quick, state as snapshots
+from . import direct as domains, policy, quick, reporting, state as snapshots
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -839,7 +839,7 @@ class Service:
 
     def _publish(self):
         try:
-            state, guard = snapshots.read()
+            state, guard, issued = snapshots.read_with_grant()
         except snapshots.SnapshotError as exc:
             status = {"status_version": 2, "version": VERSION, "updated_at": int(self.clock()),
                       "phase": "degraded", "guard": {"check_error": str(exc)}, "observations": {}}
@@ -857,39 +857,12 @@ class Service:
             integ["token_live"] = self.token_live()
         except Exception as exc:  # status must always be written
             integ = {"complete": False, "error": str(exc)}
-        wanted = bool(state["killswitch"])
         last = events.read(1)
-        status = {
-            "status_version": 2, "platform": "macos", "version": VERSION, "updated_at": int(self.clock()),
-            "phase": policy.phase(state, guard, integ, self.clock()),
-            "verification_ttl": policy.EXIT_TTL,
-            "wanted_killswitch": wanted,
-            "killswitch_complete": bool(wanted and integ.get("complete") and integ.get("token_live")),
-            "active_killswitch": bool(wanted and integ.get("complete") and integ.get("token_live")),
-            "integrity": integ, "pending": state.get("pending"),
-            "claude_block": bool(state["claude_block"]),
-            "claude_table": len(state.get("iso_addresses", [])) if integ.get("table_match") else None,
-            "realip": bool(state["claude_block"] and not guard.get("lockdown")),
-            "dns_block": bool(state.get("dns_block")),
-            "guard": {k: guard.get(k) for k in ("enabled", "lockdown", "since", "reasons", "reason_codes", "bad_streak",
-                                                "last_check", "last_findings", "triggers", "grace_until",
-                                                "duration", "check_error", "last_verified", "manual_required")},
-            "confirm": CONFIRM, "interval": INTERVAL,
-            "observations": guard.get("observations") or {},
-            "quick_checks": list(self._quick_history),
-            "whitelist": self.cfg["whitelist"], "block_lan_dns": self.cfg["block_lan_dns"],
-            "require_claudeguard": self.cfg["require_claudeguard"],
-            "require_global_mode": self.cfg["require_global_mode"],
-            "exit_check": self.cfg["exit_check"],
-            "last_event": last[-1] if last else None,
-            "source": util.read_json(paths.SOURCE, None),
-            "claude": self.claude_status(),
-            "update": self.update_summary(),
-            "proxy_down": self.cfg["proxy_down"],
-            "direct": bool(state.get("direct")),
-            "direct_block": len(state.get("direct_block") or {}),
-            "direct_check": state.get("direct_check"),
-        }
+        details = dict(last_event=last[-1] if last else None, source=util.read_json(paths.SOURCE, None),
+                       claude=self.claude_status(), update=self.update_summary(),
+                       quick_checks=list(self._quick_history), interval=INTERVAL)
+        stamp = self._cfg_stamp if self._config_stamp() == self._cfg_stamp else None
+        status = reporting.project(state, guard, issued, self.cfg, stamp, integ, self.clock(), details)
         util.write_json(paths.STATUS, status, mode=0o644)
         return status
 
@@ -1115,7 +1088,7 @@ class Service:
             return "claude.ai 出口 %s 不在白名单" % ip
         return None
 
-    def direct_canary(self):
+    def direct_canary(self, probe=None):
         """Direct mode self-test: a non-TUN connection to an address in ng_direct must fail.
 
         A public canary (bypass_probe_targets[1]) is added to the table for the test only and
@@ -1125,12 +1098,17 @@ class Service:
         canary = self.cfg["bypass_probe_targets"][-1]
         physical = self.probes.physical_interfaces()
         leaked = []
+        if not physical:
+            return physical, leaked
+        probe = probe or self.probes.direct_bypass
         existing = canary in self.pf.direct_table()
-        if not existing:
-            self.pf.direct_table_add(canary)
         try:
+            if not existing:
+                self.pf.direct_table_add(canary)
+                if canary not in self.pf.direct_table():
+                    raise pfrules.PFError("未核实临时拦截地址，跳过探测")
             for iface in physical:
-                if self.probes.direct_bypass(iface, canary):
+                if probe(iface, canary):
                     leaked.append(iface)
         finally:
             if not existing:
@@ -1493,6 +1471,59 @@ class Service:
         events.add("config", "已核验并同步单个 IP 到 ClaudeGuard", [events.finding("user", "用户确认同步出口")])
         out("已把 %s 同步到 ClaudeGuard。正常解锁仍需完整检查。" % ip)
 
+    def _verify_physical(self, state, row):
+        """Full diagnostics need positive enforcement evidence for each interface.
+
+        Counters are shared. Reject inconclusive curl results even when an
+        unrelated packet happened to increment the same counter.
+        """
+        direct = state["direct"]
+        label = "ng_direct_block" if direct else "ng_block_all"
+
+        def probe(iface, target):
+            before = self.pf.packet_count(label)
+            result = self.probes.direct_probe(iface, target)
+            code = (result.stdout or "").strip()
+            if result.returncode == 0 and code and code != "000":
+                row(False, "绑定 %s 仍能直连" % iface, "拦截未生效")
+                return True
+            # A failed connect plus a corresponding packet counter increase
+            # is required. Never treat a bind, timeout or TLS error as proof.
+            if result.returncode != 7 or code != "000":
+                row(False, "绑定 %s 直连拦截无法判定" % iface, "探测返回码 %s" % result.returncode)
+                return False
+            delta = self.pf.packet_count(label) - before
+            if delta <= 0:
+                row(False, "绑定 %s 直连拦截无法判定" % iface, "%s 未观察到包计数增加" % label)
+            else:
+                message = "访问拦截表中的地址被拒绝" if direct else "直连被拦截"
+                row(True, "绑定 %s %s" % (iface, message), "%s 包计数增加 %d" % (label, delta))
+            return False
+
+        try:
+            with util.StateLock():
+                # Recheck under the writer lock before adding a canary or
+                # sending a probe. Initial inspection may have taken seconds.
+                current = self.read_state()
+                if (current["pending"] or not current["killswitch"] or state["rules_fp"] != current["rules_fp"]
+                        or current["claude_block"] != state["claude_block"] or self._config_error
+                        or current["direct"] != direct or self._config_stamp() != self._cfg_stamp
+                        or not self.integrity(current)["complete"] or not self.token_live()):
+                    row(False, "直连拦截无法判定", "规则、配置或保护状态未核实，未发送探测")
+                    return
+                if direct:
+                    physical, _ = self.direct_canary(probe)
+                else:
+                    physical = self.probes.physical_interfaces()
+                    for iface in physical:
+                        probe(iface, self.cfg["bypass_probe_targets"][0])
+                if not physical:
+                    row(False, "直连拦截无法判定", "未找到活动的物理网卡")
+                elif set(self.probes.physical_interfaces()) != set(physical):
+                    row(False, "直连拦截无法判定", "物理网卡在自检过程中发生变化")
+        except (pfrules.PFError, util.CommandError, OSError, snapshots.SnapshotError):
+            row(False, "直连拦截无法判定", "无法读取规则计数、核对保护状态或完成探测")
+
     def verify(self, out=print):
         state = self.read_state()
         integ = self.integrity(state) if state["killswitch"] else None
@@ -1544,19 +1575,12 @@ class Service:
                     ("主站解析未完成" if not check.get("primary") and not check.get("moved") else "、".join(check.get("moved") or []) or
                      "%s 核对（%s）" % (time.strftime("%m-%d %H:%M", time.localtime(check.get("at", 0))),
                                      "经代理 DoH" if check.get("via") == "doh" else "系统 DNS")))
-                with util.StateLock():  # the daemon must not reload the table during the test
-                    physical, leaked = self.direct_canary()
-                for iface in physical:
-                    row(iface not in leaked, "绑定 %s 访问拦截表中的地址被拒绝" % iface)
             else:
                 out("ℹ️ 局域网 DNS：%s（设置 %s）" % ("拦截" if state.get("dns_block") else "放行", self.cfg["block_lan_dns"]))
-                physical = self.probes.physical_interfaces()
-                for iface in physical:
-                    leaked = self.probes.direct_bypass(iface, self.cfg["bypass_probe_targets"][0])
-                    row(not leaked, "绑定 %s 直连被拦截" % iface)
                 others = self.probes.exemption_users(state.get("core_gid"), self.cfg["core_names"]) \
                     if state.get("core_gid") else []
                 row(not others, "没有其他程序使用代理内核的放行身份联网", "、".join(others))
+            self._verify_physical(state, row)
         if self.cfg["require_claudeguard"]:
             cg = obs.get("claudeguard") or {}
             row(cg.get("installed") and cg.get("fresh"), "ClaudeGuard 正在运行",
@@ -1585,8 +1609,7 @@ class Service:
             row(not current["pending"] and state["claude_block"] == current["claude_block"]
                 and state["rules_fp"] == current["rules_fp"] and self.integrity(current)["complete"]
                 and self.token_live() and self._config_stamp() == self._cfg_stamp and not self._config_error
-                and self.inspector().identity() == obs["identity"]
-                and (self.probes.tun_interface(), self.probes.route_interface()) == (obs["tun"], obs["route"])
+                and not self.inspector().confirm_path(obs)
                 and policy.verified(obs, self.clock()), "自检结束时代理、路由、设置和规则一致，核验未过期")
         row(not guard["lockdown"], "没有自动防护锁定",
             "；".join(guard.get("reasons") or []) if guard["lockdown"] else "")

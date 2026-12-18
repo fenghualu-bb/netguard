@@ -72,10 +72,9 @@ Windows 版 NetGuard 的 macOS 适配版：给 Claude 用的**断网保护（kil
 
 **2. ClaudeGuard（上游 macOS 版）**
 
-先看 [`macos/upstream/claudeguard.json`](upstream/claudeguard.json)：这是 NetGuard 已验证兼容的 ClaudeGuard 版本。
+先看 [ClaudeGuard 版本记录](upstream/claudeguard.json)。本分支保留了 2.2 安装包的历史记录，其中缺少上游提交号、源码摘要和发布者身份。新版更新器会在下载前暂缓该版本，保留现有安装。请勿仅凭历史记录里的下载链接或哈希手动安装。
 
-- `"kind": "pkg"`：下载其中 `url` 指向的 `ClaudeGuard.pkg`（NetGuard 仓库 Releases 里的镜像，SHA-256 见 `sha256`），双击安装即可。之后 NetGuard 的自动更新会跟随新的已验证版本。
-- `"kind": "source"`（目前是 v1 `61b61e1`）：上游在 2026-11-26 重写了提交历史，这个提交已不在上游分支上，只能按完整提交号取：
+新安装包须通过[上游核验和人工审核](#自动更新与上游跟随)。沿用 v1 源码安装时，以下命令仅适用于已审核的固定提交 `61b61e1`。如果无法取得该提交，请停止安装。
 
 ```bash
 git clone https://github.com/ivblz/ClaudeGuard.git ~/ClaudeGuard
@@ -231,11 +230,13 @@ ClaudeGuard 和规则完整性检查保持不变，有一项不通过就保持�
 - 命令：`sudo /Library/NetGuard/bin/netguard update status|check|now|enable|disable`；记录在 `/Library/NetGuard/update-state.json`，安装日志在 `/Library/NetGuard/updates/`。
 - 信任边界：能推送到这个仓库 `main` 的人，就能让代码装到这台 Mac 上。请保护好 GitHub 账号（开两步验证）。
 
-**ClaudeGuard 跟随已验证版本**
+**ClaudeGuard 的兼容性检查与发布**
 
-- [`macos/upstream/claudeguard.json`](upstream/claudeguard.json) 记录已验证的版本。每天的 [上游兼容性工作流](../.github/workflows/upstream.yml) 拿 ClaudeGuard 最新发布版的源码跑 NetGuard 的兼容测试；通过后把原版安装包和完整源码（GPL-3.0）镜像到本仓库的 Releases（校验 SHA-256），再开一个更新这个文件的 PR。
-- PR 合并、`main` 的 CI 通过后，Mac 的自动更新会用 `installer` 安装这个版本，并确认它 2 分钟内正常运行；没能正常运行就停止重试并通知你。镜像意味着上游删提交、重写历史都不影响已验证的版本。
-- 目前固定在你在用的 v1（`61b61e1`），所以不会自动换成 v2。v1 → v2 是大版本（GPL-3.0、新增代理模式），合并那个 PR 前请先看它的发布说明。NetGuard 已兼容 v2：它在代理网卡上的放行规则不会再被当成绕过，代理模式会被明确报告为不兼容。
+1. [上游工作流](../.github/workflows/upstream.yml) 在测试分支推送时只运行合成数据和更新器的只读测试。仅原仓库 `main` 分支的定时或手动任务可生成镜像和草稿 PR。合并前，默认分支上仍运行其原有工作流。
+2. 维护者需通过独立可信渠道核实 **ClaudeGuard 发布者** 的 Developer ID Installer 团队标识，再设置仓库变量 `CLAUDEGUARD_INSTALLER_TEAM_ID`。不要从待核验安装包中直接采信该值。未设置时仍运行兼容性测试，暂停生成新镜像和 PR。普通用户无需填写自己的 Apple 开发者信息。
+3. 只读任务从固定上游解析发布标签对应的完整提交号，记录源码和安装包摘要。兼容性测试与安装包签名检查各自在独立虚拟机中运行。签名检查要求包内版本匹配、GitHub 提供的 SHA-256 一致、发布者匹配并通过 Gatekeeper。
+4. 全新的发布任务重新取得发布信息，核对提交号、版本、两份摘要和发布者标识。它不执行上游代码，也不接收兼容性测试产出的文件或缓存。检查通过后才镜像原包和 GPL-3.0 源码，核对镜像摘要并提交[版本记录](upstream/claudeguard.json)的草稿 PR。签名与摘要无法证明安装包可由这份源码复现，合并前仍需审查发布者、来源及变更内容。
+5. 只有本机已取得经审核的版本记录、自动更新及 ClaudeGuard 跟随均开启时，才会尝试更新。新版更新器核验记录权限、来源、版本和摘要，下载后再核对安装包的 SHA-256、签名、团队标识与 Gatekeeper 结果。无法核实时不调用安装程序。安装后约两分钟内没有确认服务和助手就绪时，会停止重试该版本并通知用户。
 
 **每天自动核对上游**（GitHub Actions，失败会开 issue，GitHub 会发邮件给你）
 
