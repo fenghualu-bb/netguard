@@ -275,7 +275,11 @@ def launch(core, port, external):
     d.wait(lambda: protected(external), 40, 'protected state with current grant')
     checked(SUDO + [d.NG, 'verify'], 'full NetGuard verification')
     checked([d.NG, 'launch', 'desktop'], 'protected Desktop launch')
-    d.wait(lambda: desktop_flow(core, port), 35, 'Desktop socket in the authenticated proxy chain')
+    try:
+        d.wait(lambda: desktop_flow(core, port), 35, 'Desktop socket in the authenticated proxy chain')
+    except SystemExit:
+        print('OBS owners at socket check', len(desktop_instance()), flush=True)
+        raise
     d.require(protected(external), 'lost protected state during Desktop use')
     print('PASS verified launch and app-owned bidirectional Claude TLS flow on guest chain', flush=True)
 
@@ -421,8 +425,11 @@ def delay_test(external, capture):
                 d.require(False, 'unnecessary lock or Desktop restart')
             print('PASS slow trace verified in %.2fs, Desktop stayed protected' % elapsed, flush=True)
         def renewed():
-            d.require(not locked() and get('state')['guard']['triggers'] == original and
-                      owners == desktop_instance(), 'lock or restart while awaiting full check')
+            current = desktop_instance()
+            if locked() or get('state')['guard']['triggers'] != original or owners != current:
+                print('OBS lock', bool(locked()), 'owners', len(current), 'same Desktop', owners == current,
+                      'trigger delta', get('state')['guard']['triggers'] - original, flush=True)
+                d.require(False, 'lock or restart while awaiting full check')
             return (protected(external) and get('state')['flow_grant']['verified'] > before
                     and any(row.get('outcome') == 'confirmed' and row.get('attempts') == 3 and
                             row.get('timeouts') == 2 and
@@ -686,8 +693,8 @@ def exercise(core, port, trace, baseline, external, capture):
     timeout_test(external, capture)
     capture.phase = 'healthy'
     launch(core, port, external)
-    delay_test(external, capture)
     desktop_timeout_test(external, capture)
+    delay_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
     capture.phase = 'tun-loss'
     start = time.monotonic()
@@ -732,7 +739,16 @@ def run(info, trace, baseline, external):
         with tempfile.TemporaryDirectory(dir='/tmp') as tmp, monitor() as capture:
             d.mark('FlClash TUN and independent egress')
             with flclash(tmp, info) as (core, port):
-                exercise(core, port, trace, baseline, external, capture)
+                try:
+                    exercise(core, port, trace, baseline, external, capture)
+                except SystemExit:
+                    if (d.ROOT / 'state.json').exists():
+                        diagnostics()
+                        recent = events.read(8)
+                        print('OBS recent triggers', sum(e.get('type') == 'trigger' for e in recent),
+                              'watchdog stops', sum(e.get('type') == 'guard_stalled' for e in recent),
+                              'cleanups', sum(e.get('type') == 'cleanup' for e in recent), flush=True)
+                    raise
                 capture.phase = 'teardown'
         d.require(capture.clean_capture and capture.valid(explicit=True), 'unverified capture or unexpected direct traffic')
         print('PASS no observed Desktop physical packet or plaintext vendor DNS during this test', flush=True)
