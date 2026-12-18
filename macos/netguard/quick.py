@@ -156,10 +156,11 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 if sample.ip and now > midpoint:
                     sample = Sample(reason="首轮核验超时")
                 if not sample.ip:
-                    # A staggered second request already has a fixed curl
-                    # deadline. Shortening it retroactively loses its timeout
-                    # evidence. Keep the original 4 s bound only in this case.
-                    if not (rescue and sample.timed_out and 2 in deadlines):
+                    # A staggered second request already has a fixed deadline.
+                    # An empty TLS reset on the first must not trim that timer.
+                    # Vetoes returned above. Only real timeouts can trigger
+                    # a third request or qualify for a session review.
+                    if 2 not in deadlines:
                         end = min(end, now + interval)
                     eligible = (rescue and still_valid is not None and sample.timed_out
                                 and 2 in deadlines and 2 not in results)

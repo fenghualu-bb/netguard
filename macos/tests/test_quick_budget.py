@@ -131,6 +131,21 @@ class QuickBudget(unittest.TestCase):
         self.assertEqual(trace.requests, [(0, 2), (.05, 2.05)])
         self.assertEqual(trace.now, 2.05)
 
+    def test_first_reset_cannot_cut_off_an_already_running_slow_reply(self):
+        reset = quick.Sample(reason="TLS 握手失败")
+        for last in (GOOD, OTHER, CURL_TIMEOUT, quick.Sample(changed=True, reason="证书错误")):
+            trace = Schedule((.30, reset), (2.39, last))
+            result = trace.run(rescue=True)
+            self.assertEqual(trace.requests, [(0, 2), (.15, 4)])
+            self.assertAlmostEqual(trace.now, 2.54)
+            self.assertEqual(result.ip, last.ip)
+            self.assertEqual(result.changed, last.changed)
+            self.assertFalse(result.pure_timeout)
+        stalled = Schedule((.30, reset), (4, GOOD))
+        result = stalled.run(rescue=True)
+        self.assertFalse(result.ip or result.pure_timeout)
+        self.assertEqual(stalled.now, 4)
+
 
 class RescueBudget(unittest.TestCase):
     def test_only_a_pending_retry_and_a_real_transport_timeout_can_launch_a_third(self):

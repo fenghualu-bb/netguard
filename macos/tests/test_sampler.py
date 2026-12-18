@@ -69,6 +69,25 @@ class Sampler(unittest.TestCase):
         self.assertEqual([row["at"] - started for row in self.s._quick_history], [3, 6, 9])
         self.assertFalse(self.kills)
 
+    def test_slow_success_goes_straight_to_full_sample_instead_of_another_burst(self):
+        start = self.clock()
+        self.s.sleep = self.clock.advance
+        original = self.p.quick_trace
+
+        def slow(*args):
+            self.clock.advance(3.55)
+            return original(*args)
+
+        with mock.patch.object(self.p, "quick_trace", side_effect=slow) as traces:
+            self.s.watch(forever=False)
+            self.assertEqual(traces.call_count, 1)
+        self.assertAlmostEqual(self.clock() - start, 6.55, places=5)
+        self.assertEqual(self.grant()["verified"], int(start))
+        self.p.claude_ip = "192.0.2.250"
+        self.s.tick()
+        self.assertIsNone(self.grant())
+        self.assertIn("egress_claude", self.s.read_guard()["reason_codes"])
+
     def test_overdue_full_check_takes_priority(self):
         self.s._last_fast = self.clock()
         self.s.sleep = lambda _: self.clock.advance(10)

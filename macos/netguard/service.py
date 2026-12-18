@@ -1292,9 +1292,17 @@ class Service:
                         break
                     if elapsed >= (EGRESS_FAST if self._timeout_recovery else INTERVAL):
                         break
-                    if not blocked and self.fast_egress_due():
-                        util.log("快速核验发现变化，立即处理", "watch")
-                        break  # the next full check locks on this first sighting
+                    if not blocked:
+                        probe_start = self.clock()
+                        if self.fast_egress_due():
+                            util.log("快速核验发现变化，立即处理", "watch")
+                            break
+                        # A slow successful quick round consumed the next
+                        # probe slot. Spend it on a full sample instead of
+                        # another burst that cannot refresh the grant.
+                        if (not self.checks_ordinary_exit() and self._last_fast >= probe_start
+                                and self.clock() - probe_start >= EGRESS_FAST):
+                            break
                 except Exception as exc:
                     util.log("快速出口检查出错：%s" % exc, "watch")
                 left = INTERVAL - (self.clock() - start)
