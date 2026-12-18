@@ -18,7 +18,7 @@ import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
-from . import direct as domains, policy, quick, recheck, reporting, state as snapshots
+from . import continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -597,6 +597,7 @@ class Service:
         with util.StateLock():
             self.reload_config()
             state, guard, issued = snapshots.read_with_grant()
+            was_waiting = bool(guard["observations"].get("continuity_pending"))
             if state.pop("timeout_review_until", None) is not None:
                 # The lock owner never leaves a review outstanding between
                 # ticks. A crash cannot reconstruct or extend this decision.
@@ -650,8 +651,12 @@ class Service:
                 return guard
             self._fast_finding = None
             integ = self.ensure_rules(state) if state["killswitch"] else None
+            prefer_session = (continuity.eligible(state, guard, self.cfg)
+                              and not self._config_error and not self._timeout_recovery)
             if self._timeout_recovery:
                 findings, obs = self.observe(state, integ, require=True)
+            elif prefer_session:
+                findings, obs = self.inspector().observe(state, integ, continuity=True)
             else:
                 findings, obs = self.observe(state, integ)
             self._confirm_outage(state, obs, findings)
@@ -675,6 +680,24 @@ class Service:
                     obs["integrity"] = integ
                     if not integ["complete"] or not integ.get("token_live"):
                         findings.append(events.finding("killswitch", "后台地址表未能完成核验"))
+            if prefer_session and continuity.missing(state, obs) and not findings:
+                # Re-read local enforcement after blocking I/O. A missed exit
+                # never excuses a missing tunnel, changed identity or broken pf.
+                integ = self.integrity(state)
+                integ["token_live"] = self.token_live()
+                obs["integrity"] = integ
+                findings.extend(self.inspector().confirm_path(obs))
+                self._confirm_outage(state, obs, findings)
+                if (self._cfg_stamp and self._config_stamp() == self._cfg_stamp
+                        and not self._watch_error
+                        and continuity.eligible(state, guard, self.cfg)
+                        and continuity.defer(state, guard, obs, findings, started, self.clock())):
+                    snapshots.commit(state, guard)
+                    if not was_waiting:
+                        events.add("suspect", "Claude 出口或主站解析暂未确认，保留桌面会话，暂停通过 NetGuard 启动")
+                    return guard
+                if not findings:
+                    findings.append(events.finding("unverified", "出口未确认，当前路径或保护状态不满足保留条件"))
             if (guard["enabled"] and not state["claude_block"]
                     and any(f["key"] in policy.IMMEDIATE for f in findings)):
                 guard.update(last_check=int(self.clock()), last_findings=[x["text"] for x in findings],
@@ -737,7 +760,8 @@ class Service:
             else:
                 if guard["bad_streak"] == 1 and not state["claude_block"]:
                     events.add("suspect", "发现异常，等待同类异常再次确认", findings)
-                self._publish_decision(state, guard)
+                if self._publish_decision(state, guard) and was_waiting:
+                    events.add("recovered", "Claude 出口和防护已重新核验，可通过 NetGuard 启动")
             return guard
 
     def _publish_decision(self, state, guard, *, review=None):
@@ -1122,6 +1146,11 @@ class Service:
                 self._timeout_recovery = None
         stamp = self._cfg_stamp if self._config_stamp() == self._cfg_stamp else None
         status = reporting.project(state, guard, issued, self.cfg, stamp, integ, self.clock(), details)
+        status["desktop_continuity"] = bool(self.direct_on(state) and continuity.enabled(self.cfg))
+        status["continuity_pending"] = bool(
+            status["desktop_continuity"] and status["phase"] == "unverified"
+            and not issued and guard["observations"].get("continuity_pending")
+            and not state["claude_block"] and not guard["lockdown"])
         util.write_json(paths.STATUS, status, mode=0o644)
         return status
 
@@ -1221,6 +1250,12 @@ class Service:
             return True
         if guard["observations"].get("tun") not in (None, tun):
             return True
+        if not self._config_error and continuity.eligible(state, guard, self.cfg):
+            # Keep local tripwires between full observations. Remote HTTPS
+            # can be slow and cannot prove that the local path is intact.
+            obs = guard["observations"]
+            return (not obs or bool(self.inspector().confirm_path(dict(obs)))
+                    or not self.integrity(state)["complete"] or not self.token_live())
         if self.checks_ordinary_exit():
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
         elif state["killswitch"]:

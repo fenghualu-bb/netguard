@@ -1,8 +1,9 @@
 """Read-only collection of guard evidence. Never loads rules, saves state or ends a process."""
 import hashlib
 import json
+import time
 
-from . import config, events, pfrules, policy
+from . import config, events, pfrules, policy, quick
 
 
 class Inspector:
@@ -53,11 +54,14 @@ class Inspector:
     def because(why):
         return "（%s）" % why if why else ""
 
-    def observe(self, state, integ=None, require=False, *, review=None):
+    def observe(self, state, integ=None, require=False, *, review=None, continuity=False):
         f = []
         obs = {"checked_at": int(self.clock())}
         cfg = self.cfg
         wl = cfg["whitelist"]
+        if continuity and (require or review or state["claude_block"] or policy.check_ordinary(cfg)
+                           or cfg["require_claudeguard"] or not cfg["require_global_mode"]):
+            raise ValueError("continuity is limited to routine desktop checks")
         if review is not None and (state["claude_block"] or policy.check_ordinary(cfg) or cfg["require_claudeguard"]):
             raise ValueError("review requires a non-isolated Claude-only policy")
         if require and not wl:
@@ -80,7 +84,11 @@ class Inspector:
             obs.update(egress=None, egress_ok=False, claude_egress=None, claude_egress_ok=False)
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
         else:
-            if review is None:
+            if continuity:
+                # Ordinary egress is informational in this policy. Bound it
+                # so a broken third-party site cannot stall the watchdog.
+                ip = self.probes.egress(cfg["check_url"], max_time=2)
+            elif review is None:
                 ip = self.probes.egress(cfg["check_url"])
             else:
                 # A new, bounded TUN sample. Both requests start AFTER
@@ -116,6 +124,17 @@ class Inspector:
             elif review is not None:
                 cip = review.sample.ip or None
                 cwhy = review.sample.reason if not cip else None
+            elif continuity:
+                # A single certificate-checked, interface-bound request. No
+                # overlapping retries, saved answers or local proxy fallback.
+                sample = self.probes.quick_trace(cfg["claude_check_url"], tun,
+                                                 time.monotonic() + 5.5, quick.Round(),
+                                                 continuity=True)
+                cip, cwhy = sample.ip or None, sample.reason or None
+                if not cip and sample.inconclusive and not sample.changed:
+                    obs["probe_inconclusive"] = True
+                elif sample.changed or not cip:
+                    f.append(events.finding("unverified", "出口核验异常%s" % self.because(cwhy)))
             else:
                 cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=isolated)
                 cwhy = self.probes.why.get("claude") if not cip else None
@@ -238,6 +257,9 @@ class Inspector:
                     f.append(events.finding("claude_path", "；".join(broken)))
         if proxy_up and not obs.get("path_changed"):
             f.extend(self.confirm_path(obs, identity=identity))
+        if continuity and obs.get("probe_inconclusive") and not f:
+            if not self.probes.isolated_proxy():
+                f.append(events.finding("proxy_down", "无法确认已授权代理内核的本机监听端口"))
         if len(cores) > 1 and not fl.get("ambiguous"):
             f.append(events.finding("core", "未确认唯一运行的代理内核"))
         return f, obs

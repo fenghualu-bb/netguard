@@ -40,7 +40,9 @@ ACCEPTANCE_BRANCH = "test/macos-pf-ne-20261217"
 MAC_CHECKS = frozenset(DEFAULT_POLICY["jobs"] + ["Native Claude Code and process sandbox (no system extension)"])
 DESKTOP_CHECKS = frozenset(("Signed Claude Desktop through FlClash (same-exit VM, partial)",
                            "Upgrade from 1.3.8 and restore on a disposable Mac"))
-GUEST_CHECKS = frozenset(("pair (macos-15-intel)", "pair (ubuntu-24.04)"))
+GUEST_CHECKS = frozenset("pair (%s, %s)" % (runner, mode)
+                         for runner in ("macos-15-intel", "ubuntu-24.04")
+                         for mode in ("strict", "continuity"))
 HEALTH_SECONDS = 150
 
 

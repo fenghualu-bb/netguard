@@ -14,7 +14,8 @@ def use_temp_root(testcase):
     tmp = tempfile.TemporaryDirectory()
     testcase.addCleanup(tmp.cleanup)
     root = tmp.name
-    for name, file in (("CONFIG", "config.json"), ("STATE", "state.json"), ("GUARD", "guard.json"),
+    for name, file in (("CONFIG", "config.json"), ("CONTINUITY", "desktop-continuity.enabled"),
+                       ("STATE", "state.json"), ("GUARD", "guard.json"),
                        ("STATUS", "status.json"), ("EVENTS", "events.jsonl"), ("LOG", "netguard.log"),
                        ("LOCK", "state.lock"), ("TOKEN", "pf-token"), ("ANCHOR_FILE", "anchor.rules"),
                        ("SOURCE", "source.json"), ("CLAUDE_TRACKED", "claude-tracked.json")):

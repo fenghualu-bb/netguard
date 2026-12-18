@@ -28,6 +28,7 @@ OUTAGE = Path('outage')
 JITTER = Path('jitter')
 STALL = Path('stall')
 HOLD_REVIEW = Path('hold-review')
+MODE = os.environ.get('GUEST_MODE')
 
 
 def isolated():
@@ -36,7 +37,7 @@ def isolated():
             and os.environ.get('RUNNER_OS') == 'macOS' and os.environ.get('GITHUB_EVENT_NAME') == 'push'
             and os.environ.get('GITHUB_REPOSITORY') == 'fenghualu-bb/netguard'
             and os.environ.get('GITHUB_REF') == 'refs/heads/test/macos-pf-ne-20261217'
-            and os.environ.get('GITHUB_RUN_ID') and os.uname().machine == 'x86_64'
+            and os.environ.get('GITHUB_RUN_ID') and MODE in ('strict', 'continuity') and os.uname().machine == 'x86_64'
             and Path.cwd() == Path(os.environ['RUNNER_TEMP']).resolve() / 'pair'
             and not d.ROOT.exists() and not HOME.exists() and not d.desktop() and not PROBE.find_core()
             and not PROBE.tun_interface() and not any(p.exists() for p in (OUTAGE, JITTER, STALL, HOLD_REVIEW)))
@@ -140,7 +141,9 @@ def flclash(tmp, info):
                     print('PASS authorized FlClash TUN with global routing', flush=True)
                     yield core, port
                 finally:
-                    core.call('listener.stop')
+                    # The continuity run ends with a deliberate, verified TUN loss.
+                    if MODE == 'strict' or PROBE.tun_interface():
+                        core.call('listener.stop')
         finally:
             if p.poll() is None:
                 p.terminate()
@@ -170,8 +173,9 @@ def checked(args, label, timeout=105, data=None):
 def install(external):
     # This empty VM starts with the project's selective isolation policy. Exactly one exit.
     d.require(not d.ROOT.exists(), 'disposable install only')
-    init = """
+    init = r"""
 from pathlib import Path
+import os
 import sys
 sys.path.insert(0, sys.argv[1])
 from netguard import config, paths
@@ -180,11 +184,17 @@ root.mkdir(mode=0o755)
 root.chmod(0o755)
 config.save(dict(whitelist=[sys.stdin.read().strip()], require_claudeguard=False,
                  proxy_down='direct', require_global_mode=True, exit_check='claude'))
+if sys.argv[2] == 'continuity':
+    marker = paths.CONTINUITY
+    with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
+        os.fchown(f.fileno(), 0, 0)
+        os.fchmod(f.fileno(), 0o600)
+        f.write(b'v1\n')
 """
-    checked(ADMIN + [init, str(MAC)], 'initialize empty VM policy', data=external.encode())
+    checked(ADMIN + [init, str(MAC), MODE], 'initialize empty VM policy', data=external.encode())
     checked(SUDO + ['/bin/bash', str(MAC / 'install.sh'), '--ci', '--no-app'], 'guest install', 120)
     checked(SUDO + [d.NG, 'enable'], 'guest enable')
-    print('PASS installed and enabled NetGuard with one verified guest exit', flush=True)
+    print('PASS installed and enabled NetGuard with one verified guest exit', MODE, flush=True)
 
 
 def get(name):
@@ -214,7 +224,7 @@ def diagnostics():
             'TLS', '对方没有', '请求失败', '返回', '解析', '耗时过长', '断网保护')
     reason = ' '.join(guard.get('reasons', []))
     print('OBS reason tags', [k for k in tags if k in reason],
-          'review', bool(info.get('timeout_review_until')),
+          'review', bool(info.get('timeout_review_until')), 'continuity', bool(info.get('continuity_pending')),
           'recheck', info.get('timeout_recovery'), 'manual', guard.get('manual_required'), flush=True)
     print('OBS sampler', 'grant', bool(state.get('flow_grant')), 'blocked', bool(state.get('claude_block')),
           'resampling', state.get('resampling') is True,
@@ -503,6 +513,10 @@ def review_baseline(external, owners):
         return protected(external) and guard['last_verified'] > prior['last_verified']
 
     d.wait(ready, 35, 'stable grant before timeout injection')
+    return baseline_path()
+
+
+def baseline_path():
     current = get('state')
     baseline = current['guard']
     key = direct.path_key(baseline['observations'])
@@ -538,17 +552,20 @@ def await_review(current, injected, owners):
         return row['at'], deadline
 
     result = d.wait(reviewing, 45, 'missing review after all quick probes timed out')
-    # Read-only launch gate, no launch and no retry loop. Reject even if a
-    # previous grant would not otherwise have reached its expiry yet.
+    require_launch_refused()
+    d.require(tunnel_up(), 'lost TUN during timeout review')
+    print('PASS three timeouts, no grant, launch gate refused, base rules intact', flush=True)
+    return result
+
+
+def require_launch_refused():
+    # Read-only launch gate. Never invoke a second Desktop to test this.
     try:
         d.launcher.Gate(False)
     except d.launcher.Refused:
         pass
     else:
-        d.require(False, 'Desktop launch authorized during review')
-    d.require(tunnel_up(), 'lost TUN during timeout review')
-    print('PASS three timeouts, no grant, launch gate refused, base rules intact', flush=True)
-    return result
+        d.require(False, 'Desktop launch authorized without a verified exit')
 
 
 def desktop_timeout_test(external, capture):
@@ -597,6 +614,81 @@ def desktop_timeout_test(external, capture):
         raise
     print('PASS three timeouts reverified on original TUN and exit, same Desktop PID and start time, no lock',
           flush=True)
+
+
+def continuity_test(external, capture):
+    d.mark('hold Claude TLS beyond the full authorization lifetime with Desktop active')
+    capture.phase = 'continuity-timeout'
+    owners = desktop_instance()
+    d.require(len(owners) == 1 and owners[0][1], 'need a unique running Desktop')
+    current, key = baseline_path()
+    previous = current['flow_grant']['verified']
+    samples = set()
+
+    def snapshot():
+        state, info = get('state'), get('status')
+        guard = state['guard']
+        d.require(desktop_instance() == owners and guard['triggers'] == current['guard']['triggers']
+                  and guard['enabled'] and not guard['lockdown'] and not state['claude_block']
+                  and state['killswitch'] and info['active_killswitch'] and state['rules_fp'] == current['rules_fp'],
+                  'Desktop restart, lock or firewall change during continuity test')
+        return state, info
+
+    def pending():
+        state, info = snapshot()
+        guard, obs = info['guard'], info['observations']
+        if not samples and not info.get('continuity_pending'):
+            d.require(state['guard']['last_verified'] <= injected and obs.get('claude_egress_why') != '超时',
+                      'unexpected success or missing first timeout revocation')
+            return False  # The first full check may not have started yet.
+        d.require(info.get('continuity_pending') is True and info['phase'] == 'unverified'
+                  and info['flow_authorized'] is False and state.get('flow_grant') is None
+                  and guard['last_verified'] == state['guard']['last_verified'] == 0
+                  and policy.fresh(guard['last_check'], time.time()) and not obs.get('claude_egress')
+                  and obs.get('claude_egress_why') == '超时' and direct.path_key(obs) == key,
+                  'missing timeout, stale heartbeat, changed path or authorization while pending')
+        if not samples:
+            require_launch_refused()
+            print('PASS first transport timeout revoked launch authorization without isolation', flush=True)
+        samples.add(obs['checked_at'])
+        return (time.monotonic() - start > max(30, policy.EXIT_TTL) and len(samples) >= 3
+                and guard['last_check'] > injected + 30
+                and not policy.fresh(previous, time.time()))
+
+    # The VM relay acknowledges CONNECT and then stalls the TLS response on
+    # every new claude.ai connection. Other targets and the real TUN stay up.
+    STALL.touch(exist_ok=False)
+    try:
+        HOLD_REVIEW.touch(exist_ok=False)
+        injected = int(time.time())
+        start = time.monotonic()
+        d.wait(pending, 55, 'Desktop continuity beyond the original grant lifetime')
+        require_launch_refused()
+        d.require(tunnel_up(), 'lost TUN while waiting for a fresh exit')
+        print('PASS repeated full timeouts over %.1fs, no grant, launch gate refused, same Desktop and rules'
+              % (time.monotonic() - start), flush=True)
+    finally:
+        restored = int(time.time())
+        STALL.unlink()
+        HOLD_REVIEW.unlink(missing_ok=True)
+    capture.phase = 'continuity-recovery'
+
+    def renewed():
+        state, info = snapshot()
+        grant = state.get('flow_grant')
+        if not grant:
+            return False
+        obs = state['guard']['observations']
+        d.require(policy.verified(obs, time.time()) and obs['claude_egress'] == external
+                  and direct.path_key(obs) == key and direct.recovered(state['direct_check'], obs)
+                  and grant['verified'] == obs['checked_at'] > previous,
+                  'missing fresh authorization on the original path and exit')
+        # A new state commit can briefly precede its public status.
+        return (grant['verified'] >= restored and info['guard']['last_verified'] == grant['verified']
+                and not info.get('continuity_pending') and protected(external))
+
+    d.wait(renewed, 35, 'new grant after restoring the independent exit')
+    print('PASS original exit reverified with a new grant and unchanged Desktop PID and start time', flush=True)
 
 
 def timeout_test(external, capture):
@@ -695,6 +787,15 @@ def reconnect_guest(core, external, capture):
     recover(external, auto=True)
 
 
+def idle_outage(core, external, capture):
+    d.mark('verify idle guest TUN loss before the sustained timeout drill')
+    core.call('listener.stop')
+    d.wait(lambda: not PROBE.tun_interface() and locked(), 15, 'missing idle isolation')
+    d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong idle isolation cause')
+    d.online()
+    reconnect_guest(core, external, capture)
+
+
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
     d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
@@ -705,12 +806,18 @@ def exercise(core, port, trace, baseline, external, capture):
     known = [addr for addr in answers if any(ipaddress.ip_address(addr) in ipaddress.ip_network(net)
                                             for net in config.ANTHROPIC_V4)]
     d.require(known, 'no confirmed in-range IPv4 for pf canary')
-    rescue_test(external)
+    if MODE == 'strict':
+        rescue_test(external)
     install(external)
     d.wait(lambda: protected(external), 40, 'initial protected grant')
+    if MODE == 'continuity':
+        idle_outage(core, external, capture)
     capture.phase = 'healthy'
     launch(core, port, external)
-    desktop_timeout_test(external, capture)
+    if MODE == 'continuity':
+        continuity_test(external, capture)
+    else:
+        desktop_timeout_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
     capture.phase = 'tun-loss'
     start = time.monotonic()
@@ -725,6 +832,9 @@ def exercise(core, port, trace, baseline, external, capture):
     print('PASS unrelated HTTPS on original VM egress while Claude remains isolated', flush=True)
     canaries(known[0])
     d.require(locked(), 'lost isolation during negative controls')
+    if MODE == 'continuity':
+        print('PASS continuity mode still isolated Desktop on real TUN loss', flush=True)
+        return
     reconnect_guest(core, external, capture)
     launch(core, port, external)
     delay_test(external, capture)
@@ -752,12 +862,7 @@ def exercise(core, port, trace, baseline, external, capture):
         OUTAGE.unlink()
     capture.phase = 'relay-recovery'
     recover(external)
-    d.mark('verify idle guest TUN loss before the sustained timeout drill')
-    core.call('listener.stop')
-    d.wait(lambda: not PROBE.tun_interface() and locked(), 15, 'missing idle isolation')
-    d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong idle isolation cause')
-    d.online()
-    reconnect_guest(core, external, capture)
+    idle_outage(core, external, capture)
     timeout_test(external, capture)
     checked(SUDO + [d.NG, 'verify'], 'final full verification')
     d.require(PROBE.claude_egress(config.DEFAULTS['claude_check_url']) == external and not d.desktop(), 'final state')

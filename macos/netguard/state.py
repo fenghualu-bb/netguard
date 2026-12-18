@@ -130,6 +130,8 @@ def decode(data):
 
 
 def commit(state, guard, *, flow_grant=None, resampling=False):
+    if flow_grant is not None and (guard.get("observations") or {}).get("continuity_pending"):
+        raise SnapshotError("出口未确认期间不能授权新连接")
     if "timeout_review_until" in state and flow_grant is not None:
         raise SnapshotError("复核期间不能授权新连接")
     if guard["lockdown"] and not state["claude_block"]:

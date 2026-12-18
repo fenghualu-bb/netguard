@@ -241,6 +241,60 @@ struct StatusTests {
         try expect(.bad, review.merging(["phase": "isolated", "claude_block": true]) { _, v in v },
                    guardChanges: timeout)
         precondition(!model.reviewingTimeout && model.lockCause == .timeout)
+
+        // Desktop continuity keeps checking without an exit proof or a launch grant.
+        let mode: [String: Any] = ["desktop_continuity": true, "continuity_pending": false]
+        try expect(.ok, mode)
+        precondition(model.summaryTitle.contains("桌面会话优先") && !model.checkingContinuity)
+        let missing = proxy.merging(["claude_egress": NSNull(), "claude_egress_ok": false,
+                                     "claude_whitelist_entry": NSNull(), "claude_egress_why": "检测页响应不完整"]) { _, v in v }
+        let pending: [String: Any] = ["desktop_continuity": true, "continuity_pending": true,
+                                      "phase": "unverified", "flow_authorized": false,
+                                      "observations": missing, "claude": desktop]
+        let noProof = ["last_verified": 0]
+        try expect(.warn, pending, guardChanges: noProof)
+        precondition(model.checkingContinuity && !model.reviewingTimeout && model.badge == "出口未确认")
+        precondition(model.summaryTitle.contains("保留桌面会话") && model.summaryTitle.contains("复测"))
+        precondition(model.headline.contains("未隔离") && model.headline.contains("出口 IP 可能已变化"))
+        precondition(model.resolution.contains("入口暂停") && !model.resolution.contains("持续异常会隔离"))
+        precondition(model.lockCause == nil && model.timeoutProgress == nil && model.exitVerdict.tone != .ok)
+        precondition(model.status?.checkingContinuity(at: now + 29.9) == true)
+        precondition(model.status?.checkingContinuity(at: now + 30) == false)
+        precondition(model.status?.displayedExits == nil && model.status?.verificationFresh(at: now) == false)
+        let pendingNodes = chainNodes(model.status, overall: model.overall)
+        precondition(pendingNodes.last?.detail == "暂停启动")
+        precondition(pendingNodes.contains { $0.title == "Claude 出口" && $0.detail == "持续复测中" && $0.tone == .warn })
+        precondition(OverviewView(model: model).attentionItems(model.status).isEmpty)
+        try expect(.warn, pending.merging(["observations": proxy]) { _, v in v })
+        precondition(model.status?.displayedExits == nil && !model.canLaunchClaude)
+        precondition(!chainNodes(model.status, overall: model.overall).contains { $0.detail.contains("203.0.113.8") })
+        try expect(.warn, pending.merging(["claude": ["main_running": false, "count": 0, "checked_at": now]]) { _, v in v },
+                   guardChanges: ["last_verified": now - 90])
+        precondition(model.checkingContinuity && model.summaryTitle.contains("暂停启动") && !model.summaryTitle.contains("保留"))
+        try expect(.stale, pending, guardChanges: ["last_check": now - 30, "last_verified": 0])
+        precondition(!model.checkingContinuity && model.badge == "状态未知")
+        try expect(.stale, pending.merging(["updated_at": now - 30]) { _, v in v }, guardChanges: noProof)
+        precondition(!model.checkingContinuity && !model.summaryTitle.contains("保留"))
+        try expect(.warn, ["desktop_continuity": true, "continuity_pending": true])
+        precondition(!model.checkingContinuity && !model.canLaunchClaude)
+        for changes in [["desktop_continuity": false], ["continuity_pending": false],
+                        ["flow_authorized": true], ["claude_block": true],
+                        ["observations": missing.merging(["route": "en0"]) { _, v in v }]] as [[String: Any]] {
+            try expect(.warn, pending.merging(changes) { _, v in v }, guardChanges: noProof)
+            precondition(!model.checkingContinuity && !model.summaryTitle.contains("保留"))
+        }
+        try expect(.warn, pending.merging(["observations": wrong]) { _, v in v })
+        precondition(!model.checkingContinuity && model.exitVerdict.tone == .bad)
+        try expect(.bad, pending.merging(["phase": "isolated", "claude_block": true]) { _, v in v },
+                   guardChanges: ["lockdown": true, "reason_codes": ["egress_claude"]])
+        precondition(!model.checkingContinuity && model.lockCause == .wrongExit && model.badge == "已锁定")
+        try expect(.bad, pending, guardChanges: ["check_error": "后台核验失败"])
+        precondition(!model.checkingContinuity && model.headline == "后台核验失败")
+        try expect(.bad, pending.merging(["killswitch_complete": false]) { _, v in v })
+        precondition(!model.checkingContinuity && model.summaryTitle.contains("规则不完整"))
+        try expect(.ok, mode)
+        precondition(!model.checkingContinuity && model.canLaunchClaude && model.exitVerdict.tone == .ok)
+
         var automatic = isolated
         automatic["flow_authorized"] = false
         automatic["quick_checks"] = [third]

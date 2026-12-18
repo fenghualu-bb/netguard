@@ -442,7 +442,7 @@ class Probes:
             return None
         return tun, name, answers[0]
 
-    def quick_trace(self, url, tun, deadline, stop):
+    def quick_trace(self, url, tun, deadline, stop, *, continuity=False):
         """One fresh HTTPS connection. Never share diagnostics with another worker."""
         probe = Probes(self.cfg, runner=self.runner)
         started = time.monotonic()
@@ -481,6 +481,31 @@ class Probes:
         data = result.stdout if isinstance(result.stdout, str) else ""
         body, _, summary = data.rpartition("\n")
         code, stages = trace_stages(summary, resolved)
+        if continuity:
+            # A failed request can still contain an explicit off-list IP.
+            # Never let that result masquerade as "no response". A partial
+            # match, on the other hand, can never renew a grant.
+            raw = result.stdout or ""
+            if isinstance(raw, bytes):
+                raw = raw.decode("ascii", "replace")
+            addresses = re.findall(r"(?m)^ip=([^\s]+)", raw)
+            for value in addresses:
+                try:
+                    value = str(ipaddress.ip_address(value))
+                except ValueError:
+                    return quick.Sample(reason="出口地址格式异常", changed=True)
+                if not config.ip_in_whitelist(value, self.cfg["whitelist"]):
+                    return quick.Sample(ip=value, stages=stages)
+            if len(addresses) > 1:
+                return quick.Sample(reason="检测页返回多个出口", changed=True)
+            if probe.route_interface(addr) != tun:
+                return quick.Sample(reason="目标路由变化", changed=True)
+            if result.returncode in (7, 16, 18, 28, 35, 52, 55, 56, 92, 124):
+                reason = ("检测页响应不完整" if body or addresses or result.returncode == 18
+                          else "超时" if result.returncode in (28, 124) else curl_reason(result))
+                return quick.Sample(stages=stages, reason=reason, inconclusive=True)
+            if not result.returncode and (code != "200" or not parse_trace(body)):
+                return quick.Sample(stages=stages, reason="检测页无有效出口", inconclusive=True)
         if result.returncode:
             # A partial response can contradict a successful peer, even if
             # curl reports a connection reset or Python only captured bytes.
@@ -503,7 +528,7 @@ class Probes:
             return quick.Sample(stages=stages, ip=ip)
         if code != "200" or not ip:
             return quick.Sample(stages=stages, reason="检测页响应异常", changed=True)
-        if probe.route_interface(addr) != tun:
+        if not continuity and probe.route_interface(addr) != tun:
             return quick.Sample(stages=stages, reason="目标路由变化", changed=True)
         return quick.Sample(stages=stages, ip=ip)
 

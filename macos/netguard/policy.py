@@ -70,7 +70,8 @@ def path_replaced(previous, obs):
 
 
 def verified(obs, now):
-    return bool(not obs.get("direct_unverified") and not obs.get("mode_unknown") and not obs.get("path_changed")
+    return bool(not obs.get("continuity_pending") and not obs.get("probe_inconclusive")
+                and not obs.get("direct_unverified") and not obs.get("mode_unknown") and not obs.get("path_changed")
                 and obs.get("identity") and obs.get("tun_binding")
                 and obs.get("proxy_up") is True and obs.get("tun") and obs.get("tun") == obs.get("route")
                 and obs.get("claude_egress_ok") is True
@@ -148,7 +149,7 @@ def phase(state, guard, integrity, now):
         return "isolated" if state["killswitch"] else "degraded"
     if not state["killswitch"] or not guard["enabled"]:
         return "off"
-    if "timeout_review_until" in state:
+    if "timeout_review_until" in state or guard["observations"].get("continuity_pending"):
         return "unverified"
     if not guard["last_check"]:
         return "initializing"

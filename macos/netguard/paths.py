@@ -21,6 +21,7 @@ def p(name):
 
 
 CONFIG = p("config.json")
+CONTINUITY = p("desktop-continuity.enabled")
 STATE = p("state.json")
 GUARD = p("guard.json")
 STATUS = p("status.json")

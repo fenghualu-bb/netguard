@@ -4,6 +4,7 @@ umask 077
 if [ "${GUEST_HOSTING:-}" != github-hosted ] || [ "${GITHUB_ACTIONS:-}" != true ] ||
    [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] ||
    [ "${GITHUB_REPOSITORY:-}" != fenghualu-bb/netguard ] || [ "${GITHUB_EVENT_NAME:-}" != push ] ||
+   { [ "${GUEST_MODE:-}" != strict ] && [ "${GUEST_MODE:-}" != continuity ]; } ||
    [ -z "${GITHUB_RUN_ID:-}" ] || [ "$EUID" -eq 0 ] || [ "$(id -un)" != runner ] ||
    { [ "$1" != cleanup ] && [ -e /Library/NetGuard ]; }; then
     echo 'Requires an empty hosted test guest.' >&2
@@ -24,8 +25,8 @@ fi
 cd "$dir"
 case "$1" in
     peer)
-        # Look only inside this run, never read an artifact from a fork or another attempt.
-        name="$2-$GITHUB_RUN_ATTEMPT"
+        # Pair only the same policy, run and attempt, never another VM's certificate.
+        name="$2-$GUEST_MODE-$GITHUB_RUN_ATTEMPT"
         # Wait for this run's single allocated address, including DNS publication.
         for i in $(seq 1 218); do
             if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir peer 2>/dev/null; then
