@@ -1,9 +1,33 @@
 package main
 
 import (
+	"io"
+	"net"
 	"net/netip"
 	"testing"
+	"time"
 )
+
+func TestTimingControlPreservesConnect(t *testing.T) {
+	for _, target := range []string{"claude.ai", "example.invalid"} {
+		a, b := net.Pipe()
+		request := "CONNECT " + target + ":443 HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+		go func() {
+			defer b.Close()
+			io.WriteString(b, request)
+		}()
+		start := time.Now()
+		stream := delayClaude(a, 10*time.Millisecond)
+		if target == "claude.ai" && time.Since(start) < 10*time.Millisecond {
+			t.Fatal("fault was not injected")
+		}
+		received, err := io.ReadAll(stream)
+		stream.Close()
+		if err != nil || string(received) != request {
+			t.Fatal("changed CONNECT request")
+		}
+	}
+}
 
 func TestGuestOnly(t *testing.T) {
 	if !hostname.MatchString("fresh-guest-name-here.trycloudflare.com") {

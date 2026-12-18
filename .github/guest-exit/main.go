@@ -102,6 +102,27 @@ func destination(line string, allowed map[string]bool) string {
 	return host
 }
 
+// Keep runner heartbeats and ordinary HTTPS out of the test fault. Peek at
+// the local CONNECT prefix only, preserving every byte for the remote allowlist.
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+func delayClaude(conn net.Conn, delay time.Duration) net.Conn {
+	const prefix = "CONNECT claude.ai:443 "
+	c := &bufferedConn{conn, bufio.NewReader(conn)}
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	head, err := c.reader.Peek(len(prefix))
+	c.SetReadDeadline(time.Time{})
+	if err == nil && strings.EqualFold(string(head), prefix) {
+		time.Sleep(delay)
+	}
+	return c
+}
+
 func pipe(a, b net.Conn) {
 	defer a.Close()
 	defer b.Close()
@@ -414,8 +435,9 @@ func connect() {
 			} else if _, err := os.Stat("jitter"); err == nil {
 				delay = 2050 * time.Millisecond
 			}
+			var peer net.Conn = c
 			if delay > 0 {
-				time.Sleep(delay)
+				peer = delayClaude(c, delay)
 				if _, err := os.Stat("outage"); !os.IsNotExist(err) {
 					c.Close()
 					return
@@ -426,7 +448,7 @@ func connect() {
 				c.Close()
 				return
 			}
-			pipe(c, stream)
+			pipe(peer, stream)
 		}()
 	}
 }

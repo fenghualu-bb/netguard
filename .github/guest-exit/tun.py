@@ -473,11 +473,16 @@ def timeout_test(external, capture):
     d.require(key and direct.recovered(current['direct_check'], baseline['observations']) and tunnel_up(),
               'missing baseline path')
     injected = int(time.time())
+    print('OBS baseline confirmed, delaying only Claude CONNECT requests', flush=True)
     STALL.touch(exist_ok=False)
     try:
         # Longer than the quick budget but shorter than a full probe's 8 s.
         # Remove the delay on the first restrictive commit, before rechecks.
         d.wait(locked, 45, 'all-timeout round did not revoke the grant and isolate')
+        print('OBS lock persisted after %ds' % (time.time() - injected), flush=True)
+    except SystemExit:
+        diagnostics()
+        raise
     finally:
         STALL.unlink()
     guard = get('state')['guard']
@@ -495,6 +500,9 @@ def timeout_test(external, capture):
             d.require(state['guard']['lockdown'] and state.get('flow_grant') is None,
                       'premature authorization during timeout recovery')
             step = info.get('timeout_recovery')
+            if (info.get('phase') == 'isolated' and info.get('guard', {}).get('since') == since
+                    and step is None and info.get('updated_at', 0) >= since):
+                d.require(False, 'timeout recovery eligibility lost')
             if step is not None and step not in progress:
                 d.require(step == len(progress) and info['phase'] == 'isolated' and
                           not info['flow_authorized'] and info['active_killswitch'], 'unsafe recovery stage')
