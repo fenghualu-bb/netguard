@@ -168,10 +168,10 @@ class RescueBudget(unittest.TestCase):
 
     def test_slow_second_stays_eligible_even_after_a_third_timeout(self):
         for latency in (2.05, 3.79):
-            trace = Schedule((1.98, CURL_TIMEOUT), (latency, GOOD), (1.7, CURL_TIMEOUT))
+            trace = Schedule((1.98, CURL_TIMEOUT), (latency, GOOD), (1.5, CURL_TIMEOUT))
             self.assertEqual(trace.run(rescue=True), GOOD)
             self.assertEqual(trace.stats["timeouts"], 2)
-            self.assertAlmostEqual(trace.now, max(1.98 + 1.7, .15 + latency))
+            self.assertAlmostEqual(trace.now, max(1.98 + 1.5, .15 + latency))
 
     def test_risk_veto_in_either_order_even_after_a_good_reply(self):
         for risk in (OTHER, quick.Sample(reason="目标路由变化", changed=True)):
@@ -241,11 +241,24 @@ class RescueBudget(unittest.TestCase):
                 return number, sample
 
         for last in (GOOD, CURL_TIMEOUT, TIMEOUT, OTHER):
-            trace = Busy((1.9, CURL_TIMEOUT), (3.78, CURL_TIMEOUT), (1.875, last))
+            trace = Busy((1.9, CURL_TIMEOUT), (3.78, CURL_TIMEOUT), (1.7, last))
             outcome = trace.run(rescue=True)
             self.assertEqual(outcome.pure_timeout, last == CURL_TIMEOUT)
             self.assertEqual(bool(outcome.ip), last == OTHER)
             self.assertLessEqual(trace.now, 4)
+
+    def test_originals_finish_while_last_curl_is_rechecking_its_route(self):
+        class Cleanup(Schedule):
+            def put(self, item):
+                if item[0] == 3:
+                    self.due += .24
+                super().put(item)
+        for last in (GOOD, OTHER, TIMEOUT, CURL_TIMEOUT):
+            trace = Cleanup((1.90, CURL_TIMEOUT), (3.55, CURL_TIMEOUT), (1.70, last))
+            result = trace.run(rescue=True)
+            self.assertEqual(result.pure_timeout, last == CURL_TIMEOUT)
+            self.assertEqual(bool(result.ip), last == OTHER)
+            self.assertLess(trace.now, 4)
 
     def test_late_processing_cannot_grant_or_classify_a_stalled_probe_as_eligible(self):
         class Delay(Schedule):

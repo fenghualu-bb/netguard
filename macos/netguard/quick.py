@@ -106,12 +106,16 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
             until = end if 2 in deadlines else start + stagger
             if not rechecked:
                 until = min(until, midpoint)
-            # Drain an already queued second reply before issuing extra work.
-            # If both originals have failed, never wait for a pending rescue.
+            # Drain a queued second reply before issuing extra work.
+            # After the third deadline only its negative evidence can still
+            # matter. Let an already timed-out curl finish its route check
+            # within the original round if both originals timed out.
             try_rescue = eligible and 2 not in results and 3 not in deadlines
             originals_failed = (1 in results and 2 in results
                                 and not results[1].ip and not results[2].ip)
-            if try_rescue or originals_failed:
+            collecting = (originals_failed and 3 in deadlines and now >= deadlines[3]
+                          and results[1].timed_out and results[2].timed_out)
+            if try_rescue or (originals_failed and not collecting):
                 until = now
             try:
                 number, sample = replies.get(timeout=max(0, until - clock()))
@@ -120,8 +124,10 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                     return failure()
                 if try_rescue:
                     eligible = False
-                    if clock() < end - .25:
-                        launch(3, end - .225)
+                    if clock() < end - .45:
+                        # The second curl has a larger local dispatch reserve
+                        # than the third. Leave a safe gap between their ends.
+                        launch(3, end - .400)
                 continue
             if stats is not None and sample.stages and (sample.ip or not any(s.ip for s in results.values())):
                 stats["stages"] = dict(sample.stages)

@@ -477,7 +477,7 @@ class Probes:
         # Do not race curl's own timer while collecting its final status.
         # This bounds worker cleanup only. quick.check owns the independent
         # hard decision deadline and rejects late or incomplete responses.
-        result = self.runner(args, timeout=left + 0.250)
+        result = self.runner(args, timeout=left + 0.500)
         data = result.stdout if isinstance(result.stdout, str) else ""
         body, _, summary = data.rpartition("\n")
         code, stages = trace_stages(summary, resolved)

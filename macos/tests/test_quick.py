@@ -203,7 +203,7 @@ class Transport(unittest.TestCase):
             args = self.runner.call_args.args[0]
             duration = float(args[args.index("--max-time") + 1])
             process = self.runner.call_args.kwargs["timeout"]
-            self.assertAlmostEqual(process - duration, .25)
+            self.assertAlmostEqual(process - duration, .50)
             self.assertLess(duration, budget)
             return duration
 

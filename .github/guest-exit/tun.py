@@ -208,7 +208,7 @@ def diagnostics():
     guard = state.get('guard') or {}
     obs = guard.get('observations') or {}
     codes = ('proxy_down', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
-    tags = ('快速核验', '主站', '超时', '出口没有有效', '路径', '配置变化', '授权变化', '过期', '复核',
+    tags = ('快速核验', '主站', '超时', '请求全部超时', '核验超时', '出口没有有效', '路径', '配置变化', '授权变化', '过期', '复核',
             '目标路由', '没有取得唯一', '检测页', '核验出错', '连接', '发布前', '不一致', '响应不完整',
             '路由通知', '代理身份', '未按时', '未确认防护', '探测失败', '完整检查', '新授权', '运行出错',
             'TLS', '对方没有', '请求失败', '返回', '解析', '耗时过长', '断网保护')
@@ -516,6 +516,11 @@ def await_review(current, injected, owners):
     def reviewing():
         state, info = get('state'), get('status')
         guard = state['guard']
+        if guard['lockdown']:
+            # The restrictive intent is persisted before the public timings.
+            # Collect those timings on failure, never retry the failed assertion.
+            d.wait(lambda: get('status').get('guard', {}).get('since') == guard['since'],
+                   12, 'missing status after a premature lock')
         d.require(not state['claude_block'] and not guard['lockdown'] and
                   guard['triggers'] == current['guard']['triggers'] and desktop_instance() == owners,
                   'unexpected isolation or Desktop change before review')
