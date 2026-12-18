@@ -34,7 +34,7 @@ def missing(state, obs):
     """An unanswered DoH refresh must not turn a transient stall into a kill."""
     check = state.get("direct_check") or {}
     return bool(obs.get("probe_inconclusive")
-                or (obs.get("claude_egress_ok") and check.get("primary") is False
+                or (obs.get("claude_egress_ok") and (check.get("primary") is False or obs.get("dns_pending"))
                     and not check.get("moved") and check.get("path_key")
                     and check["path_key"] == direct.path_key(obs)))
 

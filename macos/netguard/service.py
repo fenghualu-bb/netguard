@@ -671,6 +671,13 @@ class Service:
                 self.check_exemption(state, obs)
             if self.direct_on(state) and state["claude_block"]:
                 self._isolation_dns_current(state, obs)
+            if prefer_session and not findings and obs.get("claude_egress_ok"):
+                # A successful HTTPS response on a replacement tunnel cannot
+                # promote the previous tunnel's DNS evidence into a new grant.
+                check = state.get("direct_check") or {}
+                if not check.get("path_key") or check["path_key"] != domains.path_key(obs):
+                    domains.invalidate(state)
+                    self._direct.paused = True
             self.direct_housekeeping(state, obs)
             obs["dns_block"] = bool(state.get("dns_block"))
             if self._consume_direct(state, guard):
@@ -680,6 +687,9 @@ class Service:
                     obs["integrity"] = integ
                     if not integ["complete"] or not integ.get("token_live"):
                         findings.append(events.finding("killswitch", "后台地址表未能完成核验"))
+            if (prefer_session and self._direct.pending
+                    and (was_waiting or guard.get("watchdog_verified"))):
+                obs["dns_pending"] = True
             if prefer_session and continuity.missing(state, obs) and not findings:
                 # Re-read local enforcement after blocking I/O. A missed exit
                 # never excuses a missing tunnel, changed identity or broken pf.

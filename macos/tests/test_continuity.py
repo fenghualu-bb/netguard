@@ -166,6 +166,62 @@ class Desktop(unittest.TestCase):
         self.assertTrue(self.tick()["flow_authorized"])
         self.assertFalse(self.kills)
 
+    def begin_dns(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.p.quick_trace.return_value = quick.Sample(ip=GOOD)
+        self.clock.advance(service.DIRECT_REFRESH)
+        self.tick()
+        self.assertTrue(self.s._direct.pending)
+        self.initial = self.snapshot()["flow_grant"]
+        self.p.quick_trace.return_value = MISSING
+        return jobs
+
+    def test_same_path_late_dns_cannot_lock_or_authorize(self):
+        jobs = self.begin_dns()
+        key = self.snapshot()["direct_check"]["path_key"]
+        self.p.quick_trace.side_effect = lambda *a, **kw: jobs.pop()() or MISSING
+        self.pending()
+        self.p.quick_trace.side_effect = None
+        check = self.snapshot()["direct_check"]
+        self.assertFalse(check["primary"])
+        self.assertEqual(check["path_key"], key)
+        self.pending()
+        self.p.quick_trace.return_value = quick.Sample(ip=GOOD)
+        self.assertTrue(self.tick()["continuity_pending"])
+        self.assertFalse(self.snapshot()["flow_grant"])
+        jobs.pop()()
+        self.assertTrue(self.tick()["flow_authorized"])
+        self.assertFalse(self.kills)
+
+    def test_late_anomaly_always_denies_during_timeout(self):
+        jobs = self.begin_dns()
+        self.p.public_answers = {"claude.ai": [BAD]}
+        self.p.quick_trace.side_effect = lambda *a, **kw: jobs.pop()() or MISSING
+        self.assertIn("anthropic_moved", self.tick()["guard"]["reason_codes"])
+        self.assertIn(BAD, self.pf.direct)
+        self.assertTrue(self.kills)
+
+    def test_pending_refresh_does_not_grant_on_old_dns(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.pending()
+        self.p.quick_trace.return_value = quick.Sample(ip=GOOD)
+        s = self.tick()
+        self.assertFalse(s["flow_authorized"])
+        self.assertTrue(s["continuity_pending"])
+        jobs.pop()()
+        self.assertTrue(self.tick()["flow_authorized"])
+
+    def test_replaced_tunnel_cannot_reuse_previous_dns_even_with_good_exit(self):
+        self.pending()
+        self.s._spawn = lambda _: None
+        self.p.tun_id = "replacement"
+        self.p.quick_trace.return_value = quick.Sample(ip=GOOD)
+        self.assertFalse(self.tick()["flow_authorized"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.assertFalse(self.snapshot()["direct_check"]["primary"])
+
     def test_heartbeat_not_replaced_by_authorization_when_route_event_arrives(self):
         self.pending()
         self.s._path_changed = True

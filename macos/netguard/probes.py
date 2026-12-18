@@ -142,6 +142,19 @@ def curl_reason(result):
     return CURL_REASONS.get(result.returncode, "请求失败（curl %s）" % result.returncode)
 
 
+def _dig_timeout(result):
+    """Only a silent runner timeout or dig's explicit timeout diagnostics."""
+    out, err = result.stdout or "", result.stderr or ""
+    if result.returncode == 124:
+        return not out and err in ("", "timeout after 4s")
+    if result.returncode != 9 or not isinstance(out, str) or not isinstance(err, str):
+        return False
+    message = (out + "\n" + err).strip()
+    return message in (";; connection timed out; no servers could be reached",
+                       ";; communications error to 1.1.1.1#53: timed out",
+                       ";; communications error to 1.1.1.1#53: timed out\n;; no servers could be reached")
+
+
 class Probes:
     def __init__(self, cfg, runner=util.run):
         self.cfg = cfg
@@ -424,7 +437,7 @@ class Probes:
                 ports.add(int(match.group(2)))
         return sorted(ports)
 
-    def claude_target(self, url):
+    def claude_target(self, url, *, continuity=False):
         # Keep the TUN check independent of the mixed-port check. Request an
         # A record only from the tunnel and never fall back to system DNS.
         parsed = urlsplit(url)
@@ -435,7 +448,23 @@ class Probes:
                 or not tun or self.route_interface() != tun):
             self._note("claude", "无法确认 TUN 解析路径")
             return None
-        answers = self.tun_addresses([name], ipv4_only=True, interface=tun)
+        if continuity:
+            # Preserve the single raw A answer. Filtering or deduplication
+            # would hide a contradictory address alongside a fake IP.
+            results = self._tun_queries([name], "1.1.1.1", True, tun, False, recheck=True)
+            result = results.get((name, "A")) if len(results) == 1 else None
+            if result and _dig_timeout(result):
+                return tun, name, None  # No address, never usable for HTTPS.
+            answers = []
+            if result and result.returncode == 0 and isinstance(result.stdout, str) and not result.stderr:
+                try:
+                    addr = ipaddress.IPv4Address(result.stdout.strip())
+                    if addr in ipaddress.ip_network(self.cfg["tun_v4"]):
+                        answers.append(str(addr))
+                except ValueError:
+                    pass
+        else:
+            answers = self.tun_addresses([name], ipv4_only=True, interface=tun)
         if (len(answers) != 1 or self.route_interface(answers[0]) != tun
                 or self.tun_interface() != tun or self.route_interface() != tun):
             self._note("claude", "没有取得唯一的 TUN 代理地址")
@@ -446,7 +475,7 @@ class Probes:
         """One fresh HTTPS connection. Never share diagnostics with another worker."""
         probe = Probes(self.cfg, runner=self.runner)
         started = time.monotonic()
-        target = probe.claude_target(url)
+        target = probe.claude_target(url, continuity=continuity)
         resolved = time.monotonic() - started
         stages = {"resolve_ms": max(0, round(resolved * 1000))}
         if not target:
@@ -456,6 +485,11 @@ class Probes:
         current, name, addr = target
         if current != tun:
             return quick.Sample(stages=stages, reason="TUN 变化", changed=True)
+        if continuity and addr is None:
+            if probe.tun_interface() != tun or probe.route_interface() != tun:
+                return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True)
+            return quick.Sample(stages=stages, reason="TUN 解析超时",
+                                inconclusive=not stop.is_set() and time.monotonic() < deadline)
         # The overlapping retry has a longer budget. Reserve time for curl
         # startup, the final route lookup and dispatch even on a busy host.
         reserve = stop.reserve(resolved) if isinstance(stop, quick.Round) else .200
@@ -586,7 +620,7 @@ class Probes:
                             "--interface", interface, "--connect-timeout", "4", "--max-time", "6",
                             "-w", "%{http_code}", "https://%s/cdn-cgi/trace" % target], timeout=10)
 
-    def _tun_queries(self, domains, resolver, ipv4_only, interface, detailed):
+    def _tun_queries(self, domains, resolver, ipv4_only, interface, detailed, *, recheck=False):
         """Query the TUN resolver only, bound to its unique source address."""
         from concurrent.futures import ThreadPoolExecutor
         net = ipaddress.ip_network(self.cfg["tun_v4"], strict=False)
@@ -611,7 +645,7 @@ class Probes:
         jobs = [(d, t) for d in domains for t in (("A",) if ipv4_only else ("A", "AAAA"))]
         with ThreadPoolExecutor(max_workers=16) as pool:
             results = dict(zip(jobs, pool.map(one, jobs)))
-        if detailed and (bound_sources() != sources or self.route_interface(resolver) != interface):
+        if (detailed or recheck) and (bound_sources() != sources or self.route_interface(resolver) != interface):
             return {}
         return results
 

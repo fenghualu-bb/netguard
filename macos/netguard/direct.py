@@ -144,14 +144,18 @@ class Refresh:
             return None
         self.pending = False
         try:
-            unchanged = baseline == current and not self.paused and same_path(origin)
+            bound = baseline == current and same_path(origin)
         except Exception:
-            unchanged = False
-        if not unchanged:
+            bound = False
+        if not bound or self.paused:
             # Retain new denies, but a late or unbound answer cannot clear
             # a newer finding, expire anything, or count as a fresh proof.
             self.paused = True
-            result = dict(result, complete=[], answered=0)
+            # The same verified path may still be waiting for a response.
+            # Keep only its identity. An empty complete set revokes primary.
+            key = path_key(origin) if bound else None
+            result = dict(result, complete=[], answered=0,
+                          path_key=key if key == current.get("path_key") else None)
         else:
             result = dict(result, path_key=path_key(origin))
         return result
