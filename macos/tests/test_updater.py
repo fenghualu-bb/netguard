@@ -27,10 +27,16 @@ class FakeGitHub:
                     "base_commit": {"sha": SHA_OLD}, "merge_base_commit": {"sha": SHA_OLD}}
         if "/actions/runs?" in path:
             run = {"id": 7, "head_sha": self.head, "name": "macOS NetGuard", "head_branch": "main",
-                   "status": "completed", "conclusion": "success" if self.ci else "failure", "html_url": "u"}
-            return {"workflow_runs": [run]}
+                   "event": "push", "path": ".github/workflows/macos.yml", "status": "completed",
+                   "conclusion": "success" if self.ci else "failure", "html_url": "u"}
+            guest = dict(run, head_branch=updater.ACCEPTANCE_BRANCH, id=8)
+            return {"workflow_runs": [run, guest, dict(guest, id=9, name="NetGuard independent exit",
+                                                       path=".github/workflows/guest-exit.yml")]}
         if "/jobs" in path:
-            return {"jobs": [{"name": n, "conclusion": "success"} for n in POLICY["jobs"]]}
+            run_id = int(path.split("/")[-2])
+            jobs = {7: updater.MAC_CHECKS, 8: updater.MAC_CHECKS | updater.DESKTOP_CHECKS, 9: updater.GUEST_CHECKS}
+            return {"jobs": [{"name": n, "conclusion": "success", "head_sha": self.head, "run_id": run_id}
+                             for n in jobs[run_id]]}
         raise AssertionError(path)
 
 
@@ -132,6 +138,43 @@ class DecideTests(Base):
         self.assertEqual(action, "wait")
         self.assertIn("CI", note)
 
+    def test_all_acceptance_jobs_must_match_the_candidate(self):
+        gh = FakeGitHub()
+        for part in ("missing", "stale", "wrong-run", "skipped", "untrusted", "pending", "different-branch"):
+            def fetch(path):
+                result = gh(path)
+                if "/runs?" in path:
+                    entries = result["workflow_runs"]
+                    if part == "missing":
+                        entries.pop()
+                    if part == "untrusted":
+                        entries[-1]["path"] = ".github/workflows/other.yml"
+                    if part == "pending":
+                        entries.append(dict(entries[-1], id=10, status="queued"))
+                    if part == "different-branch":
+                        entries[-1]["head_branch"] = "other"
+                if "/9/jobs" in path:
+                    job = result["jobs"][0]
+                    if part == "skipped":
+                        job["conclusion"] = "skipped"
+                    if part == "stale":
+                        job["head_sha"] = SHA_OLD
+                    if part == "wrong-run":
+                        job["run_id"] = 8
+                return result
+            self.assertIsNone(updater.ci_passed(POLICY, SHA_NEW, fetch), part)
+
+    def test_test_branch_cannot_skip_desktop_or_independent_checks(self):
+        policy = dict(POLICY, branch=updater.ACCEPTANCE_BRANCH, jobs=["Offline tests (system Python 3.9)"])
+        gh = FakeGitHub()
+        self.assertEqual(updater.ci_passed(policy, SHA_NEW, gh), "u")
+        def fetch(path):
+            result = gh(path)
+            if "/8/jobs" in path:
+                result["jobs"] = [j for j in result["jobs"] if j["name"] not in updater.DESKTOP_CHECKS]
+            return result
+        self.assertIsNone(updater.ci_passed(policy, SHA_NEW, fetch))
+
     def test_now_skips_only_the_wait_never_ci(self):
         gh, st = FakeGitHub(ci=False), self.state()
         self.assertEqual(updater.decide(POLICY, st, 1000, gh, force=True)[0], "wait")
@@ -164,6 +207,12 @@ class CandidateTests(Base):
         self.current = {"source": {"commit": SHA_OLD}, "version": updater.VERSION, "updated_at": time.time()}
         Path(updater.paths.STATUS).write_text(json.dumps(self.current))
         self.head = mock.patch.object(updater, "branch_head", return_value=SHA_NEW).start()
+        self.checked = mock.patch.object(updater, "ci_passed", return_value="u").start()
+
+    def test_withdrawn_acceptance_during_download(self):
+        self.checked.return_value = None
+        with self.assertRaises(updater.UpdateHeld):
+            self.validate()
 
     def validate(self):
         updater.validate_candidate(str(self.tree), POLICY, SHA_NEW, self.state())

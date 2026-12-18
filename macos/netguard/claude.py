@@ -13,6 +13,7 @@ Cleanup after quit (also from ClaudeExitGuard): when Claude Desktop is no longer
 processes it left behind are ended with SIGTERM, then SIGKILL; with the "full" policy a
 stand-alone Claude Code is ended too. Every signal re-checks pid, start time and path.
 """
+from collections import deque
 import errno
 import os
 import re
@@ -219,42 +220,25 @@ class Engine:
     def classify(self, rows=None):
         rows = self.snapshot() if rows is None else rows
         roots = self.roots()
-        live = set(identity(r) for r in rows)
-        self.tracked = {k: v for k, v in self.tracked.items() if k in live}
-        self.args_cache = {k: v for k, v in self.args_cache.items() if k in live}
-        found = {}
+        own = self.own_pid()
+        live, found, children = set(), {}, {}
         for row in rows:
-            if row["pid"] <= 1 or row["pid"] == self.own_pid():
+            if row["pid"] <= 1 or row["pid"] == own:
                 continue
+            key = identity(row)
+            live.add(key)
             base = os.path.basename(row["path"]).lower()
             argv = self._argv(row) if base in SCRIPT_RUNTIMES else []
             kind = role(row["path"], argv, roots)
             if kind:
-                found[identity(row)] = {"row": row, "role": kind,
-                                        "origin": "cli" if kind == "cli" else "desktop"}
-            elif identity(row) in self.tracked:
-                found[identity(row)] = {"row": row, "role": "descendant", "origin": self.tracked[identity(row)]}
-        # Follow the real process tree: shells, node/python MCP servers, dev servers.
-        by_pid = {e["row"]["pid"]: e for e in found.values()}
-        changed = True
-        while changed:
-            changed = False
-            for row in rows:
-                key = identity(row)
-                parent = by_pid.get(row["ppid"])
-                if key in found or parent is None or row["uid"] != parent["row"]["uid"]:
-                    continue
-                if row["pid"] <= 1 or row["pid"] == self.own_pid():
-                    continue
-                if os.path.basename(row["path"]).lower().startswith(INTERPRETERS) and \
-                        excluded(row["path"], self._argv(row)):
-                    continue
-                if excluded(row["path"]):
-                    continue
-                entry = {"row": row, "role": "descendant", "origin": parent["origin"]}
-                found[key] = entry
-                by_pid[row["pid"]] = entry
-                changed = True
+                found[key] = {"row": row, "role": kind, "origin": "cli" if kind == "cli" else "desktop"}
+            elif key in self.tracked:
+                found[key] = {"row": row, "role": "descendant", "origin": self.tracked[key]}
+            elif row["ppid"] > 1:
+                children.setdefault(row["ppid"], []).append((key, row))
+        self.tracked = {k: v for k, v in self.tracked.items() if k in live}
+        self.args_cache = {k: v for k, v in self.args_cache.items() if k in live}
+        self._follow_children(found, children)
         for key, entry in found.items():
             self.tracked[key] = entry["origin"]
         self._persist()
@@ -262,6 +246,21 @@ class Engine:
         self.last = {"main_running": any(e["role"] == "main" for e in entries), "entries": entries,
                      "at": time.time()}
         return self.last
+
+    def _follow_children(self, found, children):
+        """Visit each parent once, including when a child precedes it in the snapshot."""
+        pending = deque(found.values())
+        while pending:
+            parent = pending.popleft()
+            for key, row in children.pop(parent["row"]["pid"], ()):
+                if row["uid"] != parent["row"]["uid"] or key in found:
+                    continue
+                argv = self._argv(row) if os.path.basename(row["path"]).lower().startswith(INTERPRETERS) else ()
+                if excluded(row["path"], argv):
+                    continue
+                entry = {"row": row, "role": "descendant", "origin": parent["origin"]}
+                found[key] = entry
+                pending.append(entry)
 
     # ---------------------------------------------------------------- isolation
     def isolate_now(self):

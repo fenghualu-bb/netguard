@@ -213,7 +213,9 @@ def diagnostics():
           'iso DNS', bool(state.get('iso_unverified')), flush=True)
     for row in info.get('quick_checks', [])[-4:]:
         print('OBS daemon trace', int(row.get('ms', 0)), int(row.get('timeouts', 0)),
-              row.get('outcome') in ('matched', 'confirmed'), flush=True)
+              row.get('outcome') in ('matched', 'confirmed'),
+              [int((row.get('stages') or {}).get(k, -1)) for k in
+               ('resolve_ms', 'connect_ms', 'tls_ms', 'first_byte_ms')], flush=True)
 
 
 def locked():

@@ -96,6 +96,34 @@ class RoleTests(unittest.TestCase):
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_deep_reverse_order_and_orphans_with_cleanup_off(self):
+        rows = [row(i, i-1, "/bin/tool") for i in range(1210, 10, -1)] + [row(10, 1, MAIN)]
+        w = World(rows)
+        engine = w.engine(claude_cleanup="off")
+        engine.cleanup_step(UID)
+        self.assertEqual(len(engine.last["entries"]), len(rows))
+        self.assertFalse(w.signals)
+        w.exit(10)
+        engine.cleanup_step(UID)
+        self.assertFalse(w.signals)
+        self.assertEqual(engine.isolate_now(), len(rows)-1)
+        self.assertFalse(w.rows)
+
+    def test_intermediate_guard_or_foreign_uid_stops_traversal(self):
+        w = World([row(18, 17, "/bin/tool"), row(17, 10, "/bin/zsh"),
+                   row(15, 14, "/bin/tool"), row(14, 10, "/bin/tool", uid=0),
+                   row(10, 1, MAIN), row(16, 10, "/bin/tool")])
+        w.args[17] = ["/bin/zsh", "/Library/NetGuard/test.sh"]
+        entries = w.engine().classify()["entries"]
+        self.assertEqual([e["row"]["pid"] for e in entries], [10, 16])
+
+    def test_cli_and_desktop_descendants_keep_separate_origins(self):
+        w = World([row(16, 15, "/bin/tool"), row(15, 10, NATIVE),
+                   row(17, 10, "/bin/tool"), row(10, 1, MAIN)])
+        entries = w.engine().classify()["entries"]
+        self.assertEqual({e["row"]["pid"]: e["origin"] for e in entries},
+                         {10: "desktop", 15: "cli", 16: "cli", 17: "desktop"})
+
     def test_process_tree_is_followed(self):
         w = World(desktop_tree() + [row(30, 1, "/bin/zsh"), row(31, 13, "/usr/bin/sudo", uid=0)])
         view = w.engine().classify()

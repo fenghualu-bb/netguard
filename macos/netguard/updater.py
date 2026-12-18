@@ -35,7 +35,12 @@ DEFAULT_POLICY = {"enabled": True, "repo": "fenghualu-bb/netguard", "branch": "m
                   "workflow": "macOS NetGuard",
                   "jobs": ["Offline tests (system Python 3.9)", "Real pf integration (disposable VM)"],
                   "claudeguard": True}
-RELEVANT = ("macos/", ".github/workflows/")
+RELEVANT = ("macos/", ".github/workflows/", ".github/guest-exit/")
+ACCEPTANCE_BRANCH = "test/macos-pf-ne-20261217"
+MAC_CHECKS = frozenset(DEFAULT_POLICY["jobs"] + ["Native Claude Code and process sandbox (no system extension)"])
+DESKTOP_CHECKS = frozenset(("Signed Claude Desktop through FlClash (same-exit VM, partial)",
+                           "Upgrade from 1.3.8 and restore on a disposable Mac"))
+GUEST_CHECKS = frozenset(("pair (macos-15-intel)", "pair (ubuntu-24.04)"))
 HEALTH_SECONDS = 150
 
 
@@ -124,17 +129,39 @@ def tell(title, message):
 
 # ---------------------------------------------------------------------------- decisions
 def ci_passed(policy, sha, fetch=None):
-    runs = github("repos/%s/actions/runs?head_sha=%s&event=push&per_page=30" % (policy["repo"], sha), fetch)
-    for item in runs.get("workflow_runs", []):
-        if item.get("head_sha") != sha or item.get("name") != policy["workflow"] or \
-                item.get("head_branch") != policy["branch"] or item.get("status") != "completed" or \
-                item.get("conclusion") != "success":
-            continue
-        jobs = github("repos/%s/actions/runs/%s/jobs?per_page=100" % (policy["repo"], item["id"]), fetch)
-        good = {j.get("name") for j in jobs.get("jobs", []) if j.get("conclusion") == "success"}
-        if set(policy["jobs"]) <= good:
-            return item.get("html_url")
-    return None
+    """Require the exact candidate on both the delivery and disposable-VM branches.
+
+    A merge commit with a new SHA must itself go through the guest jobs. No
+    combining jobs from different runs or falling back to an older green run.
+    """
+    if not full_sha(sha):
+        return None
+    repo = policy["repo"]
+    runs = github("repos/%s/actions/runs?head_sha=%s&event=push&per_page=30" % (repo, sha), fetch)
+    required = {
+        (ACCEPTANCE_BRANCH, "macOS NetGuard", "macos.yml"): MAC_CHECKS | DESKTOP_CHECKS,
+        (ACCEPTANCE_BRANCH, "NetGuard independent exit", "guest-exit.yml"): GUEST_CHECKS,
+    }
+    delivery = (policy["branch"], policy["workflow"], "macos.yml")
+    required[delivery] = required.get(delivery, frozenset()) | MAC_CHECKS | set(policy["jobs"])
+    link = None
+    for (branch, name, filename), names in required.items():
+        matches = [item for item in runs.get("workflow_runs", []) if item.get("head_sha") == sha
+                   and item.get("head_branch") == branch and item.get("name") == name
+                   and item.get("path") == ".github/workflows/" + filename and item.get("event") == "push"]
+        if not matches or any(type(r.get("id")) is not int for r in matches):
+            return None
+        run = max(matches, key=lambda r: r["id"])
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            return None
+        jobs = github("repos/%s/actions/runs/%d/jobs?per_page=100" % (repo, run["id"]), fetch)
+        good = {j.get("name") for j in jobs.get("jobs", []) if j.get("conclusion") == "success"
+                and j.get("head_sha") == sha and j.get("run_id") == run["id"]}
+        if not names <= good:
+            return None
+        if branch == policy["branch"] and name == policy["workflow"]:
+            link = run.get("html_url")
+    return link
 
 
 def full_sha(value):
@@ -198,7 +225,7 @@ def decide(policy, state, now, fetch=None, force=False):
         return "wait", head, "观察 %s 新版本满 %d 小时后安装（还剩约 %.1f 小时）" % (
             policy["branch"], policy["soak_hours"], (policy["soak_hours"] * 3600 - waited) / 3600)
     if not ci_passed(policy, head, fetch):
-        return "wait", head, "新版本的 CI 尚未全部通过"
+        return "wait", head, "该提交的 CI、升级回滚或独立出口验收尚未全部通过"
     if console_uid() is None:
         return "wait", head, "没有用户登录，等登录后再安装（安装需要为桌面用户编译界面）"
     return "install", head, "CI 已通过"
@@ -227,6 +254,8 @@ def validate_candidate(tree, policy, sha, state):
         raise UpdateHeld("源码目录与候选提交不符，取消安装")
     if version_key(version_in(tree)) < version_key(VERSION):
         raise UpdateHeld("目标版本低于本机 %s，已阻止降级" % VERSION)
+    if not ci_passed(policy, sha):
+        raise UpdateHeld("下载后无法确认该提交的全部虚拟机验收，取消安装")
     if branch_head(policy) != sha or load_policy() != policy:
         raise UpdateHeld("下载期间更新设置或分支已变化，取消本次安装")
     base = installed_commit()
