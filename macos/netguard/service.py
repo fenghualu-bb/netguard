@@ -492,6 +492,21 @@ class Service:
     def observe(self, state, integ=None, require=False):
         return self.inspector().observe(state, integ, require)
 
+    def _confirm_outage(self, state, obs, findings):
+        """A tunnel can disappear during HTTPS, after the initial route read."""
+        if (not self.direct_on(state) or state["claude_block"]
+                or not obs.get("path_changed") or not obs.get("proxy_up")
+                or not any(f["key"] == "tun" for f in findings)):
+            return False
+        tun = self.probes.tun_interface()
+        route = self.probes.route_interface()
+        if tun and route == tun:
+            return False  # A new or restored path needs its own proof.
+        # Keep every veto, including a wrong exit seen before the loss.
+        obs.update(tun=tun, route=route, proxy_up=False, proxy_down_direct=True, tun_binding=None)
+        findings.append(events.finding("proxy_down", "核验期间代理隧道路由断开，Claude 保持隔离"))
+        return True
+
     def foreign_permits(self, direct=False, tunnel=None):
         return self.inspector().foreign_permits(direct, tunnel)
 
@@ -639,6 +654,7 @@ class Service:
                 findings, obs = self.observe(state, integ, require=True)
             else:
                 findings, obs = self.observe(state, integ)
+            self._confirm_outage(state, obs, findings)
             self._watch_error = None
             guard["check_error"] = self._config_error
             # Do not wait for background DNS or extra I/O to act on a bad exit.
@@ -736,8 +752,10 @@ class Service:
             if review and (changed or not review.valid() or review.remaining() <= 0):
                 return False
             if changed:
+                if not self._confirm_outage(state, obs, changed):
+                    changed.append(events.finding("unverified", "发布前核验失效"))
                 guard.update(last_verified=0, last_findings=[x["text"] for x in changed])
-                self._lock(state, guard, changed + [events.finding("unverified", "发布前核验失效")])
+                self._lock(state, guard, changed)
                 return
         if self._consume_direct(state, guard):
             # DNS completed during final validation. Never publish an older decision.

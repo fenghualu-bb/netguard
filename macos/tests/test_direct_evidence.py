@@ -158,6 +158,66 @@ class Decisions(unittest.TestCase):
         self.assertIn(BAD, self.pf.direct)
         self.assertIsNone(self.snapshot()["flow_grant"])
 
+    def test_outage_during_https_requires_fresh_dns_before_recovery(self):
+        jobs = []
+        self.s._spawn = jobs.append
+
+        def disconnect(*args, **kwargs):
+            self.p.tun = None
+            return None
+
+        with patch.object(self.p, "claude_egress", side_effect=disconnect):
+            self.s.tick()
+        s = self.snapshot()
+        self.assertTrue(s["claude_block"])
+        self.assertIsNone(s["flow_grant"])
+        self.assertFalse(s["direct_check"]["primary"])
+        self.assertIn("proxy_down", s["guard"]["reason_codes"])
+        self.assertNotIn("unverified", s["guard"]["reason_codes"])
+        self.assertFalse(s["guard"]["observations"]["proxy_up"])
+        self.p.tun = "utun5"
+        self.s.tick()
+        self.assertTrue(self.snapshot()["claude_block"])
+        jobs.pop()()
+        self.s.tick()
+        self.assertFalse(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.s.tick()
+        self.assertTrue(self.snapshot()["flow_grant"])
+
+    def test_outage_at_publication_revokes_grant_and_old_dns(self):
+        original = self.s.observe
+
+        def disconnect(*args):
+            result = original(*args)
+            self.p.route = "en0"
+            return result
+
+        with patch.object(self.s, "observe", side_effect=disconnect):
+            self.s.tick()
+        s = self.snapshot()
+        self.assertTrue(s["claude_block"])
+        self.assertIsNone(s["flow_grant"])
+        self.assertFalse(s["direct_check"]["primary"])
+        self.assertIn("proxy_down", s["guard"]["reason_codes"])
+        self.assertNotIn("unverified", s["guard"]["reason_codes"])
+
+    def test_outage_cannot_reclassify_an_observed_wrong_exit(self):
+        def disconnect(*args, **kwargs):
+            self.p.route = "en0"
+            return BAD
+
+        with patch.object(self.p, "claude_egress", side_effect=disconnect):
+            self.s.tick()
+        g = self.snapshot()["guard"]
+        self.assertIn("egress_claude", g["reason_codes"])
+        self.assertTrue(g["manual_required"])
+        self.p.route = None
+        for _ in range(3):
+            self.s.tick()
+        self.assertTrue(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+
     def test_recovery_waits_for_new_answer_after_fast_outage_even_across_restart(self):
         jobs = []
         self.s._spawn = jobs.append
