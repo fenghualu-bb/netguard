@@ -147,6 +147,89 @@ struct NGClaude: Decodable {
     var last_cleanup: NGCleanup?
 }
 
+// Process data is independent of the network verdict. A CLI write can carry an older sample.
+enum ProcessScope: String, CaseIterable {
+    case all = "全部", desktop = "桌面版", code = "Claude Code", updater = "更新程序"
+
+    var tint: Color {
+        switch self {
+        case .all: return .secondary
+        case .desktop: return processAccent
+        case .code: return adaptive(0x3663BC, 0x84ACFF)
+        case .updater: return adaptive(0x8552AE, 0xCEA3FF)
+        }
+    }
+    var icon: String {
+        switch self {
+        case .all: return "square.stack.3d.up"
+        case .desktop: return "macwindow"
+        case .code: return "terminal"
+        case .updater: return "arrow.triangle.2.circlepath"
+        }
+    }
+}
+
+extension NGClaudeProc {
+    var scope: ProcessScope? {
+        if role == "updater" { return .updater }
+        if origin == "desktop" { return .desktop }
+        if origin == "cli" { return .code }
+        return nil
+    }
+    var pidText: String {
+        guard let pid, let number = Int32(exactly: pid), number > 0 else { return "—" }
+        return String(number)
+    }
+    var roleLabel: String { roleNames[role ?? ""] ?? "其他进程" }
+}
+
+struct ProcessSample {
+    let checked: Double?
+    let isStale: Bool
+    private(set) var count: Int?
+    private(set) var mainRunning: Bool?
+    private(set) var cleaning = 0
+    private(set) var rows = [NGClaudeProc]()
+
+    init(_ data: NGClaude?, now: Double) {
+        checked = data?.checked_at.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        isStale = checked.map { now < $0 || now - $0 >= 30 } ?? false
+        guard let data, checked != nil, !isStale, let total = data.count.flatMap(Int.init(exactly:)),
+              total >= 0, total > 0 || data.main_running != true else { return }
+        let list = data.processes ?? []
+        guard list.count <= total, data.main_running != false || !list.contains(where: { $0.role == "main" }) else { return }
+        count = total
+        mainRunning = data.main_running
+        cleaning = max(0, data.cleaning.flatMap(Int.init(exactly:)) ?? 0)
+        let order = ["main": 0, "cli": 1, "helper": 2, "descendant": 3, "updater": 4]
+        rows = list.sorted {
+            (order[$0.role ?? ""] ?? 5, $0.pid ?? 0) < (order[$1.role ?? ""] ?? 5, $1.pid ?? 0)
+        }
+    }
+
+    var isPartial: Bool { rows.count < (count ?? 0) }
+    var countText: String { count.map(String.init) ?? "—" }
+    var stamp: String { String(fmtTime(checked).suffix(8)) }
+    var desktopLabel: String {
+        guard count != nil else { return isStale ? "采样已过期" : "等待采样" }
+        guard let mainRunning else { return "桌面版待确认" }
+        return mainRunning ? "桌面版运行中" : "桌面版未运行"
+    }
+    var caption: String {
+        if count == nil { return isStale ? "数据已过期，等待后台更新" : "暂时没有有效的进程数据" }
+        if cleaning > 0 { return "正在清理 \(cleaning) 个进程" }
+        if isPartial { return "共 \(countText) 个，仅列出 \(rows.count) 个" }
+        return desktopLabel
+    }
+    func matching(_ scope: ProcessScope, query: String = "") -> [NGClaudeProc] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return rows.filter { row in
+            (scope == .all || row.scope == scope) && (needle.isEmpty || row.pidText.contains(needle)
+                || row.name?.localizedCaseInsensitiveContains(needle) == true)
+        }
+    }
+}
+
 struct NGUpdateStep: Decodable {
     var action: String?
     var note: String?
@@ -513,7 +596,7 @@ let eventNames: [String: String] = [
 ]
 
 let roleNames: [String: String] = [
-    "main": "桌面版", "helper": "辅助进程", "updater": "更新程序", "cli": "Claude Code", "descendant": "子进程",
+    "main": "主进程", "helper": "辅助进程", "updater": "更新服务", "cli": "命令行", "descendant": "子进程",
 ]
 
 let cleanupNames: [String: String] = [
@@ -540,7 +623,8 @@ func shellQuote(_ s: String) -> String {
 }
 
 enum WorkbenchPage: String, CaseIterable, Identifiable {
-    case overview = "概览"
+    case overview = "监控台"
+    case processes = "进程明细"
     case records = "保护记录"
     case whitelist = "出口白名单"
     case maintenance = "维护设置"
@@ -548,7 +632,8 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
     var id: Self { self }
     var subtitle: String {
         switch self {
-        case .overview: return "Claude 网络保护"
+        case .overview: return "Claude 进程与网络保护"
+        case .processes: return "Claude 桌面版、Claude Code 与关联进程"
         case .records: return "每次触发、解除和设置变更"
         case .whitelist: return "用于核对 Claude 出口的 IP 地址"
         case .maintenance: return "保护策略、检查与维护工具"
@@ -556,7 +641,8 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
     }
     var icon: String {
         switch self {
-        case .overview: return "shield"
+        case .overview: return "square.grid.2x2"
+        case .processes: return "waveform.path.ecg"
         case .records: return "list.bullet.rectangle"
         case .whitelist: return "list.bullet"
         case .maintenance: return "gearshape"
@@ -576,6 +662,21 @@ final class Model: ObservableObject {
     @Published var events: [NGEvent] = []
     @Published var busy = false
     @Published var page: WorkbenchPage = .overview
+    @Published var processScope: ProcessScope = .all
+    @Published var processQuery = ""
+    var openMonitor: () -> Void = {}
+    var didReload: () -> Void = {}
+    @Published var dockVisible = false
+    var changeDock: (Bool) -> Void = { _ in }
+
+    var sample: ProcessSample { ProcessSample(status?.claude, now: Date().timeIntervalSince1970) }
+
+    func showProcesses(_ scope: ProcessScope = .all) {
+        processScope = scope
+        processQuery = ""
+        page = .processes
+    }
+
     @Published var verification: VerificationResult?
     private var timer: Timer?
     private var eventsModified: Date?
@@ -585,12 +686,15 @@ final class Model: ObservableObject {
     init(monitor: Bool = true) {
         guard monitor else { return }
         reload()
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let poll = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.reload()
         }
+        RunLoop.main.add(poll, forMode: .common)
+        timer = poll
     }
 
     func reload() {
+        defer { didReload() }
         let decoder = JSONDecoder()
         if let data = FileManager.default.contents(atPath: ngRoot + "/status.json") {
             do {
@@ -705,7 +809,7 @@ final class Model: ObservableObject {
 
     var headline: String {
         if let e = decodeError { return e }
-        guard let s = status else { return "NetGuard 后台未运行（没有状态文件）" }
+        guard let s = status else { return "暂时读不到 NetGuard 的后台状态" }
         if age < 0 || age >= 60 { return "后台状态已过期，等待新的检查结果" }
         if let error = s.guardInfo?.check_error { return error }
         if s.phase == "degraded" { return "无法确认保护完整性，请保持当前网络设置并检查防护记录" }
@@ -750,7 +854,7 @@ final class Model: ObservableObject {
             if status?.directPending == true { return "部分主站地址待核验" }
         }
         switch overall {
-        case .ok: return status?.claude?.main_running == true ? "Claude 正在运行" : "Claude 出口已确认"
+        case .ok: return "Claude 出口已确认"
         case .warn: return "保护需要关注"
         case .bad: return "断网保护规则不完整"
         case .off: return "断网保护未开启"
@@ -982,9 +1086,9 @@ enum Tone {
 
     var color: Color {
         switch self {
-        case .ok: return .green
-        case .warn: return .orange
-        case .bad: return .red
+        case .ok: return adaptive(0x117754, 0x54D6AD)
+        case .warn: return adaptive(0xA95B06, 0xFFB761)
+        case .bad: return adaptive(0xBE3737, 0xFF7177)
         case .neutral: return .secondary
         }
     }
@@ -1071,19 +1175,20 @@ func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
     })
 }
 
-let panelFill = adaptive(0xFFFFFF, 0x1F1F23)     // cards
-let pageFill = adaptive(0xF4F4F2, 0x0E0E10)      // behind the cards
-let sidebarFill = adaptive(0xFFFFFF, 0x18181B)
+let processAccent = adaptive(0xBD501E, 0xFF9866)
+let panelFill = adaptive(0xFFFFFF, 0x1C1E23)     // cards
+let pageFill = adaptive(0xF5F5F7, 0x101115)      // behind the cards
+let sidebarFill = adaptive(0xFCFCFD, 0x16171B)
 let inkFill = adaptive(0x1A1A1A, 0xF4F4F5)       // the site's black buttons
 let inkText = adaptive(0xFFFFFF, 0x111113)
-let hairline = adaptive(0xE9E9E6, 0x2C2C31)
+let hairline = adaptive(0xE4E5E9, 0x303239)
 let panelStroke = hairline
 
 // MARK: Design system
 // One card style, one brand gradient and one icon badge, shared by every page.
 
 enum NGStyle {
-    static let radius: CGFloat = 20
+    static let radius: CGFloat = 15
     // 枫叶AI: maple, orange, amber and the trunk.
     static let maple = Color(red: 226 / 255, green: 69 / 255, blue: 47 / 255)
     static let orange = Color(red: 240 / 255, green: 138 / 255, blue: 46 / 255)
@@ -1139,7 +1244,7 @@ struct InkButtonStyle: ButtonStyle {
             .font(.callout.weight(.semibold))
             .foregroundStyle(inkText)
             .padding(.horizontal, 14).padding(.vertical, 7)
-            .background(Capsule().fill(inkFill))
+            .background(RoundedRectangle(cornerRadius: 8).fill(inkFill))
             .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
     }
 }
@@ -1151,8 +1256,8 @@ struct PillButtonStyle: ButtonStyle {
         configuration.label
             .font(.callout.weight(.medium))
             .padding(.horizontal, 13).padding(.vertical, 7)
-            .background(Capsule().fill(configuration.isPressed ? hairline : panelFill))
-            .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 8).fill(configuration.isPressed ? hairline : panelFill))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(hairline, lineWidth: 1))
             .opacity(enabled ? 1 : 0.4)
     }
 }
@@ -1294,7 +1399,7 @@ struct SectionHeading: View {
 }
 
 extension Overall {
-    /// The one-word state above the hero title.
+    /// Short protection verdict used across the workbench, menu and mini monitor.
     var word: String {
         switch self {
         case .ok: return "受保护"
@@ -1306,132 +1411,224 @@ extension Overall {
     }
 }
 
-/// The top of the overview: one glance says whether Claude is safe to use.
-struct HeroCard: View {
+// The ring is a breakdown of the published rows, never a health score or a guessed capacity.
+struct ProcessDial: View {
+    let sample: ProcessSample
+    var body: some View {
+        ZStack {
+            Canvas { context, size in
+                let d = min(size.width, size.height)
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                let radius = d * 0.425
+                let width = d * 0.068
+                func arc(_ start: Double, _ end: Double, _ color: Color, r: CGFloat, w: CGFloat) {
+                    var path = Path()
+                    path.addArc(center: center, radius: r, startAngle: .degrees(start - 90),
+                                endAngle: .degrees(end - 90), clockwise: false)
+                    context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: w, lineCap: .round))
+                }
+                for tick in 0..<60 {
+                    let angle = Double(tick) * 6
+                    arc(angle, angle + 0.25, Color.secondary.opacity(tick % 5 == 0 ? 0.6 : 0.25),
+                        r: d * 0.489, w: tick % 5 == 0 ? 2 : 1)
+                }
+                arc(0, 360, sample.count == 0 ? processAccent.opacity(0.22) : Color.secondary.opacity(0.14), r: radius, w: width)
+                guard let total = sample.count, total > 0 else { return }
+                var start = 0.0
+                for scope in ProcessScope.allCases.dropFirst() {
+                    let n = sample.matching(scope).count
+                    guard n > 0 else { continue }
+                    let end = start + 360 * Double(n) / Double(total)
+                    let gap = n == total ? 0 : min(6.5, (end - start) / 3)
+                    arc(start + gap, end - gap, scope.tint, r: radius, w: min(width, radius * (end - start) * 0.012))
+                    start = end
+                }
+            }
+            VStack(spacing: -1) {
+                Text(sample.countText)
+                    .font(.system(size: 42, weight: .semibold, design: .rounded)).monospacedDigit()
+                    .foregroundStyle(sample.count == nil ? Color.secondary : Color.primary)
+                    .lineLimit(1).minimumScaleFactor(0.45).frame(width: 80)
+                Text(sample.count == nil ? "待更新" : "相关进程").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 130, height: 130)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct ProcessCard: View {
     @ObservedObject var model: Model
-    @ViewState private var pulse = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var scheme
+    let sample: ProcessSample
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 9) {
+                Text("Claude 进程").font(.system(size: 16, weight: .semibold))
+                Spacer(minLength: 0)
+                Button { model.showProcesses() } label: {
+                    HStack(spacing: 5) {
+                        Text("进程明细")
+                        Image(systemName: "chevron.right").font(.caption.bold())
+                    }
+                    .font(.callout.weight(.medium)).foregroundStyle(processAccent)
+                }.buttonStyle(.plain)
+            }
+            HStack(spacing: 14) {
+                Button { model.showProcesses() } label: {
+                    ProcessDial(sample: sample).contentShape(Circle())
+                }
+                .buttonStyle(.plain).help("查看全部进程")
+                .accessibilityLabel("Claude 相关进程 \(sample.countText)，查看全部")
+                VStack(spacing: 5) {
+                    Text(sample.desktopLabel).font(.system(size: 14, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(ProcessScope.allCases.dropFirst(), id: \.self) { scope in
+                        category(scope)
+                    }
+                }
+            }
+            Rectangle().fill(hairline).frame(height: 1)
+            HStack(spacing: 6) {
+                if sample.cleaning > 0 || sample.isPartial {
+                    Text(sample.caption).foregroundStyle(processAccent)
+                } else {
+                    Button { model.page = .maintenance } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.turn.down.right")
+                            Text(cleanupSummary(model.status?.claude?.policy))
+                            Image(systemName: "chevron.right").font(.caption2)
+                        }
+                    }
+                    .buttonStyle(.plain).help("前往维护设置查看退出后清理")
+                }
+                Spacer(minLength: 0)
+                Text(sample.isStale ? "上次 \(sample.stamp)" : "采样 \(sample.stamp)").monospacedDigit()
+                    .help("后台定期写入进程快照，采样和显示之间可能有延迟。")
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+        .background(RadialGradient(colors: [processAccent.opacity(0.11), .clear],
+                                   center: UnitPoint(x: 0.18, y: 0.5), startRadius: 0, endRadius: 195)
+            .clipShape(RoundedRectangle(cornerRadius: NGStyle.radius, style: .continuous)))
+        .card()
+    }
+
+    private func category(_ scope: ProcessScope) -> some View {
+        let amount = sample.matching(scope).count
+        let count = sample.count == nil || (sample.isPartial && amount == 0) ? "—" : (sample.isPartial ? "≥\(amount)" : String(amount))
+        return Button { model.showProcesses(scope) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: scope.icon).font(.callout.weight(.semibold))
+                    .frame(width: 16).foregroundStyle(scope.tint)
+                Text(scope.rawValue).font(.callout).lineLimit(1).minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+                Text(count).font(.system(size: 14, weight: .semibold, design: .rounded)).monospacedDigit()
+                Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help("查看\(scope.rawValue)相关进程")
+    }
+}
+
+func cleanupSummary(_ policy: String?) -> String {
+    switch policy {
+    case "full": return "退出后清理全部"
+    case "desktop": return "退出后仅清理桌面版"
+    case "off": return "退出后清理已关闭"
+    default: return "清理策略待确认"
+    }
+}
+
+struct ProtectionCard: View {
+    @ObservedObject var model: Model
 
     var body: some View {
         let color = model.displayColor
-        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 14) {
-                orb(color)
-                titles(color)
-                Spacer(minLength: 6)
+        let g = model.status?.guardInfo
+        let shape = RoundedRectangle(cornerRadius: NGStyle.radius, style: .continuous)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("网络保护").font(.system(size: 16, weight: .semibold))
+                Spacer()
                 if model.overall != .stale {
-                    Rectangle().fill(color.opacity(0.24)).frame(width: 1, height: 62)
-                    exitBlock.fixedSize()
+                    Text(g?.enabled == true ? "自动防护开启" : (g?.enabled == false ? "自动防护关闭" : "防护待确认"))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            HStack(alignment: .center, spacing: 18) {
-                orb(color)
-                VStack(alignment: .leading, spacing: 14) {
-                    titles(color)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    Image(systemName: model.lockCause != nil ? "lock.shield.fill" : model.overall.symbol)
+                        .font(.system(size: 27, weight: .medium)).foregroundStyle(color)
+                        .frame(width: 48, height: 48).background(Circle().fill(color.opacity(0.12)))
+                        .overlay(Circle().strokeBorder(color.opacity(0.24)))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(model.badge).font(.system(size: 21, weight: .bold)).foregroundStyle(color)
+                        Text(model.summaryTitle).font(.callout).lineLimit(2).help(model.summaryTitle)
+                    }
+                }
+                if model.overall == .stale {
+                    Text(model.headline).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(3).help(model.headline)
+                } else {
                     exitBlock
                 }
+            }
+            .frame(minHeight: 130, maxHeight: .infinity, alignment: .leading)
+            Rectangle().fill(color.opacity(0.2)).frame(height: 1)
+            HStack(spacing: 5) {
+                Button { model.page = .records } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock.arrow.circlepath")
+                        Text("保护记录")
+                        Image(systemName: "chevron.right").font(.caption2)
+                    }
+                }.buttonStyle(.plain)
                 Spacer(minLength: 0)
+                Text("检查 \(fmtTime(g?.last_check).suffix(8))").monospacedDigit()
             }
+            .font(.caption).foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 19).padding(.vertical, 16)
+        .padding(.horizontal, 18).padding(.vertical, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ZStack {
+        .background {
+            ZStack(alignment: .trailing) {
                 panelFill
-                LinearGradient(colors: [color.opacity(scheme == .dark ? 0.15 : 0.09), color.opacity(0.02)],
+                LinearGradient(colors: [color.opacity(0.10), color.opacity(0.025)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [color.opacity(scheme == .dark ? 0.17 : 0.09), .clear],
-                               center: UnitPoint(x: 0.08, y: 0.5), startRadius: 0, endRadius: 260)
-                // The 枫叶AI leaf as a watermark, tinted by the state.
-                GeometryReader { geo in
-                    MapleLeaf()
-                        .fill(color.opacity(0.045))
-                        .frame(width: 172, height: 172)
-                        .rotationEffect(.degrees(-16))
-                        .position(x: geo.size.width * 0.66, y: geo.size.height * 0.62)
-                }
+                MapleLeaf().fill(color.opacity(0.065)).frame(width: 119, height: 119)
+                    .rotationEffect(.degrees(-18)).offset(x: 24, y: -14)
             }
-        )
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(color.opacity(0.28), lineWidth: 1))
-        .shadow(color: color.opacity(0.07), radius: 12, x: 0, y: 5)
-        .onAppear {
-            guard !reduceMotion, model.overall == .ok else { return }
-            withAnimation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true)) { pulse = true }
+            .clipShape(shape)
         }
-        .accessibilityElement(children: .contain)
+        .overlay(shape.strokeBorder(color.opacity(0.22)))
     }
 
-    private func orb(_ color: Color) -> some View {
-        ZStack {
-            ForEach(0..<3) { i in
-                Circle()
-                    .strokeBorder(color.opacity(0.30 - Double(i) * 0.09), lineWidth: 1.2)
-                    .frame(width: 54 + CGFloat(i) * 12, height: 54 + CGFloat(i) * 12)
-                    .scaleEffect(pulse ? 1.05 : 0.97)
-            }
-            Circle()
-                .fill(LinearGradient(colors: [color.opacity(0.95), color.opacity(0.72)], startPoint: .top, endPoint: .bottom))
-                .frame(width: 46, height: 46)
-                .shadow(color: color.opacity(0.55), radius: 12, y: 4)
-            Image(systemName: model.lockCause != nil ? "lock.fill" : model.overall.symbol)
-                .font(.system(size: 21, weight: .bold))
-                .foregroundStyle(.white)
-        }
-        .frame(width: 80, height: 80)
-        .accessibilityHidden(true)
-    }
-
-    private func titles(_ color: Color) -> some View {
-        let g = model.status?.guardInfo
-        return VStack(alignment: .leading, spacing: 7) {
-            Text(model.badge)
-                .font(.caption.weight(.heavy)).tracking(2)
-                .foregroundStyle(color)
-            Text(model.summaryTitle)
-                .font(.system(size: 24, weight: .bold))
-                .fixedSize(horizontal: false, vertical: true)
-            if model.overall == .stale {
-                Text(model.headline).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                HStack(spacing: 6) {
-                    Image(systemName: g?.enabled == true ? "bolt.shield" : "pause.circle")
-                    Text(g?.enabled == true ? "自动防护开启" : (g?.enabled == false ? "自动防护关闭" : "防护待确认"))
-                    if let t = g?.last_check, t > 0 {
-                        Text("·")
-                        Text("检查于 \(fmtTime(t).suffix(8))").monospacedDigit()
-                    }
-                }
-                .font(.callout).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    @ViewBuilder private var exitBlock: some View {
+    private var exitBlock: some View {
         let o = model.status?.observations
-        if model.overall != .stale {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(model.overall == .ok ? "Claude 出口" : "Claude 最近检测出口").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                if o?.proxy_down_direct == true {
-                    Text("代理已断开").font(.system(size: 21, weight: .semibold, design: .rounded))
-                    Chip(text: model.status?.phase == "isolated" ? "已隔离" : "隔离待核实", tone: .warn)
-                } else if let ip = o?.claude_egress {
-                    HStack(spacing: 6) {
-                        Text(ip).font(.system(size: 18, weight: .semibold, design: .monospaced))
-                            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 206, alignment: .leading)
-                            .textSelection(.enabled).help(ip)
-                        Button { copyText(ip) } label: { Image(systemName: "doc.on.doc") }
-                            .buttonStyle(.borderless).foregroundStyle(.secondary)
-                            .help("复制出口 IP").accessibilityLabel("复制出口 IP")
-                    }
-                    Chip(text: model.exitVerdict.text, tone: model.exitVerdict.tone)
-                } else {
-                    Text("未取得").font(.system(size: 21, weight: .semibold, design: .rounded))
-                    Chip(text: "等待核验", tone: .warn)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(model.overall == .ok ? "Claude 出口" : "最近检测出口").foregroundStyle(.secondary)
+                if o?.proxy_down_direct != true {
+                    let verdict = model.exitVerdict
+                    Text(verdict.text).foregroundStyle(verdict.tone.color)
                 }
+            }.font(.caption.weight(.medium))
+            if o?.proxy_down_direct == true {
+                Text("代理已断开").font(.headline)
+            } else if let ip = o?.claude_egress {
+                HStack(spacing: 8) {
+                    Text(ip).font(.system(size: 17, weight: .semibold, design: .monospaced))
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(ip)
+                    Button { copyText(ip) } label: { Image(systemName: "doc.on.doc") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary)
+                        .help("复制出口 IP").accessibilityLabel("复制出口 IP")
+                }
+            } else {
+                Text("未取得").font(.headline)
             }
         }
     }
@@ -1504,7 +1701,7 @@ struct ChainNode {
 /// The protection chain as connected nodes; the broken link changes colour.
 struct ChainView: View {
     let nodes: [ChainNode]
-    private let dot: CGFloat = 46
+    private let dot: CGFloat = 38
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -1541,7 +1738,7 @@ struct ChainView: View {
                                 path.move(to: CGPoint(x: geo.size.width / 2 + dot / 2 + 6, y: dot / 2))
                                 path.addLine(to: CGPoint(x: geo.size.width * 1.5 - dot / 2 - 6, y: dot / 2))
                             }
-                            .stroke(ok ? Color.green.opacity(0.65) : Color.secondary.opacity(0.35),
+                            .stroke(ok ? Tone.ok.color.opacity(0.5) : Color.secondary.opacity(0.35),
                                     style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: ok ? [] : [4, 4]))
                         }
                     }
@@ -1550,32 +1747,6 @@ struct ChainView: View {
             }
         }
         .padding(.top, 2)
-    }
-}
-
-/// A number with a label, for the row under the chain.
-struct StatTile: View {
-    let symbol: String
-    let label: String
-    let value: String
-    var note: String = ""
-    var color: Color = NGStyle.orange
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            IconBadge(symbol: symbol, color: color, size: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(value).font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
-                    .lineLimit(1).minimumScaleFactor(0.6)
-                Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                if !note.isEmpty {
-                    Text(note).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -1616,39 +1787,220 @@ struct DetailSection<Content: View>: View {
     }
 }
 
-let roleOrder: [String: Int] = ["main": 0, "helper": 1, "updater": 2, "cli": 3, "descendant": 4]
+struct ProcessLine: View {
+    let row: NGClaudeProc
 
-struct ProcessTable: View {
-    let procs: [NGClaudeProc]
+    private func label(_ name: String) -> some View {
+        Text(name).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.primary)
+            .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+    }
+    @ViewState private var expanded = false
+    @ViewState private var copied = false
+
     var body: some View {
-        let rows = procs.sorted {
-            let a = roleOrder[$0.role ?? ""] ?? 9, b = roleOrder[$1.role ?? ""] ?? 9
-            return a != b ? a < b : ($0.pid ?? 0) < ($1.pid ?? 0)
-        }
-        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
-            GridRow {
-                Text("PID").gridColumnAlignment(.trailing)
-                Text("类型")
-                Text("程序")
-                Text("路径")
-            }
-            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Divider().gridCellUnsizedAxes(.horizontal)
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, p in
-                GridRow(alignment: .firstTextBaseline) {
-                    Text(plain(p.pid)).font(.system(.caption, design: .monospaced))
-                    Text(roleNames[p.role ?? ""] ?? (p.role ?? ""))
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.15)))
-                    Text(p.name ?? "?").font(.caption).lineLimit(1)
-                    Text(p.path ?? "").font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle).help(p.path ?? "")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        let pid = row.pidText
+        let name = row.name ?? "未知程序"
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary).rotationEffect(.degrees(expanded ? 90 : 0))
+                            .frame(width: 11)
+                        Image(systemName: row.scope?.icon ?? "square.stack")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(row.scope?.tint ?? .secondary).frame(width: 19)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                label(name).frame(minWidth: 206)
+                                Text(row.roleLabel).frame(width: 84, alignment: .leading)
+                                Text(row.scope?.rawValue ?? "来源未知").frame(width: 104, alignment: .leading)
+                            }.font(.callout).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                label(name)
+                                Text([row.roleLabel, row.scope?.rawValue].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }.padding(.vertical, 5)
+                        }
+                    }
+                    .frame(minHeight: 36).contentShape(Rectangle())
                 }
+                .buttonStyle(.plain).help("\(name) · 点击\(expanded ? "收起" : "查看")路径")
+                .accessibilityLabel("\(name)，\(row.roleLabel)，\(expanded ? "收起" : "显示")路径")
+                Button {
+                    copyText(pid)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("PID " + pid).font(.system(size: 12, design: .monospaced))
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.caption).foregroundStyle(copied ? processAccent : Color.secondary)
+                    }.frame(width: 104, height: 32, alignment: .trailing).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(pid == "—").help("复制 PID")
+                .accessibilityLabel("复制 PID \(pid)")
+            }
+            if expanded {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(row.path ?? "路径未提供")
+                        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if let path = row.path, !path.isEmpty {
+                        Button("复制路径") { copyText(path) }.font(.caption).buttonStyle(.link)
+                    }
+                }.foregroundStyle(.secondary).padding(.bottom, 10).padding(.leading, 48)
             }
         }
-        .textSelection(.enabled)
+    }
+}
+
+struct ProcessList: View {
+    let sample: ProcessSample
+    let rows: [NGClaudeProc]
+    var filtered = false
+
+    var body: some View {
+        if rows.isEmpty {
+            HStack(spacing: 12) {
+                Image(systemName: emptyIcon).font(.title3).foregroundStyle(.secondary).frame(width: 28)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(emptyTitle).font(.callout.weight(.semibold))
+                    Text(emptyDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 16)
+        } else {
+            ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
+                if i != 0 { Rectangle().fill(hairline).frame(height: 1) }
+                ProcessLine(row: row).id([row.pidText, row.name, row.path])
+            }
+        }
+    }
+
+    private var emptyIcon: String {
+        if sample.count == nil { return "clock.arrow.circlepath" }
+        return filtered ? "magnifyingglass" : "moon.zzz"
+    }
+    private var emptyTitle: String {
+        if sample.count == nil { return sample.caption }
+        if sample.count == 0 { return "未检测到 Claude 相关进程" }
+        return filtered ? "已列进程中没有匹配项" : "暂时没有进程明细"
+    }
+    private var emptyDetail: String {
+        if sample.count == nil { return "当前进程数量未知，更新后会自动显示。" }
+        if sample.count == 0 { return "新的进程会在下一次后台快照中显示。" }
+        return filtered ? "试试其他名称、PID 或分类。" : "后台只返回了进程总数。"
+    }
+}
+
+struct ProcessPreview: View {
+    @ObservedObject var model: Model
+    let sample: ProcessSample
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("进程速览").font(.headline)
+                Spacer()
+                Button { model.showProcesses() } label: {
+                    HStack(spacing: 5) {
+                        Text(sample.isPartial ? "查看已列 \(sample.rows.count) 个" : "查看全部")
+                        Image(systemName: "arrow.up.right").font(.caption)
+                    }
+                }.buttonStyle(.plain).foregroundStyle(.secondary).font(.callout)
+            }.padding(.bottom, 10)
+            Rectangle().fill(hairline).frame(height: 1)
+            ProcessList(sample: sample, rows: Array(sample.rows.prefix(3)))
+        }
+        .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 7)
+        .card()
+    }
+}
+
+struct ProcessesView: View {
+    @ObservedObject var model: Model
+    @FocusState private var searching: Bool
+
+    var body: some View {
+        let sample = model.sample
+        let rows = sample.matching(model.processScope, query: model.processQuery)
+        let filtered = model.processScope != .all || !model.processQuery.isEmpty
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                Text(sample.countText)
+                    .font(.system(size: 36, weight: .semibold, design: .rounded)).monospacedDigit()
+                    .foregroundStyle(processAccent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(sample.desktopLabel).font(.headline)
+                    Text(sample.count == nil ? "暂无有效进程快照" : "采样于 \(sample.stamp) · \(cleanupSummary(model.status?.claude?.policy))")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button { model.page = .overview } label: {
+                    Label(model.badge, systemImage: model.overall.symbol)
+                        .foregroundStyle(model.displayColor).font(.callout.weight(.semibold))
+                }.buttonStyle(.plain).help("查看网络保护")
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12).card()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) { scopePicker; Spacer(minLength: 4); search.frame(width: 200) }
+                VStack(alignment: .leading, spacing: 9) { scopePicker; search }
+            }
+            HStack(spacing: 8) {
+                Text(sample.count == nil ? "明细待更新" : "显示 \(rows.count) 项").fontWeight(.medium)
+                if sample.isPartial || sample.cleaning > 0 { Text(sample.caption).foregroundStyle(processAccent) }
+                Spacer()
+                if filtered { Button("清空筛选") { model.showProcesses() }.buttonStyle(.link) }
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ProcessList(sample: sample, rows: rows, filtered: filtered)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 5).card()
+                    if let last = model.status?.claude?.last_cleanup {
+                        let failed = last.failed ?? []
+                        Panel {
+                            HStack {
+                                Text("上次清理").font(.headline)
+                                Text(fmtTime(last.at)).monospacedDigit().foregroundStyle(.secondary)
+                                Spacer()
+                                Button("保护记录") { model.page = .records }.buttonStyle(.link)
+                            }
+                            Text("已结束 \((last.cleaned ?? []).count) 个" + (failed.isEmpty ? "" : "，\(failed.count) 个未能结束 · " + summarizeNames(failed)))
+                                .foregroundStyle(failed.isEmpty ? Color.secondary : Tone.warn.color)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                    }
+                }.padding(.bottom, 18)
+            }
+        }
+        .padding(.horizontal, 24).padding(.top, 6)
+        .frame(maxWidth: 1080, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity)
+    }
+    private var scopePicker: some View {
+        Picker("进程来源", selection: $model.processScope) {
+            ForEach(ProcessScope.allCases, id: \.self) { scope in Text(scope.rawValue).tag(scope) }
+        }
+        .labelsHidden().pickerStyle(.segmented).fixedSize()
+    }
+    private var search: some View {
+        HStack(spacing: 7) {
+            Button { searching = true } label: { Image(systemName: "magnifyingglass") }
+                .buttonStyle(.plain).keyboardShortcut("f").accessibilityLabel("搜索进程")
+            TextField("搜索名称或 PID", text: $model.processQuery).textFieldStyle(.plain).focused($searching)
+            if !model.processQuery.isEmpty {
+                Button { model.processQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(panelFill))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(searching ? processAccent : hairline))
     }
 }
 
@@ -1760,7 +2112,6 @@ struct OverviewView: View {
     @AppStorage("ov.exit") private var openExit = false
     @AppStorage("ov.rules") private var openRules = false
     @AppStorage("ov.cg") private var openCG = false
-    @AppStorage("ov.claude") private var openClaude = false
 
     var body: some View {
         let s = model.status
@@ -1768,7 +2119,7 @@ struct OverviewView: View {
         let o = s?.observations
         let i = s?.integrity
         let cg = o?.claudeguard
-        let c = s?.claude
+        let sample = model.sample
         let proxyName = o?.flclash?.client ?? (o?.flclash?.ambiguous == true ? "代理" : "FlClash")
         let direct = s?.proxyDown == "direct"
         let proxyOff = o?.proxy_down_direct == true
@@ -1780,7 +2131,16 @@ struct OverviewView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                HeroCard(model: model)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 14) {
+                        ProcessCard(model: model, sample: sample).frame(minWidth: 345)
+                        ProtectionCard(model: model).frame(minWidth: 275)
+                    }.fixedSize(horizontal: false, vertical: true)
+                    VStack(spacing: 12) {
+                        ProcessCard(model: model, sample: sample)
+                        ProtectionCard(model: model)
+                    }
+                }
                 if model.overall == .stale {
                     VStack(alignment: .leading, spacing: 9) {
                         Label("等待后台更新", systemImage: "clock.arrow.circlepath").font(.headline)
@@ -1813,6 +2173,9 @@ struct OverviewView: View {
                         .card(tint: tint)
                     }
 
+                    if sample.count != 0 {
+                        ProcessPreview(model: model, sample: sample)
+                    }
                     if let checks = s?.quick_checks, !checks.isEmpty {
                         QuickHistory(checks: Array(checks.suffix(12)))
                     }
@@ -1820,7 +2183,7 @@ struct OverviewView: View {
                         HStack {
                             Text("防护链路").font(.headline)
                             Spacer()
-                            Text("最近一次检查").font(.caption).foregroundStyle(.secondary)
+                            Text("累计触发 \(plain(g?.triggers)) 次").font(.caption).foregroundStyle(.secondary)
                         }
                         let nodes = chainNodes(s, overall: model.overall)
                         ViewThatFits(in: .horizontal) {
@@ -1838,20 +2201,8 @@ struct OverviewView: View {
                             }
                         }
                     }
-                    .padding(18)
+                    .padding(.horizontal, 18).padding(.vertical, 14)
                     .card()
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 14) {
-                        StatTile(symbol: "list.bullet.rectangle", label: "白名单出口", value: "\((s?.whitelist ?? []).count)",
-                                 note: (s?.whitelist ?? []).isEmpty ? "未设置" : "用于核对出口", color: NGStyle.orange)
-                        StatTile(symbol: "sparkle", label: "Claude 相关进程", value: plain(c?.count),
-                                 note: c?.main_running == true ? "桌面版运行中" : "桌面版未运行", color: NGStyle.maple)
-                        StatTile(symbol: "lock.shield", label: "断网规则", value: s?.wantedKillswitch == true ? plain(i?.rule_count) : "—",
-                                 note: s?.wantedKillswitch == true ? (direct ? "断代理时隔离 Claude" : "断代理时整机断网") : "未开启",
-                                 color: NGStyle.trunk)
-                        StatTile(symbol: "bolt.shield", label: "累计触发保护", value: plain(g?.triggers),
-                                 note: "最近 \(fmtTime(model.events.first(where: { $0.type == "trigger" })?.ts))", color: NGStyle.gold)
-                    }
 
                     Text("运行详情").font(.headline).padding(.top, 4)
                     DetailSection(icon: "arrow.left.arrow.right", title: "\(proxyName) 连接",
@@ -1905,20 +2256,6 @@ struct OverviewView: View {
                         Line(label: "兼容补丁", value: cg?.cg_patch == "patched" ? "已应用" : (cg?.cg_patch == "original" ? "未应用" : (cg?.cg_patch == nil ? "—" : "未知版本")),
                              ok: cg?.cg_patch == nil ? nil : cg?.cg_patch == "patched")
                     }
-                    }
-
-                    DetailSection(icon: "sparkle", title: "Claude 进程",
-                                  summary: "\(c?.main_running == true ? "桌面版运行中" : "桌面版未运行") · \(plain(c?.count)) 个相关进程",
-                                  expanded: $openClaude) {
-                        Line(label: "退出后清理", value: cleanupNames[c?.policy ?? ""] ?? "—")
-                        if let last = c?.last_cleanup {
-                            Line(label: "上次清理", value: "\(fmtTime(last.at))，结束 \((last.cleaned ?? []).count) 个" + ((last.failed ?? []).isEmpty ? "" : "，\((last.failed ?? []).count) 个未能结束"),
-                                 ok: (last.failed ?? []).isEmpty)
-                        }
-                        if let procs = c?.processes, !procs.isEmpty {
-                            Divider().padding(.vertical, 2)
-                            ProcessTable(procs: procs)
-                        }
                     }
 
                 }
@@ -2052,9 +2389,10 @@ struct RecordsView: View {
                 Picker("记录筛选", selection: $filter) {
                     Text("重要").tag("important")
                     Text("锁定").tag("trigger")
+                    Text("进程").tag("process")
                     Text("全部").tag("all")
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 156)
+                .labelsHidden().pickerStyle(.segmented).frame(width: 194)
                 Text("\(events.count) 条").font(.caption).foregroundStyle(.secondary)
                     .fixedSize()
                 Spacer(minLength: 0)
@@ -2140,7 +2478,8 @@ struct RecordsView: View {
         let keep: Set<String> = ["trigger", "release", "release_refused", "rollback", "recover", "rules_restored",
                                  "config", "dns_relaxed", "exempt", "isolate", "unisolate", "cleanup", "anthropic_moved"]
         let selected = filter == "all" ? model.events : model.events.filter {
-            filter == "trigger" ? $0.type == "trigger" : keep.contains($0.type ?? "")
+            if filter == "process" { return $0.type == "cleanup" || $0.type == "kill" }
+            return filter == "trigger" ? $0.type == "trigger" : keep.contains($0.type ?? "")
         }
         let word = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !word.isEmpty else { return selected }
@@ -2320,7 +2659,7 @@ struct MaintenanceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SettingsGroup(title: "外观") {
-                    SettingRow(title: "界面外观", detail: "只改变 NetGuard 自己，不影响系统和其他程序。", last: true) {
+                    SettingRow(title: "界面外观", detail: "仅应用于 NetGuard") {
                         Picker("", selection: $appearance) {
                             ForEach(appearanceChoices, id: \.0) { choice in
                                 Text(choice.1).tag(choice.0)
@@ -2328,6 +2667,10 @@ struct MaintenanceView: View {
                         }
                         .labelsHidden().pickerStyle(.segmented).frame(width: 230)
                         .onChange(of: appearance) { applyAppearance($0) }
+                    }
+                    SettingRow(title: "在 Dock 显示 NetGuard", detail: "角标显示 Claude 进程数。右键可打开明细和置顶窗。", last: true) {
+                        Toggle("在 Dock 显示 NetGuard", isOn: Binding(get: { model.dockVisible }, set: model.changeDock))
+                            .labelsHidden().toggleStyle(.switch)
                     }
                 }
                 SettingsGroup(title: "保护设置") {
@@ -2496,6 +2839,8 @@ struct WorkbenchView: View {
                 switch model.page {
                 case .overview:
                     OverviewView(model: model)
+                case .processes:
+                    ProcessesView(model: model)
                 case .records:
                     RecordsView(model: model)
                 case .whitelist:
@@ -2518,13 +2863,13 @@ struct WorkbenchView: View {
                 BrandMark(size: 36)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("NetGuard").font(.system(size: 17, weight: .bold))
-                    (Text("枫叶") + Text("AI").fontWeight(.heavy) + Text(" · 出口守护"))
+                    Text("枫叶AI · 出口守护")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 8).padding(.bottom, 18)
 
-            ForEach(WorkbenchPage.allCases) { page in
+            ForEach(Array(WorkbenchPage.allCases.enumerated()), id: \.element) { index, page in
                 let selected = model.page == page
                 Button { model.page = page } label: {
                     HStack(spacing: 10) {
@@ -2533,31 +2878,54 @@ struct WorkbenchView: View {
                             .frame(width: 18).accessibilityHidden(true)
                         Text(page.rawValue)
                         Spacer(minLength: 0)
-                        if page == .records, model.status?.guardInfo?.lockdown == true {
+                        if page == .processes {
+                            Text(model.sample.countText)
+                                .font(.system(size: 12, weight: .bold, design: .rounded)).monospacedDigit()
+                                .padding(.horizontal, 7).frame(minWidth: 24, minHeight: 20)
+                                .foregroundStyle(processAccent).background(processAccent.opacity(0.14), in: Capsule())
+                                .help(model.sample.desktopLabel)
+                        } else if page == .whitelist, let count = model.status?.whitelist?.count {
+                            Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                .frame(minWidth: 24)
+                        } else if page == .records, model.status?.guardInfo?.lockdown == true {
                             Circle().fill(Color.red).frame(width: 7, height: 7)
                         }
                     }
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .padding(.horizontal, 12).frame(height: 37)
                     .background {
-                        if selected { Capsule().fill(inkFill) }
+                        if selected { RoundedRectangle(cornerRadius: 9).fill(processAccent.opacity(0.12)) }
                     }
                     .contentShape(Rectangle())
-                    .foregroundStyle(selected ? inkText : Color.primary)
+                    .foregroundStyle(selected ? processAccent : Color.primary)
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
+                .help("\(page.rawValue)  ⌘\(index + 1)")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
 
-            Spacer(minLength: 0)
-            statusPill
+            Spacer(minLength: 4)
+            Button(action: model.openMonitor) {
+                HStack(spacing: 9) {
+                    Image(systemName: "pip.enter").frame(width: 18)
+                    Text("置顶监视窗")
+                    Spacer(minLength: 0)
+                    Text("⇧⌘P").font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).frame(height: 32).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).keyboardShortcut("p", modifiers: [.command, .shift])
+            .help("在其他窗口上方显示进程数和保护状态")
+            Button { model.page = .overview } label: { statusPill }
+                .buttonStyle(.plain).help(model.summaryTitle)
             HStack(spacing: 6) {
                 LeafTrio(size: 11)
                 Text("枫叶AI 出品").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 appearanceMenu
             }
-            .padding(.horizontal, 10).padding(.top, 10)
+            .padding(.horizontal, 10).padding(.top, 6)
             if let status = model.status {
                 Text(status.versionLabel).font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary).padding(.leading, 10)
@@ -2565,8 +2933,8 @@ struct WorkbenchView: View {
                     .help("后台版本 " + status.versionLabel)
             }
         }
-        .padding(.horizontal, 10).padding(.top, 44).padding(.bottom, 16)
-        .frame(width: 196)
+        .padding(.horizontal, 10).padding(.top, 40).padding(.bottom, 14)
+        .frame(width: 188)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(sidebarFill)
     }
@@ -2604,8 +2972,8 @@ struct WorkbenchView: View {
             Image(systemName: model.overall.symbol).font(.caption).foregroundStyle(color)
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(Capsule().fill(color.opacity(0.12)))
-        .overlay(Capsule().strokeBorder(color.opacity(0.25)))
+        .background(RoundedRectangle(cornerRadius: 9).fill(color.opacity(0.085)))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(color.opacity(0.2)))
         .accessibilityElement(children: .combine)
     }
 
@@ -2622,15 +2990,17 @@ struct WorkbenchView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 24).padding(.top, 30).padding(.bottom, 14)
+        .padding(.horizontal, 24).padding(.top, 34).padding(.bottom, 12)
     }
 
     private var pageTitle: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(model.page.rawValue)
-                .font(.system(size: 26, weight: .bold))
+                .font(.system(size: 23, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
-            Text(model.page.subtitle).font(.callout).foregroundStyle(.secondary)
+            if model.page != .overview {
+                Text(model.page.subtitle).font(.callout).foregroundStyle(.secondary)
+            }
         }
         .fixedSize()
     }
@@ -2644,7 +3014,7 @@ struct WorkbenchView: View {
                 Label("刷新状态", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
             }
             .buttonStyle(PillButtonStyle())
-            .help("刷新状态")
+            .help("重新读取后台状态和进程快照  ⌘R")
             .keyboardShortcut("r")
 
             Button("完整自检…") { model.verify() }
@@ -2659,7 +3029,7 @@ struct WorkbenchView: View {
                 Button("开启保护…") { model.changeKillswitch(true) }
                     .buttonStyle(InkButtonStyle())
                     .disabled(model.busy)
-            } else if model.launchAvailable {
+            } else if (model.page == .overview || model.page == .processes) && model.launchAvailable {
                 Button("核验并启动 Claude") { model.launchClaude() }
                     .buttonStyle(InkButtonStyle())
                     .disabled(!model.canLaunchClaude)
@@ -2672,52 +3042,77 @@ struct WorkbenchView: View {
 
 // MARK: Menu bar
 
-/// The card at the top of the menu bar dropdown.
+// Keep a stable height while NSMenu is tracking, including when a sample expires.
+let compactMenuKey = "compactStatusItem"
+let showDockKey = "showDockIcon"
+
 struct MenuHeader: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        let color = model.displayColor
+        let sample = model.sample
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        VStack(alignment: .leading, spacing: 11) {
-            titleRow(color)
-            detail
-            if model.overall != .stale { chainBar }
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                Text("Claude 进程").font(.headline)
+                Spacer()
+                Label(model.badge, systemImage: model.overall.symbol)
+                    .font(.callout.weight(.semibold)).foregroundStyle(model.displayColor)
+            }
+            HStack(spacing: 13) {
+                Text(sample.countText).font(.system(size: 36, weight: .semibold, design: .rounded))
+                    .monospacedDigit().foregroundStyle(sample.count == nil ? Color.secondary : processAccent)
+                    .lineLimit(1).minimumScaleFactor(0.55).frame(minWidth: 32)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(sample.desktopLabel).font(.system(size: 13, weight: .medium))
+                    Text(sample.count == nil ? "进程数待确认" : "采样于 \(sample.stamp)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                BrandMark(size: 26)
+            }.frame(height: 44)
+            Group {
+                if sample.count == nil || sample.isPartial || sample.cleaning > 0 {
+                    Text(sample.caption).foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 0) {
+                        ForEach(ProcessScope.allCases.dropFirst(), id: \.self) { scope in
+                            if scope != .desktop { Spacer(minLength: 2) }
+                            Circle().fill(scope.tint).frame(width: 6, height: 6)
+                            Text(scope.rawValue).padding(.leading, 5)
+                            Text("\(sample.matching(scope).count)").monospacedDigit().fontWeight(.semibold)
+                                .padding(.leading, 4)
+                        }
+                    }
+                }
+            }.font(.caption).frame(height: 18)
+            Rectangle().fill(hairline).frame(height: 1)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(model.summaryTitle).font(.callout.weight(.semibold)).lineLimit(1)
+                detail
+            }.frame(height: 52, alignment: .top)
+            if model.overall != .stale { chainBar.frame(height: 28) }
+            else {
+                Text("等待最新保护检查").font(.caption).foregroundStyle(.secondary).frame(height: 28)
+            }
         }
         .padding(14)
-        .frame(width: 292, alignment: .leading)
-        .background(shape.fill(color.opacity(0.10)))
-        .overlay(shape.strokeBorder(color.opacity(0.22)))
-        .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 4)
-    }
-
-    private func titleRow(_ color: Color) -> some View {
-        HStack(spacing: 11) {
-            ZStack {
-                Circle().fill(LinearGradient(colors: [color, color.opacity(0.75)], startPoint: .top, endPoint: .bottom))
-                Image(systemName: model.overall.symbol).font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
-            }
-            .frame(width: 38, height: 38)
-            .shadow(color: color.opacity(0.4), radius: 5, y: 2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.badge).font(.caption2.weight(.heavy)).tracking(1.5).foregroundStyle(color)
-                Text(model.summaryTitle).font(.system(size: 14, weight: .bold)).lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 6)
-            BrandMark(size: 22)
-        }
+        .frame(width: 308, alignment: .leading)
+        .background(shape.fill(panelFill))
+        .overlay(shape.strokeBorder(hairline))
+        .padding(.horizontal, 9).padding(.vertical, 4)
     }
 
     @ViewBuilder private var detail: some View {
         let o = model.status?.observations
-        if model.overall == .stale {
-            Text(model.headline).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        } else if model.lockCause != nil {
-            Text(model.resolution).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        if model.overall == .stale || model.lockCause != nil {
+            Text(model.overall == .stale ? model.headline : model.resolution)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         } else {
-            VStack(spacing: 5) {
-                exitLine("普通流量", o?.egress, o?.ordinaryChecked == false ? nil : o?.egress_ok, o?.egress_why)
+            VStack(spacing: 4) {
+                if o?.ordinaryChecked != false {
+                    exitLine("普通流量", o?.egress, o?.egress_ok, o?.egress_why)
+                }
                 exitLine("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why)
             }
         }
@@ -2739,7 +3134,7 @@ struct MenuHeader: View {
                     Capsule().fill(n.tone.color).frame(height: 5).help(n.title + "：" + n.detail)
                 }
             }
-            Text(chainSummary).font(.caption2).foregroundStyle(.secondary)
+            Text(chainSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(chainSummary)
         }
     }
 
@@ -2755,13 +3150,118 @@ struct MenuHeader: View {
     }
 }
 
+// MARK: - Floating process monitor
+
+/// A drag target confined to the title. The rest of the panel uses normal button hit testing.
+private struct MonitorGrip: NSViewRepresentable {
+    final class DragView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    }
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ nsView: DragView, context: Context) {}
+}
+
+struct MiniMonitor: View {
+    @ObservedObject var model: Model
+    let showProcesses: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        let sample = model.sample
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                HStack(spacing: 7) {
+                    BrandMark(size: 18)
+                    Text("Claude 进程").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                }
+                .frame(height: 30)
+                .overlay(MonitorGrip().accessibilityHidden(true))
+                .help("拖动以移动监视窗")
+                Button(action: close) {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary).frame(width: 24, height: 24)
+                        .background(Color.secondary.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain).accessibilityLabel("关闭监视窗").help("关闭监视窗")
+            }
+            Button(action: showProcesses) {
+                HStack(spacing: 14) {
+                    Text(sample.countText)
+                        .font(.system(size: 44, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .foregroundStyle(sample.count == nil ? Color.secondary : processAccent)
+                        .lineLimit(1).minimumScaleFactor(0.45).frame(minWidth: 48)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(sample.desktopLabel).font(.system(size: 15, weight: .semibold))
+                        Text(sample.cleaning > 0 ? "正在清理 \(sample.cleaning) 个进程" : "查看进程明细")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.callout.bold()).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("查看 Claude 进程")
+            .accessibilityValue(sample.count == nil ? sample.desktopLabel : "\(sample.countText) 个进程，\(sample.desktopLabel)")
+            Rectangle().fill(hairline).frame(height: 1)
+            HStack(spacing: 6) {
+                Label(model.badge, systemImage: model.overall.symbol)
+                    .font(.callout.weight(.semibold)).foregroundStyle(model.displayColor)
+                Spacer()
+                Text(sample.isStale ? "上次采样" : "采样")
+                Text(sample.stamp).monospacedDigit()
+            }
+            .font(.caption).foregroundStyle(.secondary).frame(height: 36)
+            .accessibilityElement(children: .combine)
+        }
+        .padding(.horizontal, 15).padding(.top, 10)
+        .frame(width: 300, height: 142)
+        .background(panelFill, in: shape)
+        .overlay(shape.strokeBorder(hairline))
+    }
+}
+
+private final class MonitorHost: NSHostingView<MiniMonitor> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+@MainActor
+func makeMonitorPanel(model: Model, showProcesses: @escaping () -> Void) -> NSPanel {
+    let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+    panel.title = "NetGuard · Claude 进程"
+    panel.isReleasedWhenClosed = false
+    panel.isFloatingPanel = true
+    panel.level = .floating
+    panel.hidesOnDeactivate = false
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    let host = MonitorHost(rootView: MiniMonitor(model: model, showProcesses: showProcesses, close: { [weak panel] in
+        panel?.close()
+    }))
+    panel.setContentSize(host.fittingSize)
+    panel.contentView = host
+    if let frame = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?.visibleFrame {
+        panel.setFrameTopLeftPoint(NSPoint(x: frame.maxX - panel.frame.width - 18, y: frame.maxY - 18))
+    }
+    return panel
+}
+
 // MARK: - App
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let model = Model()
     var item: NSStatusItem!
     var window: NSWindow?
-    var refresh: Timer?
+    var monitorPanel: NSPanel?
+    var compactMenu: Bool { UserDefaults.standard.bool(forKey: compactMenuKey) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyAppearance(UserDefaults.standard.string(forKey: appearanceKey) ?? "system")
@@ -2769,18 +3269,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
+        model.openMonitor = { [weak self] in self?.openMonitor() }
+        model.didReload = { [weak self] in self?.updateIcon() }
+        model.changeDock = { [weak self] enabled in self?.setDockVisible(enabled) }
+        if UserDefaults.standard.bool(forKey: showDockKey) { setDockVisible(true) }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wokeUp(_:)),
+                                                           name: NSWorkspace.didWakeNotification, object: nil)
         updateIcon()
-        refresh = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in self?.updateIcon() }
+    }
+
+    @objc func wokeUp(_ note: Notification) { model.reload() }
+
+    func setDockVisible(_ enabled: Bool) {
+        guard NSApp.setActivationPolicy(enabled ? .regular : .accessory) else { return }
+        model.dockVisible = enabled
+        UserDefaults.standard.set(enabled, forKey: showDockKey)
+        updateIcon()
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let sample = model.sample
+        let count = sample.count == nil ? "数量未知" : sample.countText + " 个"
+        menu.addItem(withTitle: "Claude 进程 " + count + " · " + sample.desktopLabel, action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        addMenuItem("打开监控台", symbol: "square.grid.2x2", action: #selector(openOverview), to: menu)
+        addMenuItem("查看进程明细", symbol: "waveform.path.ecg", action: #selector(openProcesses), to: menu)
+        addMenuItem("显示置顶监视窗", symbol: "pip.enter", action: #selector(openMonitor), to: menu)
+        return menu
     }
 
     func updateIcon() {
         guard let button = item.button else { return }
         let o = model.overall
-        let image = NSImage(systemSymbolName: o.symbol, accessibilityDescription: "NetGuard")
+        let symbol = model.lockCause == nil ? o.symbol : "lock.shield.fill"
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "NetGuard")
         image?.isTemplate = true
+        let sample = model.sample
         button.image = image
-        button.contentTintColor = o == .ok ? nil : o.color
-        button.toolTip = "NetGuard：" + model.headline
+        button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        button.title = compactMenu ? "" : " " + sample.countText
+        // AppKit can change imagePosition when the title becomes empty.
+        button.imagePosition = compactMenu ? .imageOnly : .imageLeading
+        button.contentTintColor = o == .ok ? nil : NSColor(model.displayColor)
+        let count = sample.count == nil ? "进程数未知" : "\(sample.countText) 个进程"
+        let description = "NetGuard · Claude \(count) · \(sample.desktopLabel)\n\(model.badge) · \(model.summaryTitle)"
+        button.toolTip = description + (sample.checked == nil ? "" : "\n进程采样 \(fmtTime(sample.checked))")
+        button.setAccessibilityLabel(description)
+        let badge: String? = model.dockVisible ? sample.countText : nil
+        if NSApp.dockTile.badgeLabel != badge { NSApp.dockTile.badgeLabel = badge }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -2793,20 +3330,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         header.view = host
         menu.addItem(header)
         menu.addItem(.separator())
-        addMenuItem("打开工作台…", symbol: "macwindow", action: #selector(openOverview), key: "w", to: menu)
+        addMenuItem("打开监控台", symbol: "square.grid.2x2", action: #selector(openOverview), key: "1", to: menu)
+        addMenuItem("查看进程明细", symbol: "waveform.path.ecg", action: #selector(openProcesses), key: "2", to: menu)
+        let visible = monitorPanel?.isVisible == true
+        addMenuItem(visible ? "隐藏置顶监视窗" : "显示置顶监视窗", symbol: visible ? "pip.exit" : "pip.enter",
+                    action: #selector(toggleMonitor), to: menu)
+        menu.addItem(.separator())
         if model.canLaunchClaude {
             addMenuItem("核验并启动 Claude", symbol: "play.shield", action: #selector(launchClaude), to: menu)
         }
         if s?.guardInfo?.lockdown == true {
             addMenuItem("核验并解锁…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
+        addMenuItem("保护记录", symbol: "list.bullet.rectangle", action: #selector(openRecords), key: "3", to: menu)
         addMenuItem("完整自检…", symbol: "checklist", action: #selector(verifyNow), to: menu)
-        addMenuItem("出口白名单…", symbol: "list.bullet", action: #selector(openWhitelist), to: menu)
-        addMenuItem("保护记录…", symbol: "list.bullet.rectangle", action: #selector(openRecords), to: menu)
         addMenuItem("刷新状态", symbol: "arrow.clockwise", action: #selector(refreshNow), key: "r", to: menu)
         menu.addItem(.separator())
-
+        addMenuItem("在菜单栏显示进程数", symbol: "number", action: #selector(toggleCount), to: menu)
+        menu.items.last?.state = compactMenu ? .off : .on
+        addMenuItem("维护设置", symbol: "gearshape", action: #selector(openSettings), key: "5", to: menu)
         let operations = NSMenu()
+        addMenuItem("出口白名单", symbol: "list.bullet", action: #selector(openWhitelist), key: "4", to: operations)
+        operations.addItem(.separator())
         if s?.wantedKillswitch == true {
             addMenuItem("关闭断网保护…", symbol: "shield.slash", action: #selector(disableKillswitch), to: operations)
         } else {
@@ -2817,11 +3362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         group.image = NSImage(systemSymbolName: "shield.lefthalf.filled", accessibilityDescription: nil)
         group.submenu = operations
         menu.addItem(group)
-        addMenuItem("退出菜单栏图标", symbol: "power", action: #selector(quitApp), key: "q", to: menu)
-        menu.addItem(.separator())
-        let sign = NSMenuItem(title: "枫叶AI · NetGuard \(s?.versionLabel ?? "版本未知")", action: nil, keyEquivalent: "")
-        sign.isEnabled = false
-        menu.addItem(sign)
+        addMenuItem("退出界面（后台继续运行）", symbol: "power", action: #selector(quitApp), key: "q", to: menu)
     }
 
     private func addMenuItem(_ title: String, symbol: String, action: Selector, key: String = "", to menu: NSMenu,
@@ -2836,7 +3377,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc func openMonitor() {
+        if monitorPanel == nil {
+            monitorPanel = makeMonitorPanel(model: model) { [weak self] in self?.openProcesses() }
+        }
+        monitorPanel?.orderFrontRegardless()
+    }
+
+    @objc func toggleMonitor() {
+        if monitorPanel?.isVisible == true { monitorPanel?.close() }
+        else { openMonitor() }
+    }
+
+    @objc func toggleCount() {
+        UserDefaults.standard.set(!compactMenu, forKey: compactMenuKey)
+        updateIcon()
+    }
+
     @objc func openOverview() { show(.overview) }
+    @objc func openSettings() { show(.maintenance) }
+    @objc func openProcesses() {
+        model.showProcesses()
+        openWorkbench()
+    }
     @objc func openWhitelist() { show(.whitelist) }
     @objc func openRecords() { show(.records) }
 
@@ -2852,7 +3415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func openWorkbench() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 780),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
             w.title = "NetGuard 工作台"
@@ -2889,7 +3452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 #if !NETGUARD_UI_TESTS
 @main
 struct NetGuardMain {
-    static func main() {
+    @MainActor static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate

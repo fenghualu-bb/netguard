@@ -3,7 +3,80 @@ import Foundation
 
 @main
 struct StatusTests {
+    private static func checkProcessSamples() {
+        let now = 1_700_000_000.0
+        func sample(_ data: NGClaude?) -> ProcessSample {
+            ProcessSample(data, now: now)
+        }
+        func expectUnknown(_ data: NGClaude?, stale: Bool = false) {
+            let view = sample(data)
+            precondition(view.isStale == stale && view.count == nil && view.countText == "—")
+            precondition(view.mainRunning == nil && view.rows.isEmpty)
+            precondition(view.matching(.all, query: "").isEmpty)
+        }
+        expectUnknown(nil)
+        expectUnknown(NGClaude(main_running: false, count: 0))
+        expectUnknown(NGClaude(checked_at: now))
+        for stamp in [0.0, -1.0] {
+            expectUnknown(NGClaude(count: 0, checked_at: stamp))
+        }
+        for count in [-1.0, 1.5, Double.greatestFiniteMagnitude] {
+            expectUnknown(NGClaude(count: count, checked_at: now))
+        }
+        expectUnknown(NGClaude(main_running: true, count: 0, checked_at: now))
+        let empty = sample(NGClaude(main_running: false, count: 0, processes: [], checked_at: now))
+        precondition(empty.count == 0 && empty.countText == "0" && empty.mainRunning == false)
+        precondition(!empty.isStale && !empty.isPartial && empty.rows.isEmpty)
+
+        let cli = NGClaudeProc(pid: 3821, name: "claude", role: "cli", origin: "cli",
+                               path: "/Users/fixture/.local/bin/claude")
+        var onlyCode = NGClaude(count: 1, processes: [cli], checked_at: now - 29)
+        precondition(sample(onlyCode).count == 1 && sample(onlyCode).mainRunning == nil)
+        onlyCode.main_running = false
+        let running = sample(onlyCode)
+        precondition(!running.isStale && running.mainRunning == false && running.count == 1)
+        precondition(running.matching(.desktop, query: "").isEmpty)
+        for stamp in [now - 30, now + 1] {
+            onlyCode.checked_at = stamp
+            expectUnknown(onlyCode, stale: true)
+        }
+        expectUnknown(NGClaude(count: 0, processes: [cli], checked_at: now))
+
+        let rows = [
+            NGClaudeProc(pid: 50, name: "ShipIt", role: "updater", origin: "desktop"),
+            NGClaudeProc(pid: 41, name: "Claude Helper", role: "helper", origin: "desktop"),
+            NGClaudeProc(pid: 21, name: "node", role: "descendant", origin: "cli"),
+            cli,
+            NGClaudeProc(pid: 20, name: "node", role: "descendant", origin: "desktop"),
+            NGClaudeProc(pid: 40, name: "Claude Helper", role: "helper", origin: "desktop"),
+            NGClaudeProc(pid: 9100, name: "Claude", role: "main", origin: "desktop")
+        ]
+        let view = sample(NGClaude(main_running: true, count: 7, processes: rows, checked_at: now))
+        precondition(view.mainRunning == true && view.countText == "7" && !view.isPartial)
+        precondition(view.rows.prefix(2).compactMap(\.pid) == [9100, 3821])
+        func pids(_ scope: ProcessScope, _ query: String = "") -> [Double] {
+            view.matching(scope, query: query).compactMap(\.pid)
+        }
+        precondition(pids(.all, "  ") == view.rows.compactMap(\.pid))
+        precondition(pids(.desktop).sorted() == [20, 40, 41, 9100])
+        precondition(pids(.code) == [3821, 21])
+        precondition(pids(.updater) == [50])
+        precondition(pids(.all, "  HeLpEr  ") == [40, 41])
+        precondition(pids(.code, "noDE") == [21] && pids(.desktop, "node") == [20])
+        precondition(pids(.all, "82") == [3821] && pids(.desktop, "82").isEmpty)
+        precondition(pids(.all, "fixture").isEmpty)
+
+        // The daemon caps its PID-sorted list at 60. A main process can be outside it.
+        let helpers = (1...60).map {
+            NGClaudeProc(pid: Double(100 + $0), name: "Claude Helper", role: "helper", origin: "desktop")
+        }
+        let capped = sample(NGClaude(main_running: true, count: 61, processes: helpers, checked_at: now))
+        precondition(capped.isPartial && capped.count == 61 && capped.mainRunning == true)
+        precondition(capped.rows.count == 60 && capped.matching(.desktop, query: "160").count == 1)
+    }
+
     static func main() throws {
+        checkProcessSamples()
         let model = Model(monitor: false)
         let now = Date().timeIntervalSince1970
         let check: [String: Any] = ["enabled": true, "lockdown": false, "last_check": now,
