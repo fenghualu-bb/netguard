@@ -335,6 +335,34 @@ class Enforcement(unittest.TestCase):
         self.assertTrue(self.snapshot()["flow_grant"])
         self.assertEqual(self.snapshot()["guard"]["triggers"], 1)
 
+    def test_watch_prioritizes_full_tun_check_when_proxy_returns(self):
+        self.p.tun = None
+        self.fail_closed("proxy_down")
+        self.p.tun = "utun5"
+        self.clock.advance(10)
+        # Stop at the next watchdog iteration. No probe may veto a baseline
+        # that is deliberately empty between the two different probe paths.
+        with mock.patch.object(self.s, "fast_egress_due") as fast:
+            self.s.watch(forever=False)
+            fast.assert_not_called()
+        self.assertFalse(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.s.tick()
+        self.assertTrue(self.snapshot()["flow_grant"])
+        self.assertEqual(self.snapshot()["guard"]["triggers"], 1)
+
+    def test_full_tun_recheck_vetoes_wrong_exit_after_automatic_release(self):
+        self.p.tun = None
+        self.fail_closed("proxy_down")
+        self.p.tun = "utun5"
+        self.clock.advance(10)
+        self.s.watch(forever=False)
+        self.p.claude_ip = BAD
+        self.s.tick()
+        st = self.snapshot()
+        self.assertTrue(st["claude_block"] and st["guard"]["manual_required"])
+        self.assertIsNone(st["flow_grant"])
+
     def test_retry_records_its_own_completed_stages(self):
         self.clock.advance(5)
         timings = {"resolve_ms": 12, "connect_ms": 20, "tls_ms": 300, "first_byte_ms": 283}

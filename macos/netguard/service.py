@@ -846,7 +846,6 @@ class Service:
         except UserError:
             events.add("release_refused", "超时后最终核验未通过，保持隔离，请手动复核")
             return False
-        self._resample = True
         self.notify("NetGuard：已解除临时隔离", "原出口已恢复并通过完整核验。Claude 不会自动启动。")
         return True
 
@@ -911,6 +910,10 @@ class Service:
         guard.update(released)
         state.clear()
         state.update(target)
+        # A checked release used the isolated proxy. There is deliberately
+        # no TUN baseline and no grant yet. Give the first full TUN sample
+        # priority over quick checks for every in-daemon recovery path.
+        self._resample = True
         events.add("release" if kind == "auto" else kind, message)
         util.log(message, kind)
 
@@ -1142,10 +1145,10 @@ class Service:
                     if elapsed < 0 or elapsed >= policy.EXIT_TTL:
                         self._path_changed = True
                         break
-                    if elapsed >= (EGRESS_FAST if self._timeout_recovery else INTERVAL):
-                        break
                     if self._direct.ready() or self._resample:
                         self._resample = False
+                        break
+                    if elapsed >= (EGRESS_FAST if self._timeout_recovery else INTERVAL):
                         break
                     if not blocked and self.fast_egress_due():
                         util.log("快速核验发现变化，立即处理", "watch")

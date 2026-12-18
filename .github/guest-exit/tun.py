@@ -207,6 +207,11 @@ def diagnostics():
     guard = state.get('guard') or {}
     obs = guard.get('observations') or {}
     codes = ('proxy_down', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
+    tags = ('快速核验', '主站', '超时', '出口没有有效', '路径', '配置变化', '授权变化', '过期',
+            '目标路由', '没有取得唯一', '检测页', '核验出错', '连接', '发布前', '不一致', '响应不完整')
+    reason = ' '.join(guard.get('reasons', []))
+    print('OBS reason tags', [k for k in tags if k in reason],
+          'recheck', info.get('timeout_recovery'), 'manual', guard.get('manual_required'), flush=True)
     print('OBS sampler', 'grant', bool(state.get('flow_grant')), 'blocked', bool(state.get('claude_block')),
           'resampling', state.get('resampling') is True,
           'codes', [k for k in codes if k in guard.get('reason_codes', [])],
@@ -217,8 +222,8 @@ def diagnostics():
           'exit', bool(obs.get('claude_egress_ok')), 'primary', bool((state.get('direct_check') or {}).get('primary')),
           'iso DNS', bool(state.get('iso_unverified')), flush=True)
     for row in info.get('quick_checks', [])[-4:]:
-        print('OBS daemon trace', int(row.get('ms', 0)), int(row.get('timeouts', 0)),
-              row.get('outcome') in ('matched', 'confirmed'),
+        print('OBS daemon trace', int(row.get('ms', 0)), int(row.get('timeouts', 0)), int(row.get('attempts', 0)),
+              [k for k in ('matched', 'confirmed', 'unverified', 'proxy_down', 'full_check') if k == row.get('outcome')],
               [int((row.get('stages') or {}).get(k, -1)) for k in
                ('resolve_ms', 'connect_ms', 'tls_ms', 'first_byte_ms')], flush=True)
 
