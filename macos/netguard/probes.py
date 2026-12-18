@@ -458,7 +458,7 @@ class Probes:
             return quick.Sample(stages=stages, reason="TUN 变化", changed=True)
         # The overlapping retry has a longer budget. Reserve time for curl
         # startup, the final route lookup and dispatch even on a busy host.
-        reserve = stop.reserve(resolved) if isinstance(stop, quick.Round) else .050
+        reserve = stop.reserve(resolved) if isinstance(stop, quick.Round) else .200
         if deadline - started > 2.0:
             reserve += .135
         left = deadline - time.monotonic() - reserve

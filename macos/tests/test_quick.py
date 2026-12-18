@@ -209,20 +209,19 @@ class Transport(unittest.TestCase):
 
         first = limits(2)
         second = .15 + limits(4 - .15)
-        self.assertGreaterEqual(first, 1.95)
-        self.assertGreaterEqual(second, 3.81)
+        self.assertGreaterEqual(first, 1.80)
+        self.assertGreaterEqual(second, 3.66)
         self.assertGreater(first + 2 - second, .13)
 
     def test_busy_host_reserve_is_shared_across_workers_and_never_carried_over(self):
         slow = quick.Round()
-        self.assertAlmostEqual(slow.reserve(.35), .21)
-        self.assertAlmostEqual(slow.reserve(.01), .21)
-        self.assertAlmostEqual(quick.Round().reserve(.004), .05)
-        # Observed busy-host overhead was 171 ms on the first request and
-        # 159 ms on the second. Neither should race its decision deadline.
-        self.stop = slow
+        self.assertAlmostEqual(slow.reserve(.35), .25)
+        self.assertAlmostEqual(slow.reserve(.01), .25)
+        self.assertAlmostEqual(quick.Round().reserve(.004), .20)
+        # A fast setup did not predict fast curl launch and final route checks.
+        self.assertAlmostEqual(self.stop.reserve(.062), .200)
         ends = []
-        for budget, start, overhead in [(2, 0, .171), (3.85, .15, .159)]:
+        for budget, start, overhead in [(2, 0, .185), (3.85, .15, .159)]:
             with mock.patch.object(probes.time, "monotonic", return_value=10.0):
                 self.trace(budget=budget)
             args = self.runner.call_args.args[0]

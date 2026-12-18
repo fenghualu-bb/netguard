@@ -30,7 +30,9 @@ class Round:
         # estimates can put the retry's curl timer *after* first failure + 2 s.
         with self._lock:
             if self._reserve is None:
-                self._reserve = min(.210, max(.050, preparation))
+                # Even a 62 ms lookup can precede 185 ms of curl startup,
+                # cleanup and final route checks on a busy Mac.
+                self._reserve = min(.250, max(.200, preparation))
             return self._reserve
 
 
