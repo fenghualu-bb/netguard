@@ -594,6 +594,11 @@ class Service:
                     obs["integrity"] = integ
                 self.track_flclash(state, obs)
                 self.check_exemption(state, obs)
+            if self.direct_on(state) and guard["lockdown"] and "proxy_down" in guard["reason_codes"]:
+                check = state.get("direct_check")
+                if not obs.get("proxy_up") or (domains.confirmed(check) and not domains.recovered(check, obs)):
+                    domains.invalidate(state)
+                    self._direct.paused = True
             self.direct_housekeeping(state, obs)
             obs["dns_block"] = bool(state.get("dns_block"))
             if self._consume_direct(state, guard):
@@ -629,7 +634,8 @@ class Service:
                     if self.shutdown_artifact(guard):
                         if self.try_boot_release(state, guard):
                             return guard
-                    elif self.proxy_down_artifact(state, guard) and obs.get("proxy_up"):
+                    elif (self.proxy_down_artifact(state, guard) and obs.get("proxy_up")
+                          and domains.recovered(state.get("direct_check"), obs) and not self._direct.pending):
                         if self.try_boot_release(state, guard, "代理已恢复，完整核验通过，自动解除隔离"):
                             self.notify("NetGuard：代理已恢复", "全部检查通过，Claude 可以使用了。",
                                         key="proxy-back", every=5)
@@ -694,6 +700,10 @@ class Service:
         return killed, bool(complete)
 
     def _lock(self, state, guard, findings):
+        if self.direct_on(state) and any(f["key"] == "proxy_down" for f in findings):
+            # The fast veto can arrive before the resolver has seen the outage.
+            self._direct.paused = True
+            domains.invalidate(state)
         if any(f["key"] in policy.MANUAL for f in findings):
             guard["manual_required"] = True
         guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1,
@@ -764,7 +774,10 @@ class Service:
         if not state["claude_block"] or not state["core_gid"]:
             raise UserError("未能核对当前隔离策略，拒绝解锁")
         findings, obs = self.observe(state, integ, require=True)
-        if self.direct_on(state) and not domains.confirmed(state.get("direct_check")):
+        check = state.get("direct_check")
+        needs_recheck = ("proxy_down" in guard["reason_codes"] and
+                         (self._direct.pending or not domains.recovered(check, obs)))
+        if self.direct_on(state) and (not domains.confirmed(check) or needs_recheck):
             findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
         if not findings and not policy.verified(obs, self.clock()):
             findings.append(events.finding("unverified", "出口核验已过期，保持隔离"))
@@ -1014,6 +1027,11 @@ class Service:
                     # Sleep can finish long after the expected wake-up. Never
                     # run a veto-only quick probe against an expired baseline.
                     elapsed = self.clock() - start
+                    if blocked and forever and elapsed >= INTERVAL:
+                        # A slow isolated check can consume the whole period. Give
+                        # waiting commands two lock polling intervals before retrying.
+                        # The independent enforcer continues to enforce isolation.
+                        self.sleep(util.LOCK_POLL * 2)
                     if elapsed < 0 or elapsed >= policy.EXIT_TTL:
                         self._path_changed = True
                         break

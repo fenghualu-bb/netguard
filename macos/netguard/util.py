@@ -77,6 +77,9 @@ def write_text(path, text, mode=0o644):
         raise
 
 
+LOCK_POLL = 0.2
+
+
 class StateLock:
     """One lock for the watch loop and every administrative command.
 
@@ -106,7 +109,7 @@ class StateLock:
                     self.stream.close()
                     self.stream = None
                     raise CommandError("等待状态锁超时（另一个 NetGuard 操作仍在进行）")
-                time.sleep(0.2)
+                time.sleep(LOCK_POLL)
 
     def __exit__(self, *exc):
         if self.stream is not None:

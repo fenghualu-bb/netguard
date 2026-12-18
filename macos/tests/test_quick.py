@@ -10,7 +10,7 @@ from unittest import mock
 
 from fakes import FakePfctl
 from test_direct_mode import enabled
-from netguard import config, paths, policy, probes, quick
+from netguard import config, paths, policy, probes, quick, service
 
 GOOD = "203.0.113.10"
 BAD = "192.0.2.9"
@@ -237,6 +237,13 @@ class Enforcement(unittest.TestCase):
         self.fail_closed("proxy_down")
         self.p.tun = "utun5"
         self.clock.advance(5)
+        with self.assertRaisesRegex(service.UserError, "主站解析"):
+            self.s.release(out=lambda *_: None)
+        self.assertTrue(self.snapshot()["claude_block"])
+        # Finish post-outage DNS, keeping the actual release for the manual path.
+        with mock.patch.object(self.s, "try_boot_release", return_value=False):
+            self.s.tick()
+        self.assertTrue(self.snapshot()["guard"]["lockdown"])
         self.s.release(out=lambda *_: None)
         state = self.snapshot()
         self.assertFalse(state["claude_block"])

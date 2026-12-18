@@ -1,5 +1,7 @@
 """Direct-mode DNS evidence. Only the StateLock owner may change the deny table."""
+import hashlib
 import ipaddress
+import json
 import queue
 
 from . import claude, util
@@ -8,6 +10,23 @@ REFRESH = 600
 KEEP = 7 * 86400
 RETRY = 10
 PRIMARY = "claude.ai"
+
+
+def path_key(obs):
+    fields = [obs.get(k) for k in ("identity", "tun", "route", "tun_binding", "policy_key")]
+    if not all(fields) or obs["tun"] != obs["route"]:
+        return None
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def invalidate(state):
+    """Retain every deny, but require a post-outage answer even across daemon restarts."""
+    state["direct_check"] = dict(state.get("direct_check") or {}, primary=False, path_key=None,
+                                 main_complete=0, at=0)
+
+
+def recovered(check, obs):
+    return bool(confirmed(check) and check.get("path_key") and check["path_key"] == path_key(obs))
 
 
 class Answers(dict):
@@ -71,7 +90,8 @@ def merge(state, result, now):
     state["direct_block"] = table
     state["direct_check"] = dict(at=result["at"], via=result["via"], answered=result["answered"],
                                  moved=sorted(moved), by_host=known, primary=PRIMARY in checked,
-                                 main_complete=len(checked), main_total=len(claude.MAIN_HOSTS))
+                                 main_complete=len(checked), main_total=len(claude.MAIN_HOSTS),
+                                 path_key=result.get("path_key"))
     return set(table) != before, sorted(moved - previous)
 
 
@@ -132,6 +152,8 @@ class Refresh:
             # a newer finding, expire anything, or count as a fresh proof.
             self.paused = True
             result = dict(result, complete=[], answered=0)
+        else:
+            result = dict(result, path_key=path_key(origin))
         return result
 
     def ready(self):

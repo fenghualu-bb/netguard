@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from netguard import config, paths, policy, state
+from netguard import config, paths, policy, state, util
 from test_direct_mode import enabled
 
 
@@ -68,6 +68,30 @@ class Sampler(unittest.TestCase):
             self.s.watch(forever=False)
             traced.assert_not_called()
         self.assertFalse(self.s._path_changed)
+
+    def test_slow_isolated_sampler_yields_to_waiting_commands_outside_the_lock(self):
+        self.p.tun = None
+        self.s.tick()
+        self.p.tun = "utun5"
+        self.p.claude_ip = None
+        tick = self.s.tick
+        waits = []
+
+        def slow():
+            tick()
+            self.clock.advance(17)
+
+        def pause(delay):
+            waits.append(delay)
+            with util.StateLock(timeout=0):
+                self.assertTrue(self.s.read_state()["claude_block"])
+                self.assertIsNone(self.grant())
+            raise SystemExit
+
+        with mock.patch.object(self.s, "start_enforcer"), mock.patch.object(self.s, "tick", slow), \
+                mock.patch.object(self.s, "sleep", pause), self.assertRaises(SystemExit):
+            self.s.watch()
+        self.assertEqual(waits, [2 * util.LOCK_POLL])
 
     def test_public_status_needs_live_identical_grant(self):
         original = self.grant()

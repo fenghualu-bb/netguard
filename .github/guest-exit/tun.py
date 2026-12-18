@@ -305,15 +305,15 @@ def assert_isolation(start, seconds):
     message = (response.stdout + response.stderr).decode('utf8', 'replace')
     refusal = any(t in message for t in ('保持隔离', '保持锁定', '拒绝解锁', '拒绝解除'))
     print('OBS release rc=%d refusal=%s locked=%s busy=%s' %
-          (response.returncode, refusal, locked(), '超时' in message), flush=True)
+          (response.returncode, refusal, locked(), '等待状态锁超时' in message), flush=True)
     d.require(response.returncode == 1 and refusal and locked(), 'no confirmed refusal of unsafe unlock')
     print('PASS relaunch and unsafe release both refused', flush=True)
 
 
-def recover(external):
+def recover(external, *, auto=False):
     triggers = get('state')['guard']['triggers']
     d.wait(tunnel_up, 15, 'TUN did not return')
-    if not protected(external):
+    if not auto and not protected(external):
         checked(SUDO + [d.NG, 'release'], 'verified recovery')
 
     def recovered():
@@ -322,10 +322,21 @@ def recover(external):
             codes = set(state['guard'].get('reason_codes', []))
             print('OBS repeated lock after recovery',
                   sorted(codes.intersection({'unverified', 'proxy_down', 'egress_claude', 'killswitch'})), flush=True)
+            diagnostics()
             d.require(False, 'repeated lock after recovery')
+        if auto and not state.get('claude_block'):
+            check = state.get('direct_check') or {}
+            d.require(check.get('primary') is True and check.get('path_key') and not check.get('moved'),
+                      'post-outage DNS missing before automatic release')
         return protected(external)
 
-    d.wait(recovered, 40, 'new post-fault grant')
+    try:
+        d.wait(recovered, 40, 'new post-fault grant')
+    except SystemExit:
+        diagnostics()
+        raise
+    if auto:
+        print('PASS automatic recovery after fresh path-bound DNS without a manual unlock', flush=True)
     d.online()
     print('PASS fresh protected state after verified recovery', flush=True)
 
@@ -421,6 +432,7 @@ def exercise(core, port, trace, baseline, external, capture):
     assert_isolation(start, 15)
     capture.phase = 'locked'
     d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong isolation cause')
+    d.require(get('state')['direct_check']['primary'] is False, 'pre-outage DNS proof survived')
     d.online()
     d.require(trace(d.TRACE) == baseline != external, 'non-Claude guest egress did not return to baseline')
     print('PASS unrelated HTTPS on original VM egress while Claude remains isolated', flush=True)
@@ -428,7 +440,7 @@ def exercise(core, port, trace, baseline, external, capture):
     d.require(locked(), 'lost isolation during negative controls')
     capture.phase = 'recovery'
     core.call('listener.start')
-    recover(external)
+    recover(external, auto=True)
     launch(core, port, external)
     d.mark('cut only relay streams with TUN and local proxy still running')
     capture.phase = 'relay-loss'

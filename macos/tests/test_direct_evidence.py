@@ -158,6 +158,71 @@ class Decisions(unittest.TestCase):
         self.assertIn(BAD, self.pf.direct)
         self.assertIsNone(self.snapshot()["flow_grant"])
 
+    def test_recovery_waits_for_new_answer_after_fast_outage_even_across_restart(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        before = dict(self.snapshot()["direct_block"])
+        self.p.tun = None
+        self.assertTrue(self.s.fast_egress_due())
+        self.s.tick()
+        self.assertFalse(self.snapshot()["direct_check"]["primary"])
+        self.assertEqual(self.snapshot()["direct_block"], before)
+        self.p.tun = "utun5"
+        self.s._direct = direct.Refresh()
+        self.s.tick()
+        self.assertTrue(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        with self.assertRaises(service.UserError):
+            self.s.release(out=lambda *_: None)
+        self.assertEqual(len(jobs), 1)
+        jobs.pop()()
+        self.s.tick()
+        self.assertFalse(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.s.tick()
+        self.assertTrue(self.snapshot()["flow_grant"])
+        self.assertEqual(self.snapshot()["guard"]["triggers"], 1)
+
+    def test_pre_outage_and_partial_results_cannot_end_isolation(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.refresh({HOST: [GOOD]})
+        self.p.tun = None
+        self.s.tick()
+        self.p.tun = "utun5"
+        jobs.pop()()
+        self.s.tick()
+        self.assertTrue(self.snapshot()["claude_block"])
+        self.assertEqual(len(jobs), 1)
+        self.p.public_answers = {AUX: [OTHER]}
+        jobs.pop()()
+        self.s.tick()
+        self.assertIn(OTHER, self.pf.direct)
+        self.assertTrue(self.snapshot()["claude_block"])
+        self.assertEqual(self.snapshot()["guard"]["reason_codes"], ["proxy_down"])
+        self.clock.advance(direct.RETRY + 1)
+        self.s.tick()
+        self.p.public_answers = {HOST: [BAD]}
+        jobs.pop()()
+        self.s.tick()
+        self.assertIn(BAD, self.pf.direct)
+        self.assertTrue(self.snapshot()["guard"]["manual_required"])
+        self.assertTrue(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+
+    def test_recovery_answer_bound_to_same_tunnel_even_for_manual_release(self):
+        self.p.tun = None
+        self.s.tick()
+        self.p.tun = "utun5"
+        with patch.object(self.s, "try_boot_release", return_value=False):
+            self.s.tick()
+        self.assertTrue(self.snapshot()["direct_check"]["primary"])
+        self.p.tun_id = "replacement"
+        with self.assertRaisesRegex(service.UserError, "主站解析"):
+            self.s.release(out=lambda *_: None)
+        self.assertTrue(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+
     def test_missing_or_moved_main_cannot_enable(self):
         for answers in ({AUX: [OTHER]}, {HOST: [BAD]}, {}):
             with self.subTest(answers=answers):
