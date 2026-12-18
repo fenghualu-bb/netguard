@@ -223,6 +223,42 @@ class Decisions(unittest.TestCase):
         self.assertTrue(self.snapshot()["claude_block"])
         self.assertIsNone(self.snapshot()["flow_grant"])
 
+    def test_tun_loss_during_existing_manual_lock_preserves_cause_and_denies(self):
+        exit_ip = self.p.claude_ip
+        self.p.claude_ip = BAD
+        self.s.tick()
+        self.p.claude_ip = exit_ip
+        old = self.snapshot()
+        self.assertTrue(old["guard"]["manual_required"])
+        self.assertTrue(old["direct_check"]["primary"])
+        self.p.tun = None
+        self.s.tick()
+        self.p.tun = "utun5"
+        self.assertFalse(self.snapshot()["direct_check"]["primary"])
+        self.assertEqual(self.snapshot()["direct_block"], old["direct_block"])
+        with self.assertRaisesRegex(service.UserError, "主站解析"):
+            self.s.release(out=lambda *_: None)
+        self.s.tick()
+        st = self.snapshot()
+        self.assertTrue(st["claude_block"] and st["guard"]["manual_required"])
+        self.assertEqual(st["guard"]["reason_codes"], old["guard"]["reason_codes"])
+        self.assertTrue(st["direct_check"]["primary"])
+        self.s.release(out=lambda *_: None)
+        self.assertFalse(self.snapshot()["claude_block"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+
+    def test_unisolate_cannot_use_dns_after_unsignalled_tunnel_swap(self):
+        self.s.isolate(out=lambda *_: None)
+        self.p.tun_id = "replaced"
+        with self.assertRaisesRegex(service.UserError, "主站解析"):
+            self.s.unisolate(out=lambda *_: None)
+        self.assertFalse(self.snapshot()["direct_check"]["primary"])
+        self.s.tick()
+        self.assertTrue(self.snapshot()["claude_block"])
+        self.assertFalse(self.snapshot()["guard"]["lockdown"])
+        self.s.unisolate(out=lambda *_: None)
+        self.assertFalse(self.snapshot()["claude_block"])
+
     def test_missing_or_moved_main_cannot_enable(self):
         for answers in ({AUX: [OTHER]}, {HOST: [BAD]}, {}):
             with self.subTest(answers=answers):

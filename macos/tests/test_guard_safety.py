@@ -199,6 +199,11 @@ class GuardSafety(unittest.TestCase):
                     self.s.unisolate(out=quiet)
                 self.assertTrue(self.s.read_state()["claude_block"])
                 self.assertTrue(self.pf.table)
+        # The observed route failure invalidated the old public DNS proof.
+        with self.assertRaisesRegex(UserError, "主站解析"):
+            self.s.unisolate(out=quiet)
+        self.tick()
+        self.assertTrue(self.s.read_state()["claude_block"])
         self.s.unisolate(out=quiet)
         self.assertFalse(self.s.read_state()["claude_block"])
 

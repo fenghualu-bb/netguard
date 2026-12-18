@@ -116,6 +116,16 @@ class Service:
             self._direct.schedule(state.get("direct_check") or {}, obs, self.clock(),
                                   self._spawn, self.resolve_direct_hosts)
 
+    def _isolation_dns_current(self, state, obs):
+        """Bind recovery to the observed path, independently of why isolation began."""
+        check = state.get("direct_check")
+        if (not obs.get("proxy_up") or obs.get("path_changed") or
+                (domains.confirmed(check) and not domains.recovered(check, obs))):
+            domains.invalidate(state)
+            self._direct.paused = True
+            return False
+        return not self._direct.pending and domains.recovered(check, obs)
+
     def _check_direct(self, state, guard, findings):
         if not self.direct_on(state):
             return
@@ -594,11 +604,8 @@ class Service:
                     obs["integrity"] = integ
                 self.track_flclash(state, obs)
                 self.check_exemption(state, obs)
-            if self.direct_on(state) and guard["lockdown"] and "proxy_down" in guard["reason_codes"]:
-                check = state.get("direct_check")
-                if not obs.get("proxy_up") or (domains.confirmed(check) and not domains.recovered(check, obs)):
-                    domains.invalidate(state)
-                    self._direct.paused = True
+            if self.direct_on(state) and state["claude_block"]:
+                self._isolation_dns_current(state, obs)
             self.direct_housekeeping(state, obs)
             obs["dns_block"] = bool(state.get("dns_block"))
             if self._consume_direct(state, guard):
@@ -774,10 +781,7 @@ class Service:
         if not state["claude_block"] or not state["core_gid"]:
             raise UserError("未能核对当前隔离策略，拒绝解锁")
         findings, obs = self.observe(state, integ, require=True)
-        check = state.get("direct_check")
-        needs_recheck = ("proxy_down" in guard["reason_codes"] and
-                         (self._direct.pending or not domains.recovered(check, obs)))
-        if self.direct_on(state) and (not domains.confirmed(check) or needs_recheck):
+        if self.direct_on(state) and not self._isolation_dns_current(state, obs):
             findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
         if not findings and not policy.verified(obs, self.clock()):
             findings.append(events.finding("unverified", "出口核验已过期，保持隔离"))
@@ -1181,6 +1185,9 @@ class Service:
             out("直连模式：正在经代理解析 Claude 各网址的真实地址（约 10 秒）……")
             try:
                 resolved = self.resolve_direct_hosts("doh")
+                resolved["path_key"] = domains.path_key(dict(
+                    tun=original_tun, route=original_tun, tun_binding=binding,
+                    identity=identity, policy_key=policy.config_key(self.cfg)))
             except Exception as exc:
                 util.log("开启时解析 Claude 地址失败：%s" % exc, "enable")
         with util.StateLock():
