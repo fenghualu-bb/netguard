@@ -320,6 +320,24 @@ def recover(external, *, auto=False):
     triggers = get('state')['guard']['triggers']
     d.wait(tunnel_up, 15, 'TUN did not return')
     if not auto and not protected(external):
+        # Removing the relay fault does not finish the daemon's asynchronous
+        # post-outage DNS check. Verify the locked state until it is ready,
+        # then invoke the real release gate exactly once.
+        def ready_to_check():
+            state = get('state')
+            guard = state['guard']
+            obs = guard.get('observations') or {}
+            d.require(guard['triggers'] == triggers and state['claude_block'] and
+                      guard['lockdown'] and not state.get('flow_grant') and not d.desktop(),
+                      'lost isolation while awaiting post-fault checks')
+            return (policy.verified(obs, time.time()) and not guard['last_findings'] and
+                    obs.get('claude_egress') == external and direct.recovered(state.get('direct_check'), obs))
+
+        try:
+            d.wait(ready_to_check, 65, 'relay recovery still awaiting exit or DNS')
+        except SystemExit:
+            diagnostics()
+            raise
         checked(SUDO + [d.NG, 'release'], 'verified recovery')
 
     def recovered():
@@ -460,11 +478,10 @@ def rescue_test(external):
 def timeout_test(external, capture):
     d.mark('stall all quick checks after a clean grant, keeping TUN and proxy up')
     capture.phase = 'timeout'
-    # Finish any resampling triggered by the previous relay test. A transient
-    # post-release grant must not count as a stable pre-incident baseline.
+    # Require a stable pre-incident baseline before fault injection.
     prior = get('state')['guard']['last_verified']
     d.wait(lambda: protected(external) and get('state')['guard']['last_verified'] > prior,
-           35, 'stable grant after relay recovery')
+           35, 'stable grant before timeout injection')
     d.require(not d.desktop(), 'need Desktop closed before timeout')
     current = get('state')
     baseline = current['guard']
@@ -549,6 +566,8 @@ def exercise(core, port, trace, baseline, external, capture):
     d.require(known, 'no confirmed in-range IPv4 for pf canary')
     rescue_test(external)
     install(external)
+    d.wait(lambda: protected(external), 40, 'initial protected grant')
+    timeout_test(external, capture)
     capture.phase = 'healthy'
     launch(core, port, external)
     delay_test(external, capture)
@@ -584,7 +603,6 @@ def exercise(core, port, trace, baseline, external, capture):
         OUTAGE.unlink()
     capture.phase = 'relay-recovery'
     recover(external)
-    timeout_test(external, capture)
     checked(SUDO + [d.NG, 'verify'], 'final full verification')
     d.require(PROBE.claude_egress(config.DEFAULTS['claude_check_url']) == external and not d.desktop(), 'final state')
     print('PASS final full verification and Claude trace, Desktop stayed closed', flush=True)
