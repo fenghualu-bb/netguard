@@ -128,7 +128,7 @@ class SessionReview:
                 sample = self.probes.quick_trace(self.cfg["claude_check_url"], obs["tun"], deadline, stop)
             except Exception:
                 sample = quick.Sample(changed=True, reason="复核出错")
-            results.put(("claude", sample))
+            results.put(("claude", sample, time.monotonic()))
 
         def launch(http1):
             stop = quick.Round(http1=http1)
@@ -145,7 +145,7 @@ class SessionReview:
                 ip = p.egress(self.cfg["check_url"], max_time=2)
             except Exception:
                 ip = None
-            results.put(("ordinary", ip))
+            results.put(("ordinary", ip, None))
 
         ip = None
         answers = []
@@ -154,12 +154,12 @@ class SessionReview:
         try:
             while self.remaining() > .15:
                 try:
-                    kind, result = results.get(timeout=max(0, min(.30, self.remaining() - .15)))
+                    kind, result, completed = results.get(timeout=max(0, min(.30, self.remaining() - .15)))
                 except queue.Empty:
                     if not self.valid():
                         self.interrupted = True
                         break
-                    if len(rounds) == 1 and second_at <= time.monotonic() < deadline - 1:
+                    if len(rounds) == 1 and results.empty() and second_at <= time.monotonic() < deadline - 1:
                         launch(False)
                     continue
                 if kind == "ordinary":
@@ -168,7 +168,7 @@ class SessionReview:
                 if result.changed or (result.ip and result.ip != self.candidate.exit_ip):
                     self.sample = result
                     break
-                if (not result.ip and not result.timed_out) or time.monotonic() >= deadline:
+                if (not result.ip and not result.timed_out) or completed >= deadline:
                     self.sample = result
                     self.interrupted = True
                     break

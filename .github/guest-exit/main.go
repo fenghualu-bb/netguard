@@ -131,8 +131,12 @@ func delayClaude(conn net.Conn, delay time.Duration, afterConnect func()) net.Co
 	head, err := c.reader.Peek(len(prefix))
 	c.SetReadDeadline(time.Time{})
 	if err == nil && strings.EqualFold(string(head), prefix) {
-		time.Sleep(delay)
-		c.afterConnect = afterConnect
+		// Let the local proxy finish CONNECT. Stalling before its
+		// acknowledgement can cause a proxy reset instead of a TLS stall.
+		c.afterConnect = func() {
+			time.Sleep(delay)
+			afterConnect()
+		}
 	}
 	return c
 }

@@ -223,7 +223,29 @@ class RescueBudget(unittest.TestCase):
         stalled = Schedule((1.98, CURL_TIMEOUT), (4, GOOD), (.6, GOOD))
         answer = stalled.run(rescue=True)
         self.assertFalse(answer.ip or answer.pure_timeout)
-        self.assertAlmostEqual(stalled.now, 3.98)
+        self.assertAlmostEqual(stalled.now, 4.0)
+
+    def test_first_local_cleanup_does_not_shorten_an_already_running_retry(self):
+        trace = Schedule((1.8, CURL_TIMEOUT), (3.74, CURL_TIMEOUT), (1.5, CURL_TIMEOUT))
+        result = trace.run(rescue=True)
+        self.assertTrue(result.pure_timeout)
+        self.assertFalse(result.ip)
+        self.assertAlmostEqual(trace.now, 3.89)
+
+    def test_cleanup_lag_can_only_supply_negative_evidence_before_the_round_deadline(self):
+        class Busy(Schedule):
+            def get(self, timeout):
+                number, sample = super().get(timeout)
+                if number == 3:
+                    self.now += .08
+                return number, sample
+
+        for last in (GOOD, CURL_TIMEOUT, TIMEOUT, OTHER):
+            trace = Busy((1.9, CURL_TIMEOUT), (3.78, CURL_TIMEOUT), (1.875, last))
+            outcome = trace.run(rescue=True)
+            self.assertEqual(outcome.pure_timeout, last == CURL_TIMEOUT)
+            self.assertEqual(bool(outcome.ip), last == OTHER)
+            self.assertLessEqual(trace.now, 4)
 
     def test_late_processing_cannot_grant_or_classify_a_stalled_probe_as_eligible(self):
         class Delay(Schedule):

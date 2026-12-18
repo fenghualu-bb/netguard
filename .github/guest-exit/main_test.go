@@ -21,18 +21,18 @@ func TestTimingControlPreservesConnect(t *testing.T) {
 			received <- string(buf)
 		}()
 		calls := 0
-		start := time.Now()
 		stream := delayClaude(a, 10*time.Millisecond, func() { calls++ })
-		if target == "claude.ai" && time.Since(start) < 10*time.Millisecond {
-			t.Fatal("fault was not injected")
-		}
 		buf := make([]byte, len(request))
 		if _, err := io.ReadFull(stream, buf); err != nil || string(buf) != request || calls != 0 {
 			t.Fatal("changed CONNECT request or premature hold")
 		}
+		start := time.Now()
 		io.WriteString(stream, reply)
 		want := 0
 		if target == "claude.ai" {
+			if time.Since(start) < 10*time.Millisecond {
+				t.Fatal("missing post-CONNECT stall")
+			}
 			want = 1
 		}
 		if calls != want {

@@ -136,7 +136,12 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
             if sample.ip and any(s.ip and s.ip != sample.ip for s in results.values()):
                 return Sample(reason="两次出口不一致", changed=True)
             now = clock()
-            if now > deadlines[number] + .05:
+            # A confirmed empty curl timeout may arrive just after the
+            # per-connection deadline (route recheck, thread dispatch).
+            # Count only failure evidence up to the round's hard cutoff.
+            # This never makes a late IP usable or a missing result safe.
+            if now > deadlines[number] + .05 and not (rescue and now < end and sample.timed_out
+                                                       and not sample.ip and number in (1, 3)):
                 sample = sample._replace(timed_out=False)
             if now >= end:
                 results[number] = sample
@@ -145,8 +150,11 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 if sample.ip and now > midpoint:
                     sample = Sample(reason="首轮核验超时")
                 if not sample.ip:
-                    # Never wait longer after a first failure than a serial retry.
-                    end = min(end, now + interval)
+                    # A staggered second request already has a fixed curl
+                    # deadline. Shortening it retroactively loses its timeout
+                    # evidence. Keep the original 4 s bound only in this case.
+                    if not (rescue and sample.timed_out and 2 in deadlines):
+                        end = min(end, now + interval)
                     eligible = (rescue and still_valid is not None and sample.timed_out
                                 and 2 in deadlines and 2 not in results)
             if number == 3 and sample.ip and now >= deadlines[3]:
