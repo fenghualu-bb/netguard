@@ -23,7 +23,8 @@ class FakeGitHub:
         if path.startswith("repos/fenghualu-bb/netguard/commits/main"):
             return {"sha": self.head}
         if "/compare/" in path:
-            return {"files": [{"filename": f} for f in self.files]}
+            return {"files": [{"filename": f} for f in self.files], "status": "ahead", "behind_by": 0,
+                    "base_commit": {"sha": SHA_OLD}, "merge_base_commit": {"sha": SHA_OLD}}
         if "/actions/runs?" in path:
             run = {"id": 7, "head_sha": self.head, "name": "macOS NetGuard", "head_branch": "main",
                    "status": "completed", "conclusion": "success" if self.ci else "failure", "html_url": "u"}
@@ -42,6 +43,8 @@ class Base(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.root = root
+        Path(updater.paths.SOURCE).write_text(json.dumps({"commit": SHA_OLD}))
+        Path(updater.POLICY).write_text(json.dumps(POLICY))
         mock.patch.object(updater, "tell", lambda *a: None).start()
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(updater, "console_uid", lambda: 501).start()
@@ -49,10 +52,62 @@ class Base(unittest.TestCase):
     def state(self, installed=SHA_OLD):
         st = updater.load_state()
         st["installed"] = installed
+        st["observed_head"] = SHA_NEW
         return st
 
 
 class DecideTests(Base):
+    def test_local_install_wins_over_cached_main_even_for_now(self):
+        for status in ("behind", "diverged", "identical", None):
+            with self.subTest(status=status):
+                gh, st = FakeGitHub(), self.state(installed=SHA_NEW)
+                def fetch(path):
+                    if "/compare/" in path:
+                        self.assertIn(SHA_OLD + "..." + SHA_NEW, path)
+                        return dict(gh(path), status=status)
+                    return gh(path)
+                out = updater.update_netguard(POLICY, st, 1, force=True, fetch=fetch, installer=self.fail)
+                self.assertEqual((out["action"], st["installed"]), ("hold", SHA_OLD))
+                self.assertFalse(any("/actions/" in path for path in gh.calls))
+
+    def test_unconfirmed_ancestry_or_missing_source_holds(self):
+        for change in ({"behind_by": 1}, {"merge_base_commit": {"sha": "c"*40}},
+                       {"base_commit": None}, {"files": None}):
+            gh = FakeGitHub()
+            def fetch(path):
+                return dict(gh(path), **change) if "/compare/" in path else gh(path)
+            self.assertEqual(updater.decide(POLICY, self.state(), 1, fetch, force=True)[0], "hold")
+        for bad in ("", "abc1234", "z"*40, None):
+            Path(updater.paths.SOURCE).write_text(json.dumps({"commit": bad}))
+            self.assertEqual(updater.decide(POLICY, self.state(), 100, self.fail, force=True)[0], "hold")
+
+    def test_invalid_branch_head_and_renames(self):
+        self.assertEqual(updater.decide(POLICY, self.state(), 100, FakeGitHub(head="unknown"))[0], "hold")
+        gh = FakeGitHub(files=())
+        def fetch(path):
+            if "/compare/" in path:
+                return dict(gh(path), files=[dict(filename="old/file", previous_filename="macos/lib")])
+            return gh(path)
+        self.assertEqual(updater.decide(POLICY, self.state(), 100, fetch, force=True)[0], "install")
+
+    def test_non_mac_change_does_not_replace_installed_commit(self):
+        gh, st = FakeGitHub(files=("docs/guide.md",)), self.state()
+        out = updater.update_netguard(POLICY, st, 100, fetch=gh)
+        self.assertEqual(out["action"], "record")
+        self.assertEqual(st["installed"], SHA_OLD)
+        st["installed"] = SHA_NEW
+        updater.save_state(st)
+        self.assertEqual(updater.summary()["installed"], SHA_OLD)
+        self.assertEqual(updater.summary()["branch"], "main")
+
+    def test_observed_head_switch_restarts_wait(self):
+        st = self.state()
+        gh = FakeGitHub()
+        updater.decide(POLICY, st, 100, gh)
+        updater.decide(POLICY, st, 101, FakeGitHub(head=SHA_OLD))
+        self.assertEqual(updater.decide(POLICY, st, 100000, gh)[0], "wait")
+        self.assertEqual(st["first_seen"], {SHA_NEW: 100000})
+
     def test_current(self):
         gh = FakeGitHub(head=SHA_OLD)
         self.assertEqual(updater.decide(POLICY, self.state(), 1000, gh)[0], "current")
@@ -99,6 +154,102 @@ class DecideTests(Base):
             self.assertEqual(updater.decide(POLICY, st, 10 ** 6, gh)[0], "wait")
 
 
+class CandidateTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.tree = Path(self.root, "netguard-" + SHA_NEW)
+        self.version = self.tree / "macos/netguard/__init__.py"
+        self.version.parent.mkdir(parents=True)
+        self.version.write_text('VERSION = "' + updater.VERSION + '"')
+        self.current = {"source": {"commit": SHA_OLD}, "version": updater.VERSION, "updated_at": time.time()}
+        Path(updater.paths.STATUS).write_text(json.dumps(self.current))
+        self.head = mock.patch.object(updater, "branch_head", return_value=SHA_NEW).start()
+
+    def validate(self):
+        updater.validate_candidate(str(self.tree), POLICY, SHA_NEW, self.state())
+
+    def test_numeric_versions_and_stable_precedence(self):
+        self.validate()
+        self.assertLess(updater.version_key("1.9.10-mac"), updater.version_key("1.10.0-mac"))
+        self.assertLess(updater.version_key("2.0.0-dev-mac"), updater.version_key("2.0.0-mac"))
+        with mock.patch.object(updater, "VERSION", "2.0.0-mac"):
+            with self.assertRaises(updater.UpdateHeld):
+                self.validate()
+
+    def test_lower_version_never_reaches_installer_even_for_now(self):
+        self.version.write_text('VERSION = "1.3.8-mac"')
+        st = self.state()
+        with mock.patch.object(updater, "fetch_tree", return_value=str(self.tree)), \
+                mock.patch.object(updater, "run", side_effect=AssertionError("unexpected installer")):
+            result = updater.update_netguard(POLICY, st, time.time(), force=True, fetch=FakeGitHub())
+        self.assertEqual(result["action"], "hold")
+        self.assertIn("降级", result["note"])
+        self.assertEqual(st["bad"], [])
+
+    def test_unknown_version_or_unexpected_archive(self):
+        with self.assertRaises(updater.UpdateHeld):
+            updater.validate_candidate(str(self.tree.parent), POLICY, SHA_NEW, self.state())
+        self.version.write_text('VERSION = "latest"')
+        with self.assertRaises(updater.UpdateHeld):
+            self.validate()
+
+    def test_changes_while_downloading_abort(self):
+        for changes in (dict(source={"commit": SHA_NEW}), dict(version="1.3.8-mac"),
+                        dict(pending={"prev": {}}), dict(updated_at=time.time() - 60)):
+            Path(updater.paths.STATUS).write_text(json.dumps(dict(self.current, **changes)))
+            with self.assertRaises(updater.UpdateHeld):
+                self.validate()
+        Path(updater.paths.STATUS).write_text(json.dumps(self.current))
+        self.head.return_value = SHA_OLD
+        with self.assertRaises(updater.UpdateHeld):
+            self.validate()
+        self.head.return_value = SHA_NEW
+        Path(updater.POLICY).write_text(json.dumps(dict(POLICY, enabled=False)))
+        with self.assertRaises(updater.UpdateHeld):
+            self.validate()
+
+
+class PolicyTests(Base):
+    def test_invalid_or_missing_policy_never_reenables_updates(self):
+        path = Path(updater.POLICY)
+        path.unlink()
+        for raw in (None, "{", "null", "{}", json.dumps(dict(POLICY, enabled="false")),
+                    json.dumps(dict(POLICY, soak_hours=-1)), json.dumps(dict(POLICY, jobs=[]))):
+            if raw is not None:
+                path.write_text(raw)
+            with mock.patch.object(updater, "github", side_effect=AssertionError("unexpected network")):
+                self.assertEqual(updater.run_once(force=True)["netguard"]["action"], "error")
+            self.assertTrue(updater.summary()["policy_error"])
+            self.assertFalse(updater.summary()["enabled"])
+
+    def test_off_skips_both_components_and_manual_check_does_not_reenable(self):
+        updater.set_enabled(False)
+        with mock.patch.object(updater, "follow_claudeguard") as cg, \
+                mock.patch.object(updater, "update_netguard", return_value={"action": "current"}) as ng, \
+                mock.patch.object(updater.util, "log"):
+            self.assertEqual(updater.run_once()["netguard"]["action"], "off")
+            ng.assert_not_called()
+            self.assertEqual(updater.run_once(force=True)["netguard"]["action"], "current")
+            cg.assert_not_called()
+        self.assertFalse(updater.summary()["enabled"])
+        self.assertTrue(updater.load_policy()["claudeguard"])
+
+    def test_concurrent_toggle_rejected(self):
+        with updater.update_lock() as acquired:
+            self.assertTrue(acquired)
+            self.assertEqual(updater.run_once()["netguard"]["action"], "busy")
+            with self.assertRaises(updater.UpdateError):
+                updater.set_enabled(False)
+        self.assertTrue(updater.summary()["enabled"])
+
+    def test_cli_never_reports_failure_as_success(self):
+        import io
+        with mock.patch.object(updater.os, "geteuid", return_value=0), mock.patch("sys.stdout", io.StringIO()):
+            for result in ({"action": "install", "ok": False}, {"action": "error"}, {"action": "busy"}):
+                with mock.patch.object(updater, "run_once", return_value={"netguard": result}):
+                    self.assertNotEqual(updater.main(["now"]), 0)
+
+
 class UpdateFlowTests(Base):
     def test_success_records_the_commit(self):
         gh, st = FakeGitHub(), self.state()
@@ -114,6 +265,8 @@ class UpdateFlowTests(Base):
         self.assertFalse(out["ok"])
         self.assertEqual(st["installed"], SHA_OLD)
         self.assertIn(SHA_NEW, st["bad"])
+        self.assertEqual(st["history"][-1]["result"], "unconfirmed")
+        self.assertNotIn("_recovery", st)
 
     def test_rollback_never_restores_an_older_backup(self):
         old_backup = os.path.join(self.root, "backup-old")

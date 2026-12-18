@@ -2,28 +2,28 @@
 
 Run by the com.netguard.updater LaunchDaemon every 6 hours (`netguard-updater run`).
 
-NetGuard: only a commit that is the head of the configured branch of the configured GitHub
-repository, has been that head for `soak_hours`, and passed both CI jobs on that exact SHA
-is installed. It is downloaded by SHA into a root-only directory, installed with its own
-install.sh, then checked (new version running, rules complete, services up). Any failure
-restores the previous files from the installer's backup and marks the commit bad.
+NetGuard: only install a verified descendant of the deployed source. Check branch head,
+CI and version even on a manual request. On failure attempt restoration from this
+installation's backup and distinguish a verified rollback from an inconclusive recovery.
 
 ClaudeGuard: the installed NetGuard carries upstream/claudeguard.json, the version the
 upstream workflow verified. A "pkg" pin (mirrored with its SHA-256 into NetGuard's own
 GitHub release, so an upstream history rewrite cannot remove it) is installed with
 `installer` and checked; a "source" pin means the existing source install is kept as is.
 """
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
 import time
 from pathlib import Path
 
-from . import notify, paths, policy as guard_policy, util
+from . import VERSION, notify, paths, policy as guard_policy, util
 
 POLICY = paths.p("update-policy.json")
 STATE = paths.p("update-state.json")
@@ -43,12 +43,26 @@ class UpdateError(RuntimeError):
     pass
 
 
+class UpdateHeld(UpdateError):
+    """An unproven candidate must not reach install.sh, including on a manual update."""
+
+
 # ---------------------------------------------------------------------------- io
 def load_policy():
     data = util.read_json(POLICY, None)
-    policy = dict(DEFAULT_POLICY)
-    if isinstance(data, dict):
-        policy.update({k: v for k, v in data.items() if k in DEFAULT_POLICY})
+    # Only the installer creates a default policy. A missing file is not consent.
+    if not isinstance(data, dict) or not {"enabled", "claudeguard", "repo", "branch", "soak_hours"} <= data.keys():
+        raise UpdateError("更新设置缺失或不可读，已暂停安装")
+    policy = dict(DEFAULT_POLICY, **data)
+    if (type(policy["enabled"]) is not bool or type(policy["claudeguard"]) is not bool
+            or type(policy["soak_hours"]) is not int or policy["soak_hours"] < 0
+            or not isinstance(policy["repo"], str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", policy["repo"])
+            or not isinstance(policy["branch"], str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", policy["branch"])
+            or any(x in (".", "..") for x in (policy["repo"] + "/" + policy["branch"]).split("/"))
+            or not isinstance(policy["workflow"], str) or not policy["workflow"].strip()
+            or not isinstance(policy["jobs"], list) or not policy["jobs"]
+            or not all(isinstance(job, str) and job.strip() for job in policy["jobs"])):
+        raise UpdateError("更新设置格式异常，已暂停安装")
     return policy
 
 
@@ -123,46 +137,66 @@ def ci_passed(policy, sha, fetch=None):
     return None
 
 
+def full_sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value) is not None
+
+
+def installed_commit():
+    """source.json follows manual installs and rollbacks. The updater cache does not."""
+    source = util.read_json(paths.SOURCE, None)
+    sha = source.get("commit") if isinstance(source, dict) else None
+    return sha if full_sha(sha) else None
+
+
 def touches_macos(policy, base, sha, fetch=None):
-    if not base:
-        return True
+    """A diff alone is insufficient. The target must contain the installed commit."""
     data = github("repos/%s/compare/%s...%s" % (policy["repo"], base, sha), fetch)
-    return any(f.get("filename", "").startswith(RELEVANT) for f in data.get("files", [])) or \
-        len(data.get("files", [])) >= 300  # the compare API truncates: assume relevant
+    if (not isinstance(data, dict) or data.get("status") != "ahead" or data.get("behind_by") != 0
+            or not isinstance(data.get("merge_base_commit"), dict) or data["merge_base_commit"].get("sha") != base
+            or not isinstance(data.get("base_commit"), dict) or data["base_commit"].get("sha") != base):
+        raise UpdateHeld("无法确认 %s 包含本机提交 %s，保留当前版本" % (policy["branch"], base[:7]))
+    files = data.get("files")
+    if not isinstance(files, list):
+        raise UpdateHeld("缺少变更列表，保留当前版本")
+    return len(files) >= 300 or any(f.get(key, "").startswith(RELEVANT)
+                                    for f in files for key in ("filename", "previous_filename"))
 
 
-def installed_commit(state, fetch=None, policy=None):
-    if state.get("installed"):
-        return state["installed"]
-    source = util.read_json(paths.SOURCE, {}) or {}
-    commit = str(source.get("commit") or "")
-    if len(commit) == 40:
-        return commit
-    if commit and policy:
-        try:
-            return github("repos/%s/commits/%s" % (policy["repo"], commit), fetch)["sha"]
-        except (UpdateError, KeyError, ValueError):
-            return None
-    return None
+def branch_head(policy, fetch=None):
+    response = github("repos/%s/commits/%s" % (policy["repo"], policy["branch"]), fetch)
+    head = response.get("sha") if isinstance(response, dict) else None
+    if not full_sha(head):
+        raise UpdateHeld("无法确认候选提交，保留当前版本")
+    return head
 
 
 def decide(policy, state, now, fetch=None, force=False):
-    """What to do about NetGuard: ("current"|"skip"|"wait"|"record"|"install", sha, note)."""
-    head = github("repos/%s/commits/%s" % (policy["repo"], policy["branch"]), fetch)["sha"]
-    installed = installed_commit(state, fetch, policy)
+    """Never infer the deployed revision from the last branch head we observed."""
+    installed = installed_commit()
+    state["installed"] = installed
+    if not installed:
+        return "hold", None, "无法确认本机安装提交，保留当前版本"
+    try:
+        head = branch_head(policy, fetch)
+    except UpdateHeld as exc:
+        return "hold", None, str(exc)
+    if state.get("observed_head") != head:
+        state["first_seen"] = {}
+        state["observed_head"] = head
     if head == installed:
-        return "current", head, "已是最新"
+        return "current", head, "本机与 %s 的提交一致" % policy["branch"]
     if head in state.get("bad", []):
-        return "skip", head, "这个版本上次安装后自检失败，已回滚，等待更新的版本"
-    seen = state.setdefault("first_seen", {})
-    seen.setdefault(head, now)
-    state["first_seen"] = {k: v for k, v in seen.items() if k == head or now - v < 30 * 86400}
-    if not touches_macos(policy, installed, head, fetch):
-        return "record", head, "新提交没有改动 macOS 部分"
-    waited = now - seen[head]
+        return "skip", head, "该提交上次更新失败，已跳过重试，请核对保护状态"
+    try:
+        if not touches_macos(policy, installed, head, fetch):
+            return "record", head, "本次无 macOS 相关改动，保留当前版本"
+    except UpdateHeld as exc:
+        return "hold", head, str(exc)
+    first = state.setdefault("first_seen", {}).setdefault(head, now)
+    waited = now - first
     if not force and waited < policy["soak_hours"] * 3600:
-        return "wait", head, "新版本在 main 上满 %d 小时后安装（还剩约 %.1f 小时）" % (
-            policy["soak_hours"], (policy["soak_hours"] * 3600 - waited) / 3600)
+        return "wait", head, "观察 %s 新版本满 %d 小时后安装（还剩约 %.1f 小时）" % (
+            policy["branch"], policy["soak_hours"], (policy["soak_hours"] * 3600 - waited) / 3600)
     if not ci_passed(policy, head, fetch):
         return "wait", head, "新版本的 CI 尚未全部通过"
     if console_uid() is None:
@@ -178,9 +212,37 @@ def console_uid():
     return uid or None
 
 
+def version_key(version):
+    """Numeric major/minor/patch, followed by dev < stable at the same version."""
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(-dev)?-mac", version)
+    if not match:
+        raise UpdateHeld("无法识别版本号，保留当前版本")
+    return tuple(map(int, match.groups()[:3])) + (not match.group(4),)
+
+
+def validate_candidate(tree, policy, sha, state):
+    """Repeat the volatile checks after download, before executing any candidate code."""
+    expected_directory = policy["repo"].split("/")[-1] + "-" + sha
+    if not full_sha(sha) or Path(tree).name != expected_directory:
+        raise UpdateHeld("源码目录与候选提交不符，取消安装")
+    if version_key(version_in(tree)) < version_key(VERSION):
+        raise UpdateHeld("目标版本低于本机 %s，已阻止降级" % VERSION)
+    if branch_head(policy) != sha or load_policy() != policy:
+        raise UpdateHeld("下载期间更新设置或分支已变化，取消本次安装")
+    base = installed_commit()
+    status = util.read_json(paths.STATUS, {}) or {}
+    if (not base or base != state.get("installed") or (status.get("source") or {}).get("commit") != base
+            or status.get("version") != VERSION or not guard_policy.fresh(status.get("updated_at"), time.time())
+            or status.get("pending") or not console_uid()):
+        raise UpdateHeld("后台状态已过期、安装来源变化或正在切换保护，稍后再试")
+
+
 # ---------------------------------------------------------------------------- install / rollback
 def daemon_ok(label):
-    return run([paths.LAUNCHCTL, "print", "system/" + label], timeout=15).returncode == 0
+    result = run([paths.LAUNCHCTL, "print", "system/" + label], timeout=15)
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    return (result.returncode == 0 and "state = running" in lines and
+            any(line.startswith("pid = ") and line[6:].isdigit() and int(line[6:]) > 0 for line in lines))
 
 
 def health_problem(status, previous, expected_commit, now):
@@ -190,20 +252,33 @@ def health_problem(status, previous, expected_commit, now):
         return "运行的提交与本次更新不符"
     if previous.get("wanted_killswitch") and not status.get("wanted_killswitch"):
         return "升级后断网保护意外关闭"
-    if status.get("wanted_killswitch") and not status.get("killswitch_complete"):
+    if status.get("wanted_killswitch") and (not status.get("killswitch_complete")
+                                            or status.get("active_killswitch") is False):
         return "断网保护规则不完整"
     if not expected_commit and "phase" not in status:
         return None  # legacy status for a version-only check
     guard = status.get("guard") or {}
     if not isinstance(guard, dict) or guard.get("check_error") or status.get("pending"):
         return "后台未完成检查"
-    if (previous.get("guard") or {}).get("enabled") and not guard.get("enabled"):
+    prior = previous.get("guard") or {}
+    if prior.get("enabled") and not guard.get("enabled"):
         return "升级后自动防护意外关闭"
+    was_blocked = previous.get("claude_block") or previous.get("phase") == "isolated"
+    if ((was_blocked and not status.get("claude_block"))
+            or (prior.get("lockdown") and not guard.get("lockdown"))):
+        return "升级前的隔离或锁定未保留"
     if previous.get("direct") is not None and previous["direct"] != status.get("direct"):
         return "升级后断网策略发生变化"
     phase = status.get("phase")
     if not guard_policy.fresh(status.get("updated_at"), now) or not guard_policy.fresh(guard.get("last_check"), now):
         return "后台检查未更新"
+    # A restored 1.3.8 daemon has neither phase nor last_verified.
+    if "phase" not in status and status.get("version") == "1.3.8-mac":
+        if status.get("wanted_killswitch") and not status.get("active_killswitch"):
+            return "旧版断网保护未开启"
+        return None
+    if prior.get("manual_required") and not guard.get("manual_required"):
+        return "手动解锁要求未保留"
     if phase == "off" and not status.get("claude_block") and (
             status.get("wanted_killswitch") is False or guard.get("enabled") is False):
         return None
@@ -219,16 +294,21 @@ def health_problem(status, previous, expected_commit, now):
 def healthy(expected_version, since, read_status=None, sleep=time.sleep, deadline=HEALTH_SECONDS,
             expected_commit=None, previous=None):
     read_status = read_status or (lambda: util.read_json(paths.STATUS, {}) or {})
-    end = time.time() + deadline
+    end = time.monotonic() + deadline
     reason = "后台没有写出新状态"
-    while time.time() < end:
+    while time.monotonic() < end:
         status = read_status()
         if not isinstance(status, dict) or type(status.get("updated_at")) not in (float, int):
             reason = "状态格式无效"
         elif status["updated_at"] >= since and status.get("version") == expected_version:
             problem = health_problem(status, previous or {}, expected_commit, time.time())
+            guard = status.get("guard") or {}
             if problem:
                 reason = problem
+            elif (expected_commit or "phase" in status) and (
+                    guard["last_check"] < since or
+                    (status.get("phase") == "protected" and guard["last_verified"] < since)):
+                reason = "等待本次安装后的新检查"
             elif not daemon_ok("com.netguard.daemon") or not daemon_ok("com.netguard.control"):
                 reason = "后台服务没有在运行"
             else:
@@ -241,10 +321,10 @@ def healthy(expected_version, since, read_status=None, sleep=time.sleep, deadlin
 
 def version_in(tree):
     text = Path(tree, "macos", "netguard", "__init__.py").read_text(encoding="utf-8")
-    for line in text.splitlines():
-        if line.startswith("VERSION"):
-            return line.split("=", 1)[1].strip().strip("\"'")
-    raise UpdateError("新版本里找不到版本号")
+    versions = re.findall(r'''^VERSION[ \t]*=[ \t]*(["'])([^"'\n]+)\1[ \t]*$''', text, re.MULTILINE)
+    if len(versions) != 1:
+        raise UpdateHeld("无法确认候选版本号，保留当前版本")
+    return versions[0][1]
 
 
 def fetch_tree(policy, sha):
@@ -256,9 +336,10 @@ def fetch_tree(policy, sha):
     download("https://codeload.github.com/%s/tar.gz/%s" % (policy["repo"], sha), archive, timeout=300)
     with tarfile.open(archive) as tar:
         for member in tar.getmembers():
-            name = os.path.normpath(member.name)
-            if name.startswith(("/", "..")) or not (member.isfile() or member.isdir()):
+            name = Path(member.name)
+            if name.is_absolute() or ".." in name.parts or not (member.isfile() or member.isdir()):
                 raise UpdateError("压缩包里有不安全的条目：%s" % member.name)
+            member.mode &= 0o755
         tar.extractall(stage)
     os.unlink(archive)
     tops = os.listdir(stage)
@@ -268,76 +349,178 @@ def fetch_tree(policy, sha):
 
 
 def ensure_services():
+    ok = True
     for label in ("com.netguard.daemon", "com.netguard.control"):
         plist = "/Library/LaunchDaemons/%s.plist" % label
-        if not daemon_ok(label) and os.path.exists(plist):
-            run([paths.LAUNCHCTL, "bootstrap", "system", plist], timeout=30)
-        run([paths.LAUNCHCTL, "kickstart", "-k", "system/" + label], timeout=30)
+        try:
+            # A job may be registered but waiting to restart after a failure.
+            if run([paths.LAUNCHCTL, "print", "system/" + label], timeout=15).returncode:
+                if run([paths.LAUNCHCTL, "bootstrap", "system", plist], timeout=30).returncode:
+                    ok = False
+            if run([paths.LAUNCHCTL, "kickstart", "-k", "system/" + label], timeout=30).returncode:
+                ok = False
+        except Exception:
+            ok = False  # still try to bring up the other service
+    return ok
+
+
+def _restore_directory(source, target, bundle=False):
+    """Prepare the copy before moving the existing program out of the way."""
+    import tempfile
+    work = Path(tempfile.mkdtemp(dir=target.parent, prefix=".netguard-restore-"))
+    prior = work / "prior"
+    try:
+        staged = work / target.name
+        if bundle:
+            if run(["/usr/bin/ditto", str(source), str(staged)], timeout=120).returncode:
+                raise UpdateError("界面恢复失败")
+            if run(["/usr/bin/codesign", "--verify", "--strict", str(staged)]).returncode:
+                raise UpdateError("旧版界面签名核验失败")
+        else:
+            shutil.copytree(source, staged, symlinks=True)
+        if target.exists():
+            target.rename(prior)
+        try:
+            staged.rename(target)
+        except OSError:
+            if prior.exists():
+                prior.rename(target)
+            raise
+    finally:
+        # Never erase the displaced version if both renames failed.
+        if not prior.exists() or target.exists():
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _fresh_backup(since):
+    backup = (Path(LAST_BACKUP).read_text().strip() if os.path.exists(LAST_BACKUP) else "")
+    fresh = (bool(backup) and os.path.dirname(backup) == os.path.dirname(LAST_BACKUP)
+             and os.path.basename(backup).startswith("backup-") and not os.path.islink(backup)
+             and not os.path.islink(LAST_BACKUP)
+             and not any(Path(backup, part).is_symlink() for part in
+                         ("lib", "bin", "source.json", "python-path", "NetGuard.app"))
+             and all(Path(backup, part).is_dir() for part in ("lib", "bin"))
+             and os.path.getmtime(LAST_BACKUP) >= since)
+    return Path(backup) if fresh else None
 
 
 def rollback(note, since=0):
     """Restore the backup this install made; never an older one (that would downgrade)."""
-    backup = (Path(LAST_BACKUP).read_text().strip() if os.path.exists(LAST_BACKUP) else "")
-    fresh = (bool(backup) and os.path.dirname(backup) == os.path.dirname(LAST_BACKUP)
-             and os.path.basename(backup).startswith("backup-") and not os.path.islink(backup)
-             and all(os.path.isdir(os.path.join(backup, part)) for part in ("lib", "bin"))
-             and os.path.getmtime(LAST_BACKUP) >= since)
-    if not fresh:
-        ensure_services()  # the installer stopped before touching files; just bring services back
-        return False, "安装在改动文件之前就停止了，原版本未受影响，后台已重新启动"
-    for name in ("lib", "bin"):
-        target = paths.p(name)
-        shutil.rmtree(target, ignore_errors=True)
-        shutil.copytree(os.path.join(backup, name), target, symlinks=True)
-    # Restore release metadata, but never overwrite a new lockdown or user changes.
-    for name in ("source.json", "python-path"):
-        saved = Path(backup, name)
-        if saved.is_file():
-            util.write_text(paths.p(name), saved.read_text(encoding="utf-8"))
-    app = os.path.join(backup, "NetGuard.app")
-    if os.path.isdir(app):
-        run(["/bin/rm", "-rf", "/Applications/NetGuard.app"])
-        run(["/usr/bin/ditto", app, "/Applications/NetGuard.app"], timeout=120)
-    ensure_services()
+    backup = _fresh_backup(since)
+    if not backup:
+        ensure_services()
+        return False, "未确认回滚，找不到本次有效备份，请核对原版本未受影响"
+    problem = ""
+    try:
+        for name in ("lib", "bin"):
+            _restore_directory(Path(backup, name), Path(paths.p(name)))
+        # Restore release metadata, never a stale lockdown, grant or user configuration.
+        for name in ("source.json", "python-path"):
+            saved = Path(backup, name)
+            if saved.is_file():
+                util.write_text(paths.p(name), saved.read_text(encoding="utf-8"))
+        app = Path(backup, "NetGuard.app")
+        if app.is_dir():
+            _restore_directory(app, Path("/Applications/NetGuard.app"), bundle=True)
+    except Exception as exc:
+        problem = str(exc) if isinstance(exc, UpdateError) else "恢复文件失败（%s）" % type(exc).__name__
+    if not ensure_services() or problem:
+        return False, "未确认回滚，" + (problem or "后台服务重启失败")
     user = util.read_json(paths.SOURCE, {}) or {}
     try:
         import pwd
         uid = pwd.getpwnam(user.get("user", "")).pw_uid
-        run([paths.LAUNCHCTL, "kickstart", "-k", "gui/%d/com.netguard.menu" % uid], timeout=30)
+        target = "gui/%d/com.netguard.menu" % uid
+        # A --ci installation never registers a GUI agent.
+        if run([paths.LAUNCHCTL, "print", target]).returncode == 0 and \
+                run([paths.LAUNCHCTL, "kickstart", "-k", target], timeout=30).returncode:
+            return False, "未确认回滚，界面重启失败"
     except (KeyError, TypeError):
         pass
     return True, "已恢复到安装前的版本（%s）" % note
 
 
+def _recover_install(previous, started, state, reason):
+    """A failed update is not proof of a successful rollback."""
+    state["_recovery"] = "unconfirmed"
+    try:
+        # Preserve a lock acquired *after* the initial snapshot as well.
+        current = util.read_json(paths.STATE, {}) or {}
+        if isinstance(current, dict):
+            prior = dict(previous.get("guard") or {})
+            active = current.get("guard") or {}
+            for key in ("enabled", "lockdown", "manual_required"):
+                if isinstance(active, dict) and active.get(key):
+                    prior[key] = True
+            previous = dict(previous, guard=prior,
+                            claude_block=bool(previous.get("claude_block") or current.get("claude_block")))
+        commit = (previous.get("source") or {}).get("commit")
+        version = previous.get("version")
+        changed = os.path.exists(LAST_BACKUP) and os.path.getmtime(LAST_BACKUP) >= started
+        if changed:
+            backup = _fresh_backup(started)
+            saved = util.read_json(backup / "source.json", {}) if backup else {}
+            if not commit or not isinstance(saved, dict) or saved.get("commit") != commit:
+                return False, "未确认回滚，备份与安装前的版本不符（%s）" % reason
+            ok, how = rollback(reason, started)
+            if not ok:
+                return False, "未确认回滚，%s（%s）" % (reason, how)
+        # Without a new backup pointer the installer should have stopped before
+        # touching anything. Verify that assumption without restarting services.
+        if not commit or not version or (util.read_json(paths.SOURCE, {}) or {}).get("commit") != commit:
+            return False, "未确认回滚，旧版来源无法核对（%s）" % reason
+        verified, why = healthy(version, time.time(), expected_commit=commit, previous=previous)
+        if not verified:
+            return False, "未确认回滚，%s（%s）" % (why, reason)
+        if not changed:
+            state["_recovery"] = "not_changed"
+            return False, "原版本仍在运行，未执行回滚（%s）" % reason
+        state["_recovery"] = "rolled_back"
+        return False, "已恢复到安装前的版本并通过复核（%s）" % reason
+    except Exception as exc:
+        return False, "未确认回滚，恢复复核异常 %s（%s）" % (type(exc).__name__, reason)
+
+
 def install_netguard(policy, sha, state, now):
     tree = fetch_tree(policy, sha)
+    validate_candidate(tree, policy, sha, state)
     expected = version_in(tree)
     previous = util.read_json(paths.STATUS, {}) or {}
     log = os.path.join(WORK, "install-%s.log" % sha[:12])
     started = time.time()
-    result = run(["/bin/bash", os.path.join(tree, "macos", "install.sh")], timeout=1800,
-                 env={"NETGUARD_FROM_UPDATER": "1", "NETGUARD_UPDATE_REPO": "github:" + policy["repo"],
-                      "NETGUARD_UPDATE_COMMIT": sha})
-    with open(log, "w", encoding="utf-8") as stream:
-        stream.write(result.stdout + "\n" + result.stderr)
-    if result.returncode != 0:
-        ok, how = rollback("安装脚本失败", started)
-        return False, "安装脚本失败（日志 %s）；%s" % (log, how)
-    ok, why = healthy(expected, started, expected_commit=sha, previous=previous)
+    warning = ""
+    try:
+        result = run(["/bin/bash", os.path.join(tree, "macos", "install.sh")], timeout=1800,
+                     env={"NETGUARD_FROM_UPDATER": "1", "NETGUARD_UPDATE_REPO": "github:" + policy["repo"],
+                          "NETGUARD_UPDATE_COMMIT": sha})
+        try:
+            with open(log, "w", encoding="utf-8") as stream:
+                stream.write(result.stdout + "\n" + result.stderr)
+        except OSError:
+            warning = "（安装日志写入失败）"
+        if result.returncode != 0:
+            ok, why = False, "安装脚本失败"
+        else:
+            # The old daemon can continue writing during a lengthy compilation.
+            ok, why = healthy(expected, time.time(), expected_commit=sha, previous=previous)
+    except Exception as exc:
+        ok, why = False, "安装或自检异常 %s" % type(exc).__name__
     if not ok:
-        done, how = rollback(why, started)
-        return False, "安装后自检未通过：%s；%s" % (why, how)
+        return _recover_install(previous, started, state, why + warning)
     shutil.rmtree(os.path.dirname(tree), ignore_errors=True)
-    return True, why
+    return True, why + warning
 
 
 def update_netguard(policy, state, now, force=False, fetch=None, installer=None):
     action, sha, note = decide(policy, state, now, fetch, force)
     result = {"action": action, "commit": sha, "note": note, "at": int(now)}
-    if action == "record":
-        state["installed"] = sha
-    elif action == "install":
-        ok, why = (installer or install_netguard)(policy, sha, state, now)
+    if action == "install":
+        state.pop("_recovery", None)
+        try:
+            ok, why = (installer or install_netguard)(policy, sha, state, now)
+        except UpdateHeld as exc:
+            return dict(result, action="hold", note=str(exc))
+        recovery = state.pop("_recovery", "unconfirmed")
         result.update(ok=ok, note=why)
         if ok:
             state["installed"] = sha
@@ -346,8 +529,10 @@ def update_netguard(policy, state, now, force=False, fetch=None, installer=None)
         else:
             state.setdefault("bad", []).append(sha)
             state["bad"] = state["bad"][-20:]
-            state.setdefault("history", []).append({"at": int(now), "commit": sha, "result": "rolled_back"})
-            tell("NetGuard 更新未成功，已回滚", why[:180])
+            result["recovery"] = recovery
+            state.setdefault("history", []).append({"at": int(now), "commit": sha, "result": recovery})
+            title = {"rolled_back": "NetGuard 更新未成功，已回滚", "not_changed": "更新未完成，保留原版本"}
+            tell(title.get(recovery, "更新失败，未确认回滚，请检查保护状态"), why[:180])
     return result
 
 
@@ -402,14 +587,29 @@ def follow_claudeguard(policy, state, now, pin_path=PIN, installer=None, running
 
 
 # ---------------------------------------------------------------------------- entry
-def run_once(force=False):
+@contextlib.contextmanager
+def update_lock():
     os.makedirs(WORK, mode=0o700, exist_ok=True)
-    lock = open(os.path.join(WORK, ".lock"), "w")
+    with open(os.path.join(WORK, ".lock"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def run_once(force=False):
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return {"netguard": {"action": "busy", "note": "另一次更新正在进行"}}
-    policy = load_policy()
+        with update_lock() as acquired:
+            if not acquired:
+                return {"netguard": {"action": "busy", "note": "另一次更新正在进行"}}
+            return _run_locked(load_policy(), force)
+    except (UpdateError, OSError) as exc:
+        return {"netguard": {"action": "error", "note": str(exc)[:300]}}
+
+
+def _run_locked(policy, force):
     state = load_state()
     now = time.time()
     out = {}
@@ -420,7 +620,8 @@ def run_once(force=False):
             out["netguard"] = update_netguard(policy, state, now, force=force)
         except Exception as exc:
             out["netguard"] = {"action": "error", "note": str(exc)[:300], "at": int(now)}
-    if out["netguard"].get("action") in ("current", "wait", "record", "off", "skip") or out["netguard"].get("ok"):
+    if policy["enabled"] and (out["netguard"].get("action") in ("current", "wait", "record", "skip")
+                              or out["netguard"].get("ok")):
         try:
             out["claudeguard"] = follow_claudeguard(policy, state, now)
         except Exception as exc:
@@ -433,17 +634,24 @@ def run_once(force=False):
 
 
 def set_enabled(enabled):
-    policy = load_policy()
-    policy["enabled"] = bool(enabled)
-    util.write_json(POLICY, policy, mode=0o644)
-    return policy
+    with update_lock() as acquired:
+        if not acquired:
+            raise UpdateError("更新正在进行，设置未修改，请稍后再试")
+        policy = load_policy()
+        policy["enabled"] = bool(enabled)
+        util.write_json(POLICY, policy, mode=0o644)
+        return policy
 
 
 def summary():
     """For status.json and the workbench (readable without root)."""
     state = load_state()
-    policy = load_policy()
-    return {"enabled": policy["enabled"], "installed": state.get("installed"), "last_check": state.get("last_check"),
+    try:
+        policy = load_policy()
+    except UpdateError as exc:
+        return {"enabled": False, "installed": installed_commit(), "policy_error": str(exc)}
+    return {"enabled": policy["enabled"], "installed": installed_commit(), "branch": policy["branch"],
+            "last_check": state.get("last_check"),
             "last": state.get("last"), "soak_hours": policy["soak_hours"],
             "claudeguard_installed": state.get("claudeguard_installed")}
 
@@ -458,10 +666,16 @@ def main(argv=None):
         print("需要管理员权限：sudo /Library/NetGuard/bin/netguard update %s" % command, file=sys.stderr)
         return 2
     if command in ("run", "check", "now"):
-        print(json.dumps(run_once(force=command == "now"), ensure_ascii=False, indent=2))
-        return 0
+        result = run_once(force=command == "now")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(any(step.get("action") in ("failed", "error", "busy") or step.get("ok") is False
+                       for step in result.values()))
     if command in ("enable", "disable"):
-        set_enabled(command == "enable")
+        try:
+            set_enabled(command == "enable")
+        except (OSError, UpdateError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         print("自动更新已%s。" % ("开启" if command == "enable" else "关闭"))
         return 0
     print("用法：netguard update status|check|now|enable|disable", file=sys.stderr)

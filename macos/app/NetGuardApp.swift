@@ -137,20 +137,66 @@ struct NGUpdateStep: Decodable {
     var note: String?
     var commit: String?
     var version: String?
+    var ok: Bool?
+
+    var title: String {
+        switch action {
+        case "hold": return "暂缓安装"
+        case "error": return "更新检查出错"
+        case "failed": return "更新失败"
+        case "install": return ok == true ? "已安装更新" : (ok == false ? "安装失败" : "安装结果待确认")
+        case "current": return "无需更新"
+        case "wait": return "等待更新条件"
+        case "skip", "record": return "未安装更新"
+        case "off": return "自动更新已关闭"
+        case "busy": return "已有更新任务"
+        default: return "更新结果待确认"
+        }
+    }
+
+    var summary: String {
+        guard let note, !note.isEmpty, note != title else { return title }
+        return title + " · " + note
+    }
 }
 
 struct NGUpdateLast: Decodable {
     var netguard: NGUpdateStep?
     var claudeguard: NGUpdateStep?
+
+    // osascript wraps nonzero exits in a diagnostic. Only trust the structured updater result.
+    static func parse(_ output: String) -> NGUpdateLast? {
+        guard let first = output.firstIndex(of: "{"), let last = output.lastIndex(of: "}"), first < last else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: Data(output[first...last].utf8))
+    }
+
+    func details(firstLine: String? = nil) -> String {
+        var lines = [firstLine ?? netguard?.summary ?? "更新结果待确认"]
+        if let cg = claudeguard, cg.action != "off", let note = cg.note {
+            lines.append("ClaudeGuard · " + note)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    var warning: Bool {
+        netguard?.ok == false || ["hold", "error", "failed"].contains(netguard?.action ?? "")
+            || ["error", "failed"].contains(claudeguard?.action ?? "")
+    }
 }
 
 struct NGUpdate: Decodable {
     var enabled: Bool?
+    var branch: String?
+    var policy_error: String?
     var installed: String?
     var last_check: Double?
     var soak_hours: Double?
     var last: NGUpdateLast?
     var claudeguard_installed: String?
+
+    var policyKnown: Bool {
+        policy_error == nil && enabled != nil && branch?.isEmpty == false
+    }
 }
 
 struct NGDirectCheck: Decodable {
@@ -247,6 +293,19 @@ struct NGQuick: Decodable {
 struct NGStatus: Decodable {
     var phase: String?
     var verification_ttl: Double?
+
+    // Legacy updaters reported a cached branch head as "installed". Prefer the local source.
+    var localCommit: String? {
+        let fallback = update?.branch == nil ? nil : update?.installed
+        guard let id = source?.commit ?? fallback, (7...40).contains(id.count),
+              id.allSatisfy(\.isHexDigit) else { return nil }
+        return id
+    }
+
+    var versionLabel: String {
+        let suffix = localCommit.map { " · " + $0.prefix(7) } ?? ""
+        return (version ?? "版本未知") + suffix
+    }
 
     func verificationFresh(at now: Double) -> Bool {
         guard let proof = guardInfo?.last_verified, let check = guardInfo?.last_check,
@@ -680,10 +739,26 @@ final class Model: ObservableObject {
         runProcess("/bin/bash", ["/Library/NetGuard/bin/claudeguard-patch"])
     }
 
-    /// Runs the root updater now (CI must still have passed; only the 24-hour wait is skipped).
+    var manualUpdatePrompt: String? {
+        guard let u = status?.update, u.policyKnown, let branch = u.branch else { return nil }
+        let policy = u.enabled == false ? "自动更新已关闭。本次仅手动更新，不会重新开启自动更新。\n\n" : ""
+        return policy + "将检查 \(branch) 分支，符合条件时立即安装。仅跳过等待期，仍会核验来源、版本和自动化测试结果。安装后会自检，失败时尝试回滚。"
+    }
+
     func update() {
-        if confirm("立即检查并更新 NetGuard？", "只会安装 main 上 CI 全部通过的版本（跳过 24 小时等待）。安装后自动自检，失败会自动恢复原版本。") {
-            admin(["update", "now"])
+        guard let prompt = manualUpdatePrompt, confirm("检查并更新 NetGuard？", prompt) else { return }
+        admin(["update", "now"]) { success, output in
+            guard let result = NGUpdateLast.parse(output), result.netguard != nil else {
+                showResult(false, output.isEmpty ? "无法确认更新结果，请查看维护设置。" : output)
+                return
+            }
+            let alert = NSAlert()
+            let warning = !success || result.warning
+            alert.messageText = warning ? "请核对更新结果" : "NetGuard 更新检查"
+            alert.informativeText = result.details()
+            alert.alertStyle = warning ? .warning : .informational
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
         }
     }
 
@@ -698,15 +773,25 @@ final class Model: ObservableObject {
     }
 
     var updateText: String {
-        guard let u = status?.update else { return "自动更新尚未运行" }
-        var parts: [String] = [u.enabled == false ? "已关闭" : "每 6 小时检查一次，只装 main 上满 \(Int(u.soak_hours ?? 24)) 小时且 CI 全过的版本"]
-        if let n = u.last?.netguard {
-            parts.append("上次（\(fmtTime(u.last_check))）：" + (n.note ?? n.action ?? ""))
+        if let error = status?.update?.policy_error {
+            return "更新策略异常 · " + error
         }
-        if let c = u.last?.claudeguard, let note = c.note, c.action != "off" {
-            parts.append("ClaudeGuard：" + note)
+        guard let u = status?.update, u.policyKnown, let branch = u.branch else {
+            return "无法确认更新设置，请等待后台刷新。"
         }
-        return parts.joined(separator: "；")
+        var parts = ["更新分支 · " + branch]
+        if u.enabled == true {
+            let wait = u.soak_hours.map { "，发现新版本后至少等待 \($0.formatted()) 小时" } ?? ""
+            parts.append("每 6 小时自动检查一次" + wait + "。")
+        } else {
+            parts.append("已关闭自动更新，仍可手动检查并安装。")
+        }
+        if let last = u.last, let n = last.netguard {
+            let outdated = n.action == "current" && (n.commit == nil || n.commit != status?.localCommit)
+            let detail = last.details(firstLine: outdated ? "上次检查与本机版本无法对应。" : nil)
+            parts.append("上次检查 \(fmtTime(u.last_check)) · " + detail)
+        }
+        return parts.joined(separator: "\n")
     }
 
     func uninstall() {
@@ -2186,16 +2271,23 @@ struct MaintenanceView: View {
                             Button("修复") { model.repairClaudeGuard() }
                         }
                     }
-                    SettingRow(title: "自动更新", detail: model.updateText + "。装好或回滚都会通知你。") {
+                    SettingRow(title: "自动更新", detail: model.updateText) {
                         HStack(spacing: 8) {
-                            Button("立即检查…") { model.update() }
-                            Toggle("", isOn: Binding(get: { s?.update?.enabled != false }, set: { on in
-                                if on { model.admin(["update", "enable"]) }
-                                else if confirm("关闭自动更新？", "关闭后 NetGuard 和 ClaudeGuard 都不再自动更新；上游变化可能让旧版本无法使用。") { model.admin(["update", "disable"]) }
-                            })).labelsHidden().toggleStyle(.switch)
+                            Button("检查并更新…") { model.update() }
+                                .disabled(model.manualUpdatePrompt == nil)
+                            if s?.update?.policyKnown == true {
+                                Toggle("自动更新", isOn: Binding(get: { s?.update?.enabled == true }, set: { on in
+                                    if on { model.admin(["update", "enable"]) }
+                                    else if confirm("关闭自动更新？", "关闭后 NetGuard 和 ClaudeGuard 都不再自动更新。仍可手动检查并安装。") { model.admin(["update", "disable"]) }
+                                })).labelsHidden().toggleStyle(.switch)
+                            } else {
+                                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                                    .accessibilityLabel("更新设置待确认")
+                            }
                         }
+                        .fixedSize()
                     }
-                    SettingRow(title: "安装来源", detail: "\(s?.source?.repo ?? "未记录") @ \(s?.source?.commit ?? "?")，\(s?.source?.installed_at ?? "?") 安装") {
+                    SettingRow(title: "本机安装版本", detail: "\(s?.versionLabel ?? "版本未知") · \(s?.source?.installed_at ?? "安装时间未知")\n\(s?.source?.repo ?? "来源未记录") @ \(s?.localCommit ?? "提交未知")") {
                         Button("打开目录") { NSWorkspace.shared.open(URL(fileURLWithPath: ngRoot)) }
                     }
                     SettingRow(title: "紧急恢复", detail: "移除 NetGuard 的全部规则并关闭断网保护。没有网络时也可以双击“应用程序”里的“NetGuard 紧急恢复”。") {
@@ -2350,8 +2442,11 @@ struct WorkbenchView: View {
                 appearanceMenu
             }
             .padding(.horizontal, 10).padding(.top, 10)
-            if let version = model.status?.version {
-                Text("版本 " + version).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 10)
+            if let status = model.status {
+                Text(status.versionLabel).font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary).padding(.leading, 10)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("后台版本 " + status.versionLabel)
             }
         }
         .padding(.horizontal, 10).padding(.top, 44).padding(.bottom, 16)
@@ -2608,7 +2703,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(group)
         addMenuItem("退出菜单栏图标", symbol: "power", action: #selector(quitApp), key: "q", to: menu)
         menu.addItem(.separator())
-        let sign = NSMenuItem(title: "枫叶AI · NetGuard \(s?.version ?? "")", action: nil, keyEquivalent: "")
+        let sign = NSMenuItem(title: "枫叶AI · NetGuard \(s?.versionLabel ?? "版本未知")", action: nil, keyEquivalent: "")
         sign.isEnabled = false
         menu.addItem(sign)
     }

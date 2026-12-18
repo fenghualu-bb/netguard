@@ -82,6 +82,52 @@ struct StatusTests {
         let event = NGEvent(type: "trigger", reasons: [NGReason(code: "unverified", text: "超时")])
         precondition(event.category == "出口核验超时")
         precondition(NGEvent(type: "release").category == nil)
+
+        // Installed builds can share a version number while update channels point elsewhere.
+        let local = String(repeating: "a", count: 40)
+        let previous = String(repeating: "b", count: 40)
+        let branch = "test/fixture"
+        var update: [String: Any] = ["enabled": false, "branch": branch, "installed": previous,
+                                     "last_check": now, "soak_hours": 12,
+                                     "last": ["netguard": ["action": "current", "note": "已是最新", "commit": previous]]]
+        func showUpdate(_ metadata: [String: Any], commit: String? = local) throws {
+            var fields: [String: Any] = ["update": metadata]
+            if let commit { fields["source"] = ["commit": commit] }
+            try expect(.ok, fields)
+        }
+        try showUpdate(update)
+        precondition(model.status?.versionLabel == "test · aaaaaaa")
+        precondition(model.updateText.contains(branch) && !model.updateText.contains("已是最新"))
+        precondition(model.updateText.contains("已关闭") && model.manualUpdatePrompt?.contains("手动") == true)
+        precondition(model.manualUpdatePrompt?.contains(branch) == true && !model.updateText.contains("main"))
+        try showUpdate(update, commit: nil)
+        precondition(model.status?.versionLabel == "test · bbbbbbb")
+        update["installed"] = local
+        update["enabled"] = true
+        update["last"] = ["netguard": ["action": "hold", "note": "分支尚未包含当前版本"]]
+        try showUpdate(update)
+        precondition(model.updateText.contains("暂缓安装") && model.updateText.contains("分支尚未包含当前版本"))
+        precondition(model.updateText.contains("12 小时") && model.manualUpdatePrompt?.contains("来源") == true)
+        update["last"] = ["netguard": ["action": "error", "note": "无法读取来源"]]
+        try showUpdate(update)
+        precondition(model.updateText.contains("更新检查出错") && model.updateText.contains("无法读取来源"))
+        update["policy_error"] = "无法读取策略"
+        try showUpdate(update)
+        precondition(model.manualUpdatePrompt == nil && model.updateText.contains("无法读取策略"))
+        try showUpdate(["branch": branch])
+        precondition(model.manualUpdatePrompt == nil && model.status?.update?.policyKnown == false)
+        try showUpdate(["installed": previous, "enabled": true], commit: nil)
+        precondition(model.status?.localCommit == nil && model.manualUpdatePrompt == nil)
+        try showUpdate([:], commit: "unknown")
+        precondition(model.status?.localCommit == nil && !model.updateText.contains("已开启"))
+        let failed = NGUpdateLast.parse(#"execution error: {"netguard":{"action":"install","ok":false,"note":"回滚未确认"}} (1)"#)
+        precondition(failed?.netguard?.title == "安装失败" && failed?.details().contains("回滚未确认") == true)
+        precondition(failed?.warning == true)
+        let installed = NGUpdateLast.parse(#"{"netguard":{"action":"install","ok":true}}"#)
+        precondition(installed?.netguard?.title == "已安装更新" && installed?.warning == false)
+        let mixed = NGUpdateLast.parse(#"{"netguard":{"action":"current"},"claudeguard":{"action":"failed","note":"安装失败"}}"#)
+        precondition(mixed?.warning == true && mixed?.details().contains("ClaudeGuard") == true)
+        precondition(NGUpdateLast.parse("已取消") == nil)
         print("Swift status checks passed")
     }
 }

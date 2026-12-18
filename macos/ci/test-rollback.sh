@@ -110,6 +110,31 @@ sudo /bin/test -d "$backup/NetGuard.app"
 sudo /bin/test -f "$backup/lib/netguard/__init__.py"
 unchanged | cmp "$tmp/initial" -
 echo 'PASS upgrade, automatic backup, lockdown, policies, services, ordinary HTTPS'
+# Exercise the installed updater with a stale cache and the previous release as
+# the simulated branch head. Never invoke a real update on the guest.
+/usr/bin/python3 -IB - "$old" "$new" <<'PY'
+import sys, time
+sys.path.insert(0, '/Library/NetGuard/lib')
+from netguard import updater
+old, new = sys.argv[1:]
+def fetch(path):
+    if path.endswith('/commits/main'):
+        return {'sha': old}
+    if path.endswith('/compare/' + new + '...' + old):
+        return {'status': 'behind', 'behind_by': 1, 'base_commit': {'sha': new},
+                'merge_base_commit': {'sha': old}, 'files': []}
+    raise AssertionError('unexpected update request')
+def never_install(*args):
+    raise AssertionError('installer called for an older branch')
+policy = updater.load_policy()
+for force in (False, True):
+    cache = {'installed': old}
+    result = updater.update_netguard(policy, cache, time.time(), force=force,
+                                     fetch=fetch, installer=never_install)
+    if result['action'] != 'hold' or cache['installed'] != new or updater.summary()['installed'] != new:
+        sys.exit('FAIL did not keep installed revision')
+print('PASS installed updater rejects older simulated main for automatic and manual requests')
+PY
 # Make a fresh restrictive commit AFTER backup. Neither a stale status nor a
 # rollback to the old two-file state may be mistaken for that commit.
 change=$(date +%s)
