@@ -61,6 +61,14 @@ class Sampler(unittest.TestCase):
         self.assertIsNone(self.grant())
         self.assertIn("unverified", self.s.read_guard()["reason_codes"])
 
+    def test_fresh_full_check_counts_as_the_first_check_of_the_period(self):
+        started = self.clock()
+        self.s._last_fast = 0
+        self.s.sleep = self.clock.advance
+        self.s.watch(forever=False)
+        self.assertEqual([row["at"] - started for row in self.s._quick_history], [3, 6, 9])
+        self.assertFalse(self.kills)
+
     def test_overdue_full_check_takes_priority(self):
         self.s._last_fast = self.clock()
         self.s.sleep = lambda _: self.clock.advance(10)

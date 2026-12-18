@@ -193,9 +193,20 @@ def exercise(core, port, pid, upstream, tmp):
     proxy = f'http://{LOOP}:{port}'
     request = ['/usr/bin/curl', '-q', '-fsS', '--max-time', '15', '--proxy', proxy,
                '--noproxy', '', 'https://' + TRACE + '/cdn-cgi/trace']
-    trace = private_run(request)
-    require(trace.returncode == 0 and probes.parse_trace(trace.stdout.decode('utf8', 'replace'))
-            and TRACE in upstream.confirmed, 'TLS trace over guest proxy chain')
+    # Allow a cold guest listener to start. Only retry connect/transport
+    # failures with no response, never a bad certificate or invalid trace.
+    for attempt in range(3):
+        trace = private_run(request)
+        if trace.returncode == 0:
+            break
+        print('OBS initial proxy trace', attempt + 1, 'curl rc', trace.returncode,
+              'upstream', TRACE in upstream.confirmed, flush=True)
+        if trace.returncode not in (7, 28, 35, 52, 56) or trace.stdout or attempt == 2:
+            break
+        time.sleep(1)
+    require(trace.returncode == 0, 'TLS transport over guest proxy chain')
+    require(probes.parse_trace(trace.stdout.decode('utf8', 'replace')), 'guest trace format')
+    require(TRACE in upstream.confirmed, 'bidirectional guest proxy trace')
     print('PASS real FlClash mixed port and upstream HTTPS')
     mark('official logged-out client, app-only proxy, no system settings')
     launcher.verify_signature(BUNDLE, False)

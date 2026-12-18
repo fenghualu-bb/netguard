@@ -208,7 +208,7 @@ def diagnostics():
     guard = state.get('guard') or {}
     obs = guard.get('observations') or {}
     codes = ('proxy_down', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
-    tags = ('快速核验', '主站', '超时', '出口没有有效', '路径', '配置变化', '授权变化', '过期',
+    tags = ('快速核验', '主站', '超时', '出口没有有效', '路径', '配置变化', '授权变化', '过期', '复核',
             '目标路由', '没有取得唯一', '检测页', '核验出错', '连接', '发布前', '不一致', '响应不完整')
     reason = ' '.join(guard.get('reasons', []))
     print('OBS reason tags', [k for k in tags if k in reason],
@@ -225,6 +225,7 @@ def diagnostics():
           'iso DNS', bool(state.get('iso_unverified')), flush=True)
     for row in info.get('quick_checks', [])[-4:]:
         print('OBS daemon trace', int(row.get('ms', 0)), int(row.get('timeouts', 0)), int(row.get('attempts', 0)),
+              'review_ms', int(row.get('review_ms', 0)),
               [k for k in ('matched', 'confirmed', 'unverified', 'proxy_down', 'full_check',
                            'reviewing', 'reverified') if k == row.get('outcome')],
               [int((row.get('stages') or {}).get(k, -1)) for k in
@@ -484,8 +485,12 @@ def review_baseline(external, owners):
 
     def ready():
         guard = get('state')['guard']
-        d.require(guard['triggers'] == prior['triggers'] and owners == desktop_instance(),
-                  'unexpected lock or Desktop change before timeout')
+        same = owners == desktop_instance()
+        if guard['triggers'] != prior['triggers'] or not same:
+            diagnostics()
+            print('OBS pre-injection trigger delta', guard['triggers'] - prior['triggers'],
+                  'same Desktop', same, flush=True)
+            d.require(False, 'unexpected lock or Desktop change before timeout')
         return protected(external) and guard['last_verified'] > prior['last_verified']
 
     d.wait(ready, 35, 'stable grant before timeout injection')
