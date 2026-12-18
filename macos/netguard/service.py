@@ -1474,27 +1474,28 @@ class Service:
     def _verify_physical(self, state, row):
         """Full diagnostics need positive enforcement evidence for each interface.
 
-        Counters are shared. Reject inconclusive curl results even when an
-        unrelated packet happened to increment the same counter.
+        On Darwin, a denied SYN can time out. Require the exact table entry
+        AND rule counters to corroborate a denial. A bind failure never passes.
         """
         direct = state["direct"]
         label = "ng_direct_block" if direct else "ng_block_all"
 
         def probe(iface, target):
             before = self.pf.packet_count(label)
+            address_before = self.pf.direct_denied(target) if direct else None
             result = self.probes.direct_probe(iface, target)
             code = (result.stdout or "").strip()
             if result.returncode == 0 and code and code != "000":
                 row(False, "绑定 %s 仍能直连" % iface, "拦截未生效")
                 return True
-            # A failed connect plus a corresponding packet counter increase
-            # is required. Never treat a bind, timeout or TLS error as proof.
-            if result.returncode != 7 or code != "000":
+            if code != "000" or result.returncode not in ((7, 28) if direct else (7,)):
                 row(False, "绑定 %s 直连拦截无法判定" % iface, "探测返回码 %s" % result.returncode)
                 return False
             delta = self.pf.packet_count(label) - before
             if delta <= 0:
                 row(False, "绑定 %s 直连拦截无法判定" % iface, "%s 未观察到包计数增加" % label)
+            elif direct and self.pf.direct_denied(target) <= address_before:
+                row(False, "绑定 %s 直连拦截无法判定" % iface, "自检地址未观察到出站拦截")
             else:
                 message = "访问拦截表中的地址被拒绝" if direct else "直连被拦截"
                 row(True, "绑定 %s %s" % (iface, message), "%s 包计数增加 %d" % (label, delta))

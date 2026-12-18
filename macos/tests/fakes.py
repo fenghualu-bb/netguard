@@ -41,6 +41,7 @@ class FakePfctl:
         self.direct_ops = []
         self.main_extra = []      # extra main-ruleset lines after the com.apple/* anchor
         self.foreign = {}         # other anchor name -> rules text (siblings or main anchors)
+        self.denied = {}
         self.packets = {"ng_block_all": 0, "ng_direct_block": 0}
 
     def rules_output(self):
@@ -76,6 +77,9 @@ class FakePfctl:
             op = a[5]
             self.direct_ops.append([op] + a[6:])
             if op == "show":
+                if a[4] == "-vT":
+                    return ok("".join("   %s\n    Out/Block: [ Packets: %d Bytes: 0 ]\n"
+                                      % (x, self.denied.get(x, 0)) for x in (self.direct or [])))
                 return ok("".join("   %s\n" % x for x in (self.direct or [])))
             if op == "add":
                 self.direct = sorted(set((self.direct or []) + a[6:]))
@@ -235,6 +239,7 @@ class FakeProbes:
             return subprocess.CompletedProcess([], 0, "200", "")
         label = "ng_direct_block" if target in (self.pf.direct or ()) else "ng_block_all"
         self.pf.packets[label] += 1
+        self.pf.denied[target] = self.pf.denied.get(target, 0) + 1
         return subprocess.CompletedProcess([], 7, "000", "")
 
     def dns_ok(self, name="www.apple.com"):

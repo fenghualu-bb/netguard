@@ -16,6 +16,17 @@ class PacketCountTests(unittest.TestCase):
         self.runner = mock.Mock()
         self.pf = pfrules.PF(runner=self.runner)
 
+    def test_target_specific_outbound_drops_only(self):
+        block = ("   192.0.2.1\n    Cleared: Thu Jan 1\n    In/Block: [ Packets: 7 Bytes: 420 ]\n"
+                 "    Out/Block:   [ Packets: 3     Bytes: 180 ]\n    Out/Pass: [ Packets: 42 Bytes: 9000 ]\n")
+        other = block.replace(".1\n", ".10\n").replace("3 ", "8 ")
+        self.runner.return_value = result(0, other + block + other)
+        self.assertEqual(self.pf.direct_denied("192.0.2.1"), 3)
+        for bad in [other, block + block, block.replace("3 ", "-1 "), block.replace("Out/Block", "In/Block")]:
+            self.runner.return_value = result(0, bad)
+            with self.assertRaises(pfrules.PFError):
+                self.pf.direct_denied("192.0.2.1")
+
     def test_sum_packet_column_for_exact_label(self):
         self.runner.return_value = result(0, "ng_direct_block 1000 5 60 0 0 5 60 0\n"
                                              "ng_direct_block 400 2 24 0 0 2 24 0\n"
@@ -78,6 +89,18 @@ class VerifyTests(unittest.TestCase):
                     return result(rc, output)
                 self.pr.direct_probe = failed
                 self.check(False, "直连拦截无法判定")
+
+    def test_timeout_requires_both_target_and_rule_proof(self):
+        probe = self.pr.direct_probe
+        def timed_out(i, t):
+            probe(i, t)
+            return result(28, "000")
+        self.pr.direct_probe = timed_out
+        self.check(True, "访问拦截表中的地址被拒绝")
+        with mock.patch.object(self.s.pf, "direct_denied", return_value=17):
+            self.check(False, "自检地址未观察到出站拦截")
+        with mock.patch.object(self.s.pf, "packet_count", return_value=28):
+            self.check(False, "未观察到包计数增加")
 
     def test_counter_reset_or_other_label_increase_is_inconclusive(self):
         self.pf.packets["ng_direct_block"] = 40

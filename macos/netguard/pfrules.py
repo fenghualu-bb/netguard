@@ -234,6 +234,25 @@ class PF:
             raise PFError("无法读取防火墙规则包计数")
         return sum(int(fields[2]) for fields in match)
 
+    def direct_denied(self, target):
+        """Read Out/Block for the exact canary, never an adjacent address or a total."""
+        text = self._pf("-a", paths.ANCHOR, "-t", DIRECT_TABLE, "-vT", "show").stdout
+        counts = []
+        selected = False
+        for line in (text or "").splitlines():
+            fields = line.split()
+            if len(fields) == 1:
+                selected = fields[0] == target
+            elif selected and fields and fields[0] == "Out/Block:":
+                match = re.fullmatch(r"\s*Out/Block:\s*\[\s*Packets:\s*(\d{1,20})\s+Bytes:\s*\d+\s*\]\s*", line)
+                if not match:
+                    raise PFError("自检地址计数格式异常")
+                counts.append(int(match.group(1)))
+                selected = False
+        if len(counts) != 1:
+            raise PFError("未取得唯一的自检地址拦截计数")
+        return counts[0]
+
     def table_addresses(self):
         out = self._pf("-a", paths.ANCHOR, "-t", CLAUDE_TABLE, "-T", "show").stdout
         return [line.strip() for line in (out or "").splitlines() if line.strip()]

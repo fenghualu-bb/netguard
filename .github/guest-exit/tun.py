@@ -157,7 +157,7 @@ def checked(args, label, timeout=105, data=None):
         output = (r.stdout + r.stderr).decode('utf8', 'replace')
         keys = ('DNS', 'TUN', 'pf', '出口', '白名单', '全局', '端口', '内核', '不在', '未通过',
                 '无法', '锁定', '过期', '未就绪', '拦截表', '保护状态', '拒绝放行', '主站', '签名',
-                '探测返回码 7', '探测返回码 28', '包计数增加', '未观察到包', '活动的物理网卡', '无法判定')
+                '探测返回码 7', '探测返回码 28', '包计数增加', '未观察到包', '自检地址未观察到', '无法读取规则计数', '活动的物理网卡', '无法判定')
         print('OBS', label, 'rc', r.returncode, 'tags', [key for key in keys if key in output], flush=True)
     d.require(r.returncode == 0, label)
 
