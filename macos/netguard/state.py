@@ -70,6 +70,7 @@ def decode(data):
     data = data or {}
     # Never carry permission across a lock, rollback, migration or other writer.
     data.pop("flow_grant", None)
+    data.pop("resampling", None)
     if "guard" in data:
         guard = data.pop("guard")
         if not isinstance(guard, dict) or not {"lockdown", "enabled"} <= guard.keys():
@@ -124,10 +125,13 @@ def decode(data):
     return state, view
 
 
-def commit(state, guard, *, flow_grant=None):
+def commit(state, guard, *, flow_grant=None, resampling=False):
     if guard["lockdown"] and not state["claude_block"]:
         raise SnapshotError("锁定期间不能单独取消隔离")
-    util.write_json(paths.STATE, dict(state, guard=guard, flow_grant=flow_grant))
+    snapshot = dict(state, guard=guard, flow_grant=flow_grant)
+    if resampling and flow_grant is None:
+        snapshot["resampling"] = True
+    util.write_json(paths.STATE, snapshot)
     try:
         util.write_json(paths.GUARD, guard)
     except OSError as exc:

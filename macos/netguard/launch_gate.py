@@ -6,12 +6,16 @@ import stat
 import threading
 import time
 
-from . import config, control, policy, probes, state, util
+from . import config, control, direct, policy, probes, state, util
 from .inspection import Inspector
 
 
 class Refused(RuntimeError):
     pass
+
+
+class Rechecking(Refused):
+    """Still denied. Only an explicit desktop start can wait for a new grant."""
 
 
 def check(ok, reason):
@@ -89,6 +93,17 @@ class Gate:
               and status.get("pending") is None and status.get("claude_block") is False,
               "保护未就绪或检查已过期。请查看 NetGuard 概览，等待核验通过。")
         grant = snapshot.get("flow_grant")
+        if (not self.code and snapshot.get("resampling") is True and "flow_grant" in snapshot
+                and grant is None and "guard" in snapshot and "pending" in snapshot):
+            current, guard = state.decode(snapshot)
+            prior = guard["last_verified"] or guard.get("watchdog_verified", 0)
+            if (current["killswitch"] and not current["claude_block"] and current["pending"] is None
+                    and guard["enabled"] and not guard["lockdown"] and not guard["manual_required"]
+                    and not guard["bad_streak"] and not guard["last_findings"] and not guard["strikes"]
+                    and guard["check_error"] is None and guard["triggers"] == status["guard"].get("triggers")
+                    and self.boot < prior <= guard["last_check"] <= now and policy.fresh(prior, now)
+                    and (not current["direct"] or direct.confirmed(current["direct_check"]))):
+                raise Rechecking("后台正在重新核验，暂时无法启动。")
         check(isinstance(grant, dict) and "guard" in snapshot and "pending" in snapshot,
               "后台未授权新连接，可能已锁定或正在切换。")
         current, guard = state.decode(snapshot)

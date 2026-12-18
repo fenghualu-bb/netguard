@@ -82,7 +82,8 @@ finally:
         loss = re.search(rb'(\d+) packets? dropped by kernel', p.stderr.read())
         evidence.clean_capture = (p.returncode == 0 and not reader.is_alive() and loss and int(loss[1]) == 0)
         evidence.report()
-        print('OBS completed capture without kernel drops', bool(evidence.clean_capture), flush=True)
+        print('OBS completed capture without kernel drops', bool(evidence.clean_capture),
+              'rc', p.returncode, 'drops', int(loss[1]) if loss else -1, 'finished', not reader.is_alive(), flush=True)
 
 
 def profile(info):
@@ -156,9 +157,11 @@ def checked(args, label, timeout=105, data=None):
         # No output from installation, DNS, state or the proxy goes into public logs.
         output = (r.stdout + r.stderr).decode('utf8', 'replace')
         keys = ('DNS', 'TUN', 'pf', '出口', '白名单', '全局', '端口', '内核', '不在', '未通过',
-                '无法', '锁定', '过期', '未就绪', '拦截表', '保护状态', '拒绝放行', '主站', '签名',
+                '无法', '锁定', '过期', '未就绪', '拦截表', '保护状态', '拒绝放行', '主站', '签名', '未授权新连接', '重新核验',
                 '探测返回码 7', '探测返回码 28', '包计数增加', '未观察到包', '自检地址未观察到', '无法读取规则计数', '活动的物理网卡', '无法判定')
         print('OBS', label, 'rc', r.returncode, 'tags', [key for key in keys if key in output], flush=True)
+        if label == 'protected Desktop launch':
+            diagnostics()
     d.require(r.returncode == 0, label)
 
 
@@ -204,6 +207,7 @@ def diagnostics():
     obs = guard.get('observations') or {}
     codes = ('proxy_down', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
     print('OBS sampler', 'grant', bool(state.get('flow_grant')), 'blocked', bool(state.get('claude_block')),
+          'resampling', state.get('resampling') is True,
           'codes', [k for k in codes if k in guard.get('reason_codes', [])],
           'age', int(time.time() - guard.get('last_check', 0)), 'verified', bool(guard.get('last_verified')),
           'phase', [k for k in ('protected', 'unverified', 'degraded', 'isolated') if info.get('phase') == k],

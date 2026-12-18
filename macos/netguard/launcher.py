@@ -5,9 +5,10 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from . import claude, control, tunnel, util
-from .launch_gate import Gate, Refused, check
+from .launch_gate import Gate, Rechecking, Refused, check
 
 APP = Path("/Applications/Claude.app")
 SANDBOX = "/usr/bin/sandbox-exec"
@@ -91,11 +92,33 @@ def supervise(gate, path, args):
 
 
 def launch(target, args):
-    check(os.geteuid() != 0 and os.getuid() == os.geteuid() == control.console_uid(),
-          "请用安装 NetGuard 的当前桌面用户启动，不要使用 sudo。")
-    check(target in ("code", "desktop") and (target == "code" or not args), "桌面版不接受额外参数。")
-    code = target == "code"
-    gate = Gate(code)
+    deadline = time.monotonic() + 4
+    gate = None
+    while True:
+        try:
+            check(os.geteuid() != 0 and os.getuid() == os.geteuid() == control.console_uid(),
+                  "请用安装 NetGuard 的当前桌面用户启动，不要使用 sudo。")
+            check(target in ("code", "desktop") and (target == "code" or not args), "桌面版不接受额外参数。")
+            if gate is None:
+                gate = Gate(target == "code")
+            else:
+                gate.refresh()  # Retain the original identity, port and exit binding.
+            path = prepare(gate, target == "code")
+            break
+        except Rechecking:
+            remaining = deadline - time.monotonic()
+            if target != "desktop" or remaining <= 0:
+                raise
+            time.sleep(min(.15, remaining))
+    if target == "code":
+        return supervise(gate, path, args)
+    check(util.run(["/usr/bin/open", str(path), "--args", "--proxy-server=http://127.0.0.1:%d" % gate.port],
+                   timeout=15).returncode == 0, "系统未能打开 Claude。")
+    print("启动前已通过核验，已请求打开 Claude。运行期间由原有防护继续监测。")
+    return 0
+
+
+def prepare(gate, code):
     if code:
         check(os.access(SANDBOX, os.X_OK), "此系统缺少进程沙盒，拒绝降级启动。")
         if gate.cfg["claude_cleanup"] == "full":
@@ -109,15 +132,11 @@ def launch(target, args):
     gate.refresh()
     tunnel.check_exit(gate)
     check(os.path.samestat(before, executable(code).stat()), "核验期间程序已变化，请重试。")
-    if code:
-        return supervise(gate, path, args)
-    gate.refresh()
-    check(not desktop_running(gate), "Claude 已由其他入口启动，请退出后重试。")
-    gate.verify()
-    check(util.run(["/usr/bin/open", str(path), "--args", "--proxy-server=http://127.0.0.1:%d" % gate.port],
-                   timeout=15).returncode == 0, "系统未能打开 Claude。")
-    print("启动前已通过核验，已请求打开 Claude。运行期间由原有防护继续监测。")
-    return 0
+    if not code:
+        gate.refresh()
+        check(not desktop_running(gate), "Claude 已由其他入口启动，请退出后重试。")
+        gate.verify()
+    return path
 
 
 def main(target, args):

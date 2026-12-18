@@ -9,7 +9,7 @@ from unittest import mock
 
 from test_direct_mode import enabled
 from netguard import cli, config, launcher, paths, policy, state, tunnel, util
-from netguard.launch_gate import Gate, Refused, port_for, started
+from netguard.launch_gate import Gate, Rechecking, Refused, port_for, started
 from netguard.probes import Probes
 
 
@@ -47,8 +47,65 @@ class LaunchGate(unittest.TestCase):
     def test_new_state_requires_new_grant(self):
         snapshot, guard = state.read()
         state.commit(snapshot, guard)
-        with self.assertRaises(Refused):
+        with self.assertRaises(Refused) as exc:
             self.make(False)
+        self.assertNotIsInstance(exc.exception, Rechecking)
+
+    def test_route_resampling_never_authorizes_a_connection(self):
+        self.s._path_changed = True
+        observe = self.s.observe
+
+        def during(*args):
+            self.assertIsNone(util.read_json(paths.STATE)["flow_grant"])
+            with self.assertRaises(Rechecking):
+                self.make(False)
+            with self.assertRaises(Refused) as exc:
+                self.gate.verify()
+            self.assertNotIsInstance(exc.exception, Rechecking)
+            return observe(*args)
+
+        with mock.patch.object(self.s, "observe", side_effect=during) as sampled:
+            self.s.tick()
+            sampled.assert_called_once()
+        self.assertNotIn("resampling", util.read_json(paths.STATE))
+        self.make(False)
+
+    def test_recheck_marker_cannot_defer_an_unsafe_or_expired_state(self):
+        current, guard = state.read()
+        for patch in (dict(bad_streak=1), dict(check_error="failed"), dict(last_verified=0),
+                      dict(triggers=99), dict(manual_required=True), dict(last_findings=["failed"])):
+            state.commit(current, dict(guard, **patch), resampling=True)
+            with self.assertRaises(Refused) as exc:
+                self.make(False)
+            self.assertNotIsInstance(exc.exception, Rechecking)
+        state.commit(current, guard, resampling=True)
+        self.now.advance(policy.EXIT_TTL)
+        with self.assertRaises(Refused) as exc:
+            self.make(False)
+        self.assertNotIsInstance(exc.exception, Rechecking)
+        state.commit(*state.read())
+        self.assertNotIn("resampling", util.read_json(paths.STATE))
+
+    def test_desktop_rechecks_signature_and_exit_on_reissue(self):
+        with self.as_user() as run, mock.patch.object(launcher, "time") as clock, \
+                mock.patch.object(tunnel, "check_exit", side_effect=[Rechecking("wait"), None]) as trace:
+            clock.monotonic.return_value = 10
+            self.assertEqual(launcher.launch("desktop", []), 0)
+            clock.sleep.assert_called_once()
+            self.assertEqual(trace.call_count, 2)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list],
+                             ["/usr/bin/codesign", "/usr/bin/codesign", "/usr/bin/open"])
+
+    def test_wait_stops_on_refusal_or_timeout_before_any_launch(self):
+        for reason in (Refused("lock"), Rechecking("pending")):
+            with self.as_user() as run, mock.patch.object(launcher, "time") as clock:
+                launcher.Gate.side_effect = [Rechecking("wait"), reason]
+                clock.monotonic.side_effect = [10, 10, 14]
+                with self.assertRaises(Refused) as exc:
+                    launcher.launch("desktop", [])
+                self.assertIs(exc.exception, reason)
+                clock.sleep.assert_called_once()
+                run.assert_not_called()
 
     def test_expiry_clock_reversal_and_resume(self):
         self.now.advance(policy.EXIT_TTL)

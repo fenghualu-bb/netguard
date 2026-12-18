@@ -108,7 +108,7 @@ class Service:
             guard["last_verified"] = 0
             if guard["lockdown"]:
                 guard["manual_required"] = True
-        snapshots.commit(state, guard)
+        snapshots.commit(state, guard, resampling=not self._fast_finding and domains.confirmed(state["direct_check"]))
         return True
 
     def direct_housekeeping(self, state, obs):
@@ -571,7 +571,7 @@ class Service:
                 policy.invalidate_path(guard)
                 if self._direct.pending:
                     self._direct.paused = True
-                snapshots.commit(state, guard)
+                snapshots.commit(state, guard, resampling=not self._fast_finding and not self._config_error)
                 self._path_changed = False
             self._consume_direct(state, guard)
             urgent = [self._fast_finding] if self._fast_finding else []
