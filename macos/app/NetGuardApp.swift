@@ -1086,9 +1086,9 @@ enum Tone {
 
     var color: Color {
         switch self {
-        case .ok: return adaptive(0x117754, 0x54D6AD)
-        case .warn: return adaptive(0xA95B06, 0xFFB761)
-        case .bad: return adaptive(0xBE3737, 0xFF7177)
+        case .ok: return adaptive(0x0F7A4F, 0x54D6AD)
+        case .warn: return adaptive(0xB45309, 0xFFB761)
+        case .bad: return adaptive(0xC0352B, 0xFF7177)
         case .neutral: return .secondary
         }
     }
@@ -1175,20 +1175,23 @@ func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
     })
 }
 
-let processAccent = adaptive(0xBD501E, 0xFF9866)
+// Light first: warm paper behind white sheets, ink for the one primary action, maple for Claude.
+let processAccent = adaptive(0xC2410C, 0xFF9866)
 let panelFill = adaptive(0xFFFFFF, 0x1C1E23)     // cards
-let pageFill = adaptive(0xF5F5F7, 0x101115)      // behind the cards
-let sidebarFill = adaptive(0xFCFCFD, 0x16171B)
-let inkFill = adaptive(0x1A1A1A, 0xF4F4F5)       // the site's black buttons
+let pageFill = adaptive(0xF4F2EE, 0x101115)      // behind the cards
+let sidebarFill = adaptive(0xFAF9F6, 0x16171B)
+let inkFill = adaptive(0x17181B, 0xF4F4F5)       // the site's black buttons
 let inkText = adaptive(0xFFFFFF, 0x111113)
-let hairline = adaptive(0xE4E5E9, 0x303239)
+let hairline = adaptive(0xEAE6DF, 0x303239)
 let panelStroke = hairline
+let quietText = adaptive(0x6B6F78, 0x9A9FAA)     // labels; 4.9:1 on white and on paper
+let okWash = adaptive(0xF0F8F3, 0x15241D)        // the protected card's paper
 
 // MARK: Design system
 // One card style, one brand gradient and one icon badge, shared by every page.
 
 enum NGStyle {
-    static let radius: CGFloat = 15
+    static let radius: CGFloat = 14
     // 枫叶AI: maple, orange, amber and the trunk.
     static let maple = Color(red: 226 / 255, green: 69 / 255, blue: 47 / 255)
     static let orange = Color(red: 240 / 255, green: 138 / 255, blue: 46 / 255)
@@ -1243,9 +1246,10 @@ struct InkButtonStyle: ButtonStyle {
         configuration.label
             .font(.callout.weight(.semibold))
             .foregroundStyle(inkText)
-            .padding(.horizontal, 14).padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 8).fill(inkFill))
-            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
+            .padding(.horizontal, 15).padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(inkFill))
+            .shadow(color: .black.opacity(configuration.isPressed ? 0 : 0.12), radius: 2, y: 1)
+            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.4)
     }
 }
 
@@ -1256,8 +1260,9 @@ struct PillButtonStyle: ButtonStyle {
         configuration.label
             .font(.callout.weight(.medium))
             .padding(.horizontal, 13).padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 8).fill(configuration.isPressed ? hairline : panelFill))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(hairline, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(configuration.isPressed ? hairline : panelFill))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
+            .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
             .opacity(enabled ? 1 : 0.4)
     }
 }
@@ -1272,8 +1277,9 @@ struct CardStyle: ViewModifier {
             .background(shape.fill(panelFill))
             .background(shape.fill(tint?.opacity(scheme == .dark ? 0.16 : 0.08) ?? .clear).allowsHitTesting(false), alignment: .center)
             .overlay(shape.fill(tint?.opacity(scheme == .dark ? 0.10 : 0.06) ?? .clear).allowsHitTesting(false))
-            .overlay(shape.strokeBorder(tint?.opacity(0.35) ?? hairline, lineWidth: 1))
-            .shadow(color: .black.opacity(scheme == .dark ? 0 : 0.04), radius: 8, x: 0, y: 4)
+            .overlay(shape.strokeBorder(tint?.opacity(0.35) ?? (scheme == .dark ? hairline : Color.black.opacity(0.06)), lineWidth: 1))
+            .shadow(color: .black.opacity(scheme == .dark ? 0 : 0.035), radius: 1, x: 0, y: 1)
+            .shadow(color: Color(red: 0.24, green: 0.16, blue: 0.08).opacity(scheme == .dark ? 0 : 0.05), radius: 12, x: 0, y: 6)
     }
 }
 
@@ -1293,7 +1299,7 @@ struct IconBadge: View {
             .font(.system(size: size * 0.46, weight: .semibold))
             .foregroundStyle(color)
             .frame(width: size, height: size)
-            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
+            .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
             .accessibilityHidden(true)
     }
 }
@@ -1332,7 +1338,48 @@ struct Chip: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(tone.color)
             .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(Capsule().fill(tone.color.opacity(0.13)))
+            .background(Capsule().fill(tone.color.opacity(0.10)))
+            .overlay(Capsule().strokeBorder(tone.color.opacity(0.18)))
+    }
+}
+
+/// The small spaced label above a card's content: "CLAUDE 进程", "网络保护".
+struct Kicker: View {
+    let text: String
+    var color: Color = quietText
+    init(_ text: String, color: Color = quietText) { self.text = text; self.color = color }
+    var body: some View {
+        Text(text.uppercased()).font(.system(size: 11, weight: .semibold)).kerning(0.8)
+            .foregroundStyle(color).lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// How the sample splits between desktop, Claude Code and the updater, as one segmented bar.
+struct ScopeBar: View {
+    let sample: ProcessSample
+    var height: CGFloat = 8
+    var body: some View {
+        let scopes = Array(ProcessScope.allCases.dropFirst())
+        let counts = scopes.map { sample.matching($0).count }
+        let total = counts.reduce(0, +)
+        GeometryReader { geo in
+            HStack(spacing: total > 0 ? 3 : 0) {
+                if total == 0 {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                } else {
+                    ForEach(Array(scopes.enumerated()), id: \.offset) { index, scope in
+                        if counts[index] > 0 {
+                            Capsule().fill(scope.tint)
+                                .frame(width: max(height, (geo.size.width - CGFloat(counts.filter { $0 > 0 }.count - 1) * 3)
+                                                  * CGFloat(counts[index]) / CGFloat(total)))
+                        }
+                    }
+                }
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
     }
 }
 
@@ -1366,7 +1413,7 @@ struct Line: View {
     var ok: Bool? = nil
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(label).foregroundStyle(.secondary).frame(width: 92, alignment: .leading)
+            Text(label).foregroundStyle(quietText).frame(width: 92, alignment: .leading)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if let ok = ok {
                     Image(systemName: tone(ok).symbol).foregroundStyle(tone(ok).color).font(.callout)
@@ -1462,30 +1509,41 @@ struct ProcessCard: View {
     let sample: ProcessSample
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 9) {
-                Text("Claude 进程").font(.system(size: 16, weight: .semibold))
+                Kicker("Claude 进程")
                 Spacer(minLength: 0)
                 Button { model.showProcesses() } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Text("进程明细")
-                        Image(systemName: "chevron.right").font(.caption.bold())
+                        Image(systemName: "chevron.right").font(.caption2.bold())
                     }
-                    .font(.callout.weight(.medium)).foregroundStyle(processAccent)
+                    .font(.caption.weight(.semibold)).foregroundStyle(processAccent)
                 }.buttonStyle(.plain)
             }
-            HStack(spacing: 14) {
-                Button { model.showProcesses() } label: {
-                    ProcessDial(sample: sample).contentShape(Circle())
-                }
-                .buttonStyle(.plain).help("查看全部进程")
-                .accessibilityLabel("Claude 相关进程 \(sample.countText)，查看全部")
-                VStack(spacing: 5) {
-                    Text(sample.desktopLabel).font(.system(size: 14, weight: .semibold))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ForEach(ProcessScope.allCases.dropFirst(), id: \.self) { scope in
-                        category(scope)
+            Button { model.showProcesses() } label: {
+                HStack(alignment: .lastTextBaseline, spacing: 14) {
+                    Text(sample.countText)
+                        .font(.system(size: 64, weight: .bold)).kerning(-2.5).monospacedDigit()
+                        .foregroundStyle(sample.count == nil ? Color.secondary : processAccent)
+                        .lineLimit(1).minimumScaleFactor(0.45)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(sample.desktopLabel).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                        Text(sample.count == nil ? "进程数待确认" : (sample.isStale ? "上次 \(sample.stamp)" : "采样 \(sample.stamp)"))
+                            .font(.system(.caption, design: .monospaced)).foregroundStyle(quietText)
+                            .help("后台定期写入进程快照，采样和显示之间可能有延迟。")
                     }
+                    .padding(.bottom, 6)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("查看全部进程")
+            .accessibilityLabel("Claude 相关进程 \(sample.countText)，查看全部")
+            ScopeBar(sample: sample)
+            HStack(spacing: 6) {
+                ForEach(ProcessScope.allCases.dropFirst(), id: \.self) { scope in
+                    category(scope)
                 }
             }
             Rectangle().fill(hairline).frame(height: 1)
@@ -1503,16 +1561,11 @@ struct ProcessCard: View {
                     .buttonStyle(.plain).help("前往维护设置查看退出后清理")
                 }
                 Spacer(minLength: 0)
-                Text(sample.isStale ? "上次 \(sample.stamp)" : "采样 \(sample.stamp)").monospacedDigit()
-                    .help("后台定期写入进程快照，采样和显示之间可能有延迟。")
             }
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(quietText)
         }
-        .padding(.horizontal, 18).padding(.vertical, 16)
-        .frame(maxWidth: .infinity)
-        .background(RadialGradient(colors: [processAccent.opacity(0.11), .clear],
-                                   center: UnitPoint(x: 0.18, y: 0.5), startRadius: 0, endRadius: 195)
-            .clipShape(RoundedRectangle(cornerRadius: NGStyle.radius, style: .continuous)))
+        .padding(.horizontal, 20).padding(.vertical, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .card()
     }
 
@@ -1520,15 +1573,17 @@ struct ProcessCard: View {
         let amount = sample.matching(scope).count
         let count = sample.count == nil || (sample.isPartial && amount == 0) ? "—" : (sample.isPartial ? "≥\(amount)" : String(amount))
         return Button { model.showProcesses(scope) } label: {
-            HStack(spacing: 8) {
-                Image(systemName: scope.icon).font(.callout.weight(.semibold))
-                    .frame(width: 16).foregroundStyle(scope.tint)
-                Text(scope.rawValue).font(.callout).lineLimit(1).minimumScaleFactor(0.85)
-                Spacer(minLength: 0)
-                Text(count).font(.system(size: 14, weight: .semibold, design: .rounded)).monospacedDigit()
-                Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle().fill(scope.tint).frame(width: 7, height: 7)
+                    Text(scope.rawValue).font(.caption).foregroundStyle(quietText).lineLimit(1).minimumScaleFactor(0.8)
+                }
+                Text(count).font(.system(size: 19, weight: .semibold)).monospacedDigit()
             }
-            .frame(minHeight: 24).contentShape(Rectangle())
+            .padding(.horizontal, 9).padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.035)))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain).help("查看\(scope.rawValue)相关进程")
     }
@@ -1545,40 +1600,39 @@ func cleanupSummary(_ policy: String?) -> String {
 
 struct ProtectionCard: View {
     @ObservedObject var model: Model
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let color = model.displayColor
         let g = model.status?.guardInfo
         let shape = RoundedRectangle(cornerRadius: NGStyle.radius, style: .continuous)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("网络保护").font(.system(size: 16, weight: .semibold))
+                Kicker("网络保护")
                 Spacer()
                 if model.overall != .stale {
                     Text(g?.enabled == true ? "自动防护开启" : (g?.enabled == false ? "自动防护关闭" : "防护待确认"))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(quietText)
                 }
             }
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 9) {
                     Image(systemName: model.lockCause != nil ? "lock.shield.fill" : model.overall.symbol)
-                        .font(.system(size: 27, weight: .medium)).foregroundStyle(color)
-                        .frame(width: 48, height: 48).background(Circle().fill(color.opacity(0.12)))
-                        .overlay(Circle().strokeBorder(color.opacity(0.24)))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(model.badge).font(.system(size: 21, weight: .bold)).foregroundStyle(color)
-                        Text(model.summaryTitle).font(.callout).lineLimit(2).help(model.summaryTitle)
-                    }
+                        .font(.system(size: 26, weight: .semibold)).foregroundStyle(color)
+                    Text(model.badge).font(.system(size: 32, weight: .bold)).kerning(-0.6).foregroundStyle(color)
+                        .lineLimit(1).minimumScaleFactor(0.6)
                 }
-                if model.overall == .stale {
-                    Text(model.headline).font(.callout).foregroundStyle(.secondary)
-                        .lineLimit(3).help(model.headline)
-                } else {
-                    exitBlock
-                }
+                Text(model.summaryTitle).font(.callout).foregroundStyle(Color.primary.opacity(0.8))
+                    .lineLimit(2).help(model.summaryTitle)
             }
-            .frame(minHeight: 130, maxHeight: .infinity, alignment: .leading)
-            Rectangle().fill(color.opacity(0.2)).frame(height: 1)
+            Spacer(minLength: 0)
+            if model.overall == .stale {
+                Text(model.headline).font(.callout).foregroundStyle(quietText)
+                    .lineLimit(3).help(model.headline)
+            } else {
+                exitBlock
+            }
+            Rectangle().fill(color.opacity(0.18)).frame(height: 1)
             HStack(spacing: 5) {
                 Button { model.page = .records } label: {
                     HStack(spacing: 5) {
@@ -1588,30 +1642,32 @@ struct ProtectionCard: View {
                     }
                 }.buttonStyle(.plain)
                 Spacer(minLength: 0)
-                Text("检查 \(fmtTime(g?.last_check).suffix(8))").monospacedDigit()
+                Text("检查 \(fmtTime(g?.last_check).suffix(8))").font(.system(.caption, design: .monospaced))
             }
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(quietText)
         }
-        .padding(.horizontal, 18).padding(.vertical, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20).padding(.vertical, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .frame(minHeight: 218)
         .background {
-            ZStack(alignment: .trailing) {
+            ZStack(alignment: .topTrailing) {
                 panelFill
-                LinearGradient(colors: [color.opacity(0.10), color.opacity(0.025)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                MapleLeaf().fill(color.opacity(0.065)).frame(width: 119, height: 119)
-                    .rotationEffect(.degrees(-18)).offset(x: 24, y: -14)
+                LinearGradient(colors: [color.opacity(scheme == .dark ? 0.14 : 0.09), color.opacity(0)],
+                               startPoint: .top, endPoint: .bottom)
+                MapleLeaf().fill(color.opacity(scheme == .dark ? 0.08 : 0.06)).frame(width: 128, height: 128)
+                    .rotationEffect(.degrees(-18)).offset(x: 30, y: -22)
             }
             .clipShape(shape)
         }
         .overlay(shape.strokeBorder(color.opacity(0.22)))
+        .shadow(color: color.opacity(scheme == .dark ? 0 : 0.08), radius: 12, y: 6)
     }
 
     private var exitBlock: some View {
         let o = model.status?.observations
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text(model.overall == .ok ? "Claude 出口" : "最近检测出口").foregroundStyle(.secondary)
+                Text(model.overall == .ok ? "Claude 出口" : "最近检测出口").foregroundStyle(quietText)
                 if o?.proxy_down_direct != true {
                     let verdict = model.exitVerdict
                     Text(verdict.text).foregroundStyle(verdict.tone.color)
@@ -1621,7 +1677,7 @@ struct ProtectionCard: View {
                 Text("代理已断开").font(.headline)
             } else if let ip = o?.claude_egress {
                 HStack(spacing: 8) {
-                    Text(ip).font(.system(size: 17, weight: .semibold, design: .monospaced))
+                    Text(ip).font(.system(size: 18, weight: .semibold, design: .monospaced))
                         .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(ip)
                     Button { copyText(ip) } label: { Image(systemName: "doc.on.doc") }
                         .buttonStyle(.borderless).foregroundStyle(.secondary)
@@ -1698,51 +1754,38 @@ struct ChainNode {
     let tone: Tone
 }
 
-/// The protection chain as connected nodes; the broken link changes colour.
+/// The protection chain as a row of segments; a link that is not fine changes colour and breaks into dashes.
 struct ChainView: View {
     let nodes: [ChainNode]
-    private let dot: CGFloat = 38
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            ForEach(Array(nodes.enumerated()), id: \.offset) { index, node in
-                VStack(spacing: 7) {
-                    ZStack {
-                        Circle().fill(node.tone.color.opacity(0.13))
-                        Circle().strokeBorder(node.tone.color.opacity(0.5), lineWidth: 1.5)
-                        Image(systemName: node.symbol)
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(node.tone.color)
-                    }
-                    .frame(width: dot, height: dot)
-                    .overlay(alignment: .bottomTrailing) {
-                        Image(systemName: node.tone.symbol)
-                            .font(.system(size: 14, weight: .bold))
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(.white, node.tone.color)
-                            .background(Circle().fill(panelFill).padding(-2))
-                            .offset(x: 3, y: 3)
-                    }
-                    Text(node.title).font(.callout.weight(.semibold)).lineLimit(1)
-                    Text(node.detail).font(.caption).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 4)
-                .overlay(alignment: .topLeading) {
-                    if index < nodes.count - 1 {
-                        let ok = node.tone == .ok && nodes[index + 1].tone == .ok
-                        GeometryReader { geo in
-                            Path { path in
-                                path.move(to: CGPoint(x: geo.size.width / 2 + dot / 2 + 6, y: dot / 2))
-                                path.addLine(to: CGPoint(x: geo.size.width * 1.5 - dot / 2 - 6, y: dot / 2))
-                            }
-                            .stroke(ok ? Tone.ok.color.opacity(0.5) : Color.secondary.opacity(0.35),
-                                    style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: ok ? [] : [4, 4]))
+        HStack(alignment: .top, spacing: 8) {
+            ForEach(Array(nodes.enumerated()), id: \.offset) { _, node in
+                let color = node.tone == .neutral ? Color.secondary.opacity(0.5) : node.tone.color
+                VStack(alignment: .leading, spacing: 7) {
+                    Group {
+                        if node.tone == .ok {
+                            Capsule().fill(color)
+                        } else {
+                            Capsule().strokeBorder(color, style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
+                                .background(Capsule().fill(color.opacity(0.18)))
                         }
                     }
+                    .frame(height: 5)
+                    HStack(spacing: 5) {
+                        Image(systemName: node.symbol).font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(node.tone == .ok ? quietText : color)
+                        Text(node.title).font(.callout.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        if node.tone != .ok && node.tone != .neutral {
+                            Image(systemName: node.tone.symbol).font(.caption2).foregroundStyle(color)
+                        }
+                        Text(node.detail).font(.caption).foregroundStyle(node.tone == .ok ? quietText : color)
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
             }
         }
@@ -1763,24 +1806,24 @@ struct DetailSection<Content: View>: View {
                 withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                    IconBadge(symbol: icon, size: 26)
-                    Text(title).font(.headline)
+                    IconBadge(symbol: icon, color: quietText, size: 26)
+                    Text(title).font(.system(size: 14, weight: .semibold))
                     Spacer(minLength: 12)
                     if summaryTone != .neutral {
                         Image(systemName: summaryTone.symbol).foregroundStyle(summaryTone.color).font(.callout)
                     }
-                    Text(summary).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Text(summary).font(.callout).foregroundStyle(quietText).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(quietText)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.horizontal, 14).padding(.vertical, 10)
+            .padding(.horizontal, 16).padding(.vertical, 11)
             if expanded {
-                Divider().padding(.horizontal, 14)
-                VStack(alignment: .leading, spacing: 7) { content }
-                    .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14)
+                Rectangle().fill(hairline).frame(height: 1).padding(.horizontal, 16)
+                VStack(alignment: .leading, spacing: 8) { content }
+                    .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 16)
             }
         }
         .card()
@@ -1902,7 +1945,7 @@ struct ProcessPreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("进程速览").font(.headline)
+                Kicker("进程速览")
                 Spacer()
                 Button { model.showProcesses() } label: {
                     HStack(spacing: 5) {
@@ -2018,10 +2061,9 @@ struct QuickHistory: View {
         let lastDay = checks.last.map { !Calendar.current.isDateInToday(Date(timeIntervalSince1970: $0.at)) } ?? false
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "waveform.path.ecg").foregroundStyle(.secondary)
-                Text("出口快检").font(.headline)
+                Kicker("出口快检")
                 Text(lastDay ? "\(fmtTime(checks.last?.at).prefix(5)) · \(checks.count) 轮" : "最近 \(checks.count) 轮")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(quietText)
                 Spacer(minLength: 0)
                 if confirmed > 0 {
                     Text("\(confirmed) 次波动后确认").font(.caption.weight(.semibold))
@@ -2041,7 +2083,7 @@ struct QuickHistory: View {
                             }
                             .padding(3)
                             .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38, alignment: .bottom)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(check.color.opacity(0.08)))
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(check.color.opacity(0.07)))
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(current?.at == check.at ? check.color : .clear))
                             .contentShape(Rectangle())
                         }
@@ -2068,7 +2110,7 @@ struct QuickHistory: View {
                 }
             }
         }
-        .padding(16).card()
+        .padding(.horizontal, 20).padding(.vertical, 16).card()
         .help("选择一轮查看结果。柱高表示这一轮的用时，蓝色表示有请求未成功，另一条请求确认了出口。")
     }
 }
@@ -2130,7 +2172,7 @@ struct OverviewView: View {
         let attention = attentionItems(s)
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 14) {
                         ProcessCard(model: model, sample: sample).frame(minWidth: 345)
@@ -2181,9 +2223,9 @@ struct OverviewView: View {
                     }
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("防护链路").font(.headline)
+                            Kicker("防护链路")
                             Spacer()
-                            Text("累计触发 \(plain(g?.triggers)) 次").font(.caption).foregroundStyle(.secondary)
+                            Text("累计触发 \(plain(g?.triggers)) 次").font(.caption).foregroundStyle(quietText)
                         }
                         let nodes = chainNodes(s, overall: model.overall)
                         ViewThatFits(in: .horizontal) {
@@ -2201,10 +2243,10 @@ struct OverviewView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 18).padding(.vertical, 14)
+                    .padding(.horizontal, 20).padding(.vertical, 16)
                     .card()
 
-                    Text("运行详情").font(.headline).padding(.top, 4)
+                    Kicker("运行详情").padding(.top, 6).padding(.leading, 4)
                     DetailSection(icon: "arrow.left.arrow.right", title: "\(proxyName) 连接",
                                   summary: proxyOff ? "代理已断开" : modeName(o?.flclash?.mode),
                                   summaryTone: proxyOff ? .warn : (proxyOK ? .ok : .bad), expanded: $openExit) {
@@ -2862,12 +2904,12 @@ struct WorkbenchView: View {
             HStack(spacing: 10) {
                 BrandMark(size: 36)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("NetGuard").font(.system(size: 17, weight: .bold))
+                    Text("NetGuard").font(.system(size: 16, weight: .bold)).kerning(-0.2)
                     Text("枫叶AI · 出口守护")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(quietText)
                 }
             }
-            .padding(.horizontal, 8).padding(.bottom, 18)
+            .padding(.horizontal, 8).padding(.bottom, 20)
 
             ForEach(Array(WorkbenchPage.allCases.enumerated()), id: \.element) { index, page in
                 let selected = model.page == page
@@ -2880,24 +2922,29 @@ struct WorkbenchView: View {
                         Spacer(minLength: 0)
                         if page == .processes {
                             Text(model.sample.countText)
-                                .font(.system(size: 12, weight: .bold, design: .rounded)).monospacedDigit()
+                                .font(.system(size: 12, weight: .bold)).monospacedDigit()
                                 .padding(.horizontal, 7).frame(minWidth: 24, minHeight: 20)
-                                .foregroundStyle(processAccent).background(processAccent.opacity(0.14), in: Capsule())
+                                .foregroundStyle(selected ? inkText : processAccent)
+                                .background((selected ? inkText.opacity(0.16) : processAccent.opacity(0.12)), in: Capsule())
                                 .help(model.sample.desktopLabel)
                         } else if page == .whitelist, let count = model.status?.whitelist?.count {
-                            Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("\(count)").font(.caption.monospacedDigit())
+                                .foregroundStyle(selected ? inkText.opacity(0.75) : quietText)
                                 .frame(minWidth: 24)
                         } else if page == .records, model.status?.guardInfo?.lockdown == true {
                             Circle().fill(Color.red).frame(width: 7, height: 7)
                         }
                     }
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                    .padding(.horizontal, 12).frame(height: 37)
+                    .padding(.horizontal, 11).frame(height: 34)
                     .background {
-                        if selected { RoundedRectangle(cornerRadius: 9).fill(processAccent.opacity(0.12)) }
+                        if selected {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(inkFill)
+                                .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                        }
                     }
                     .contentShape(Rectangle())
-                    .foregroundStyle(selected ? processAccent : Color.primary)
+                    .foregroundStyle(selected ? inkText : Color.primary.opacity(0.82))
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
@@ -2911,9 +2958,10 @@ struct WorkbenchView: View {
                     Image(systemName: "pip.enter").frame(width: 18)
                     Text("置顶监视窗")
                     Spacer(minLength: 0)
-                    Text("⇧⌘P").font(.caption).foregroundStyle(.secondary)
+                    Text("⇧⌘P").font(.caption).foregroundStyle(quietText)
                 }
-                .padding(.horizontal, 12).frame(height: 32).contentShape(Rectangle())
+                .font(.system(size: 13)).foregroundStyle(Color.primary.opacity(0.75))
+                .padding(.horizontal, 11).frame(height: 32).contentShape(Rectangle())
             }
             .buttonStyle(.plain).keyboardShortcut("p", modifiers: [.command, .shift])
             .help("在其他窗口上方显示进程数和保护状态")
@@ -2921,20 +2969,20 @@ struct WorkbenchView: View {
                 .buttonStyle(.plain).help(model.summaryTitle)
             HStack(spacing: 6) {
                 LeafTrio(size: 11)
-                Text("枫叶AI 出品").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                Text("枫叶AI 出品").font(.caption2.weight(.medium)).foregroundStyle(quietText)
                 Spacer(minLength: 0)
                 appearanceMenu
             }
             .padding(.horizontal, 10).padding(.top, 6)
             if let status = model.status {
-                Text(status.versionLabel).font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary).padding(.leading, 10)
+                Text(status.versionLabel).font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(quietText).padding(.leading, 10)
                     .fixedSize(horizontal: false, vertical: true)
                     .help("后台版本 " + status.versionLabel)
             }
         }
         .padding(.horizontal, 10).padding(.top, 40).padding(.bottom, 14)
-        .frame(width: 188)
+        .frame(width: 192)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(sidebarFill)
     }
@@ -2965,15 +3013,17 @@ struct WorkbenchView: View {
     private var statusPill: some View {
         let color = model.displayColor
         return HStack(spacing: 8) {
-            Circle().fill(color).frame(width: 8, height: 8)
-                .shadow(color: color.opacity(0.7), radius: 3)
-            Text(model.badge).font(.caption.weight(.semibold))
+            ZStack {
+                Circle().fill(color.opacity(0.22)).frame(width: 14, height: 14)
+                Circle().fill(color).frame(width: 7, height: 7)
+            }
+            Text(model.badge).font(.caption.weight(.semibold)).foregroundStyle(color)
             Spacer(minLength: 0)
             Image(systemName: model.overall.symbol).font(.caption).foregroundStyle(color)
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 9).fill(color.opacity(0.085)))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(color.opacity(0.2)))
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(panelFill))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(color.opacity(0.22)))
         .accessibilityElement(children: .combine)
     }
 
@@ -2990,17 +3040,15 @@ struct WorkbenchView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 24).padding(.top, 34).padding(.bottom, 12)
+        .padding(.horizontal, 24).padding(.top, 30).padding(.bottom, 14)
     }
 
     private var pageTitle: some View {
         VStack(alignment: .leading, spacing: 3) {
+            Kicker(model.page.subtitle)
             Text(model.page.rawValue)
-                .font(.system(size: 23, weight: .bold))
+                .font(.system(size: 27, weight: .bold)).kerning(-0.5)
                 .accessibilityAddTraits(.isHeader)
-            if model.page != .overview {
-                Text(model.page.subtitle).font(.callout).foregroundStyle(.secondary)
-            }
         }
         .fixedSize()
     }
@@ -3054,38 +3102,42 @@ struct MenuHeader: View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {
-                Text("Claude 进程").font(.headline)
+                Kicker("Claude 进程")
                 Spacer()
                 Label(model.badge, systemImage: model.overall.symbol)
-                    .font(.callout.weight(.semibold)).foregroundStyle(model.displayColor)
+                    .font(.caption.weight(.semibold)).foregroundStyle(model.displayColor)
             }
-            HStack(spacing: 13) {
-                Text(sample.countText).font(.system(size: 36, weight: .semibold, design: .rounded))
+            HStack(alignment: .lastTextBaseline, spacing: 12) {
+                Text(sample.countText).font(.system(size: 44, weight: .bold)).kerning(-1.5)
                     .monospacedDigit().foregroundStyle(sample.count == nil ? Color.secondary : processAccent)
-                    .lineLimit(1).minimumScaleFactor(0.55).frame(minWidth: 32)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(sample.desktopLabel).font(.system(size: 13, weight: .medium))
-                    Text(sample.count == nil ? "进程数待确认" : "采样于 \(sample.stamp)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.55).frame(minWidth: 32, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sample.desktopLabel).font(.system(size: 13, weight: .semibold))
+                    Text(sample.count == nil ? "进程数待确认" : "采样 \(sample.stamp)")
+                        .font(.system(.caption, design: .monospaced)).foregroundStyle(quietText)
                 }
+                .padding(.bottom, 4)
                 Spacer(minLength: 0)
-                BrandMark(size: 26)
-            }.frame(height: 44)
+                BrandMark(size: 24)
+            }.frame(height: 48)
             Group {
                 if sample.count == nil || sample.isPartial || sample.cleaning > 0 {
                     Text(sample.caption).foregroundStyle(.secondary)
                 } else {
-                    HStack(spacing: 0) {
-                        ForEach(ProcessScope.allCases.dropFirst(), id: \.self) { scope in
-                            if scope != .desktop { Spacer(minLength: 2) }
-                            Circle().fill(scope.tint).frame(width: 6, height: 6)
-                            Text(scope.rawValue).padding(.leading, 5)
-                            Text("\(sample.matching(scope).count)").monospacedDigit().fontWeight(.semibold)
-                                .padding(.leading, 4)
+                    VStack(spacing: 5) {
+                        ScopeBar(sample: sample, height: 5)
+                        HStack(spacing: 0) {
+                            ForEach(ProcessScope.allCases.dropFirst(), id: \.self) { scope in
+                                if scope != .desktop { Spacer(minLength: 2) }
+                                Circle().fill(scope.tint).frame(width: 6, height: 6)
+                                Text(scope.rawValue).foregroundStyle(quietText).padding(.leading, 5)
+                                Text("\(sample.matching(scope).count)").monospacedDigit().fontWeight(.semibold)
+                                    .padding(.leading, 4)
+                            }
                         }
                     }
                 }
-            }.font(.caption).frame(height: 18)
+            }.font(.caption).frame(height: 30)
             Rectangle().fill(hairline).frame(height: 1)
             VStack(alignment: .leading, spacing: 5) {
                 Text(model.summaryTitle).font(.callout.weight(.semibold)).lineLimit(1)
@@ -3096,10 +3148,11 @@ struct MenuHeader: View {
                 Text("等待最新保护检查").font(.caption).foregroundStyle(.secondary).frame(height: 28)
             }
         }
-        .padding(14)
+        .padding(15)
         .frame(width: 308, alignment: .leading)
         .background(shape.fill(panelFill))
-        .overlay(shape.strokeBorder(hairline))
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.07)))
+        .shadow(color: .black.opacity(0.05), radius: 3, y: 1)
         .padding(.horizontal, 9).padding(.vertical, 4)
     }
 
@@ -3134,14 +3187,14 @@ struct MenuHeader: View {
                     Capsule().fill(n.tone.color).frame(height: 5).help(n.title + "：" + n.detail)
                 }
             }
-            Text(chainSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(chainSummary)
+            Text(chainSummary).font(.caption2).foregroundStyle(quietText).lineLimit(1).help(chainSummary)
         }
     }
 
     private func exitLine(_ title: String, _ ip: String?, _ ok: Bool?, _ why: String?) -> some View {
         let t: Tone = ip == nil ? .warn : tone(ok)
         return HStack(spacing: 6) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption).foregroundStyle(quietText)
             Spacer(minLength: 6)
             Text(ip ?? (why ?? "未取得")).font(.system(.caption, design: ip == nil ? .default : .monospaced).weight(.semibold))
                 .lineLimit(1)
@@ -3173,8 +3226,8 @@ struct MiniMonitor: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 HStack(spacing: 7) {
-                    BrandMark(size: 18)
-                    Text("Claude 进程").font(.system(size: 13, weight: .semibold))
+                    BrandMark(size: 16)
+                    Kicker("Claude 进程")
                     Spacer()
                 }
                 .frame(height: 30)
@@ -3190,17 +3243,17 @@ struct MiniMonitor: View {
             Button(action: showProcesses) {
                 HStack(spacing: 14) {
                     Text(sample.countText)
-                        .font(.system(size: 44, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .font(.system(size: 48, weight: .bold)).kerning(-1.5).monospacedDigit()
                         .foregroundStyle(sample.count == nil ? Color.secondary : processAccent)
-                        .lineLimit(1).minimumScaleFactor(0.45).frame(minWidth: 48)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(sample.desktopLabel).font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.45).frame(minWidth: 40, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(sample.desktopLabel).font(.system(size: 14, weight: .semibold))
                         Text(sample.cleaning > 0 ? "正在清理 \(sample.cleaning) 个进程" : "查看进程明细")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(quietText)
                     }
                     .fixedSize()
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.right").font(.callout.bold()).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(quietText)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -3210,18 +3263,18 @@ struct MiniMonitor: View {
             Rectangle().fill(hairline).frame(height: 1)
             HStack(spacing: 6) {
                 Label(model.badge, systemImage: model.overall.symbol)
-                    .font(.callout.weight(.semibold)).foregroundStyle(model.displayColor)
+                    .font(.caption.weight(.semibold)).foregroundStyle(model.displayColor)
                 Spacer()
                 Text(sample.isStale ? "上次采样" : "采样")
-                Text(sample.stamp).monospacedDigit()
+                Text(sample.stamp).font(.system(.caption, design: .monospaced))
             }
-            .font(.caption).foregroundStyle(.secondary).frame(height: 36)
+            .font(.caption).foregroundStyle(quietText).frame(height: 36)
             .accessibilityElement(children: .combine)
         }
         .padding(.horizontal, 15).padding(.top, 10)
         .frame(width: 300, height: 142)
         .background(panelFill, in: shape)
-        .overlay(shape.strokeBorder(hairline))
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.09)))
     }
 }
 
