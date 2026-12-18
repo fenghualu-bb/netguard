@@ -18,7 +18,7 @@ import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
-from . import direct as domains, policy, quick, reporting, state as snapshots
+from . import direct as domains, policy, quick, recheck, reporting, state as snapshots
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -62,12 +62,14 @@ class Service:
         self._claude_table = {"at": 0, "count": None}
         self._last_fast = 0
         self._fast_finding = None
+        self._timeout_recovery = None
         self._quick_history = []  # daemon-local display data only, never an authorization source
         self._path_changed = False
         self._resample = False
         self._watch_error = None
         self._config_error = None
         self._process_error = None
+        self._isolation_failures = 0
         self._cfg_stamp = self._config_stamp()
         self._direct = domains.Refresh()
         self._spawn = self._spawn_thread
@@ -226,11 +228,14 @@ class Service:
         try:
             killed = self._killer() if self._killer else self.engine.isolate_now()
         except Exception as exc:
+            self._isolation_failures += 1
             if not self._process_error:
                 util.log("进程隔离执行失败：%s" % exc, "enforcer")
             self._process_error = "进程隔离执行失败，等待重试"
             return 0
         failed = 0 if self._killer else self.engine.isolation_failures
+        if failed:
+            self._isolation_failures += 1
         self._process_error = "有 %d 个进程未能结束，等待重试" % failed if failed else None
         return killed
 
@@ -575,7 +580,16 @@ class Service:
         started = self.clock()
         with util.StateLock():
             self.reload_config()
-            state, guard = snapshots.read()
+            state, guard, issued = snapshots.read_with_grant()
+            retry = self._timeout_recovery
+            if retry and (not self._recheck_current(retry) or not retry.isolated(state, guard)
+                          or issued or not self.integrity(state)["complete"] or not self.token_live()):
+                self._timeout_recovery = None
+            candidate = (self._fast_finding or {}).get("timeout")
+            if candidate and (not self._recheck_current(candidate) or not candidate.within(self.clock(), 4)
+                              or self._direct.pending or not issued
+                              or issued != policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, self.clock())):
+                candidate = None
             self.handle_pending(state)
             if self._path_changed:
                 policy.invalidate_path(guard)
@@ -587,14 +601,29 @@ class Service:
             urgent = [self._fast_finding] if self._fast_finding else []
             self._check_direct(state, guard, urgent)
             if urgent and guard["enabled"] and not state["claude_block"]:
+                if len(urgent) != 1 or urgent[0]["key"] != "unverified":
+                    candidate = None
+                if candidate and self.direct_on(state):
+                    domains.invalidate(state)
+                    self._direct.paused = True
                 guard.update(last_check=int(self.clock()), last_findings=[x["text"] for x in urgent],
                              observations={}, last_verified=0)
-                self._lock(state, guard, urgent)
+                complete = self._lock(state, guard, urgent, check_base=bool(candidate))
                 self._fast_finding = None
+                if complete and candidate and candidate.isolated(state, guard):
+                    candidate.version = recheck.revision()
+                    bound = dict(identity=state.get("iso_identity"), tun=state.get("iso_tun"),
+                                 route=state.get("iso_tun"), tun_binding=state.get("iso_binding"),
+                                 policy_key=policy.config_key(self.cfg))
+                    if self._recheck_current(candidate) and candidate.same_path(bound):
+                        self._timeout_recovery = candidate
                 return guard
             self._fast_finding = None
             integ = self.ensure_rules(state) if state["killswitch"] else None
-            findings, obs = self.observe(state, integ)
+            if self._timeout_recovery:
+                findings, obs = self.observe(state, integ, require=True)
+            else:
+                findings, obs = self.observe(state, integ)
             self._watch_error = None
             guard["check_error"] = self._config_error
             # Do not wait for background DNS or extra I/O to act on a bad exit.
@@ -622,6 +651,14 @@ class Service:
                 self._lock(state, guard, findings)
                 return guard
             policy.record_sample(state, guard, self.cfg, obs, findings, started, self.clock())
+            # Never let settling, grace or a later good probe hide a new risk.
+            retry = self._timeout_recovery
+            if retry:
+                if (any(f["key"] != "unverified" for f in findings)
+                        or not retry.same_path(obs) or not retry.isolated(state, guard)):
+                    self._timeout_recovery = None
+                elif findings:
+                    retry.first = None
             findings = self.settle(findings)
             grace = self.grace_info()
             guard["grace_until"] = int(grace["until"]) if grace["active"] else 0
@@ -638,7 +675,10 @@ class Service:
                 if any(item["key"] in policy.MANUAL for item in findings):
                     guard["manual_required"] = True
                 if not guard["manual_required"] and not findings:
-                    if self.shutdown_artifact(guard):
+                    if self._timeout_recovery:
+                        if self._try_timeout_release(state, guard, obs):
+                            return guard
+                    elif self.shutdown_artifact(guard):
                         if self.try_boot_release(state, guard):
                             return guard
                     elif (self.proxy_down_artifact(state, guard) and obs.get("proxy_up")
@@ -648,6 +688,8 @@ class Service:
                                         key="proxy-back", every=5)
                             return guard
                 snapshots.commit(state, guard)
+                if self._timeout_recovery:
+                    self._timeout_recovery.version = recheck.revision()
                 return guard
             if grace["active"]:
                 deferred = [x for x in findings if events.RISK.get(x["key"], ("高",))[0] != "高"]
@@ -692,12 +734,21 @@ class Service:
             return
         snapshots.commit(state, guard, flow_grant=grant)
 
-    def _restrict(self, state, guard):
+    def _restrict(self, state, guard, *, check_base=False):
         # Commit the restrictive intent FIRST. Process enforcement must not wait
         # for DNS. A failed/crashed load leaves a repairable, invalid fingerprint.
+        before = dict(state) if check_base else None
         state.update(claude_block=True, rules_fp=None)
         snapshots.commit(state, guard)
         killed = self.kill_claude()
+        if before:
+            # Never let the isolation reload hide a broken baseline. A failed
+            # read cancels recovery only, it must not interrupt enforcement.
+            try:
+                if not self.integrity(before)["complete"] or not self.token_live():
+                    self._isolation_failures += 1
+            except Exception:
+                self._isolation_failures += 1
         try:
             self.refresh_rules(state)
             complete = (state["killswitch"] and self.integrity(state)["complete"] and self.token_live())
@@ -706,7 +757,8 @@ class Service:
             complete = False
         return killed, bool(complete)
 
-    def _lock(self, state, guard, findings):
+    def _lock(self, state, guard, findings, *, check_base=False):
+        self._timeout_recovery = None
         if self.direct_on(state) and any(f["key"] == "proxy_down" for f in findings):
             # The fast veto can arrive before the resolver has seen the outage.
             self._direct.paused = True
@@ -716,7 +768,7 @@ class Service:
         guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1,
                      reasons=[f["text"] for f in findings], reason_codes=sorted({f["key"] for f in findings}),
                      last_verified=0)
-        killed, complete = self._restrict(state, guard)
+        killed, complete = self._restrict(state, guard, check_base=check_base)
         result = "隔离规则已核对" if complete else "网络隔离未完整核验，保留进程限制"
         if self._process_error:
             result += "，" + self._process_error
@@ -725,9 +777,11 @@ class Service:
         util.log(summary, "watch")
         self.notify("NetGuard 已锁定 Claude", "；".join(guard["reasons"])[:180] + "。" + result,
                     key="trigger", every=60)
+        return complete and not self._process_error
 
     def _record_failure(self, exc):
         # Never publish a fresh success after an exception in a probe or tick.
+        self._timeout_recovery = None
         self._watch_error = "后台检查失败（%s），等待重新核验" % type(exc).__name__
         util.log(self._watch_error, "watch")
         item = events.finding("unverified", self._watch_error)
@@ -769,7 +823,34 @@ class Service:
         except UserError:
             return False
 
-    def _release_checked(self, state, guard, kind, message):
+    def _recheck_current(self, retry):
+        return (not self._path_changed and not self._config_error and not self._watch_error
+                and retry.failures == self._isolation_failures
+                and not self._process_error and self._cfg_stamp == self._config_stamp()
+                and retry.current(self._cfg_stamp, self.clock()))
+
+    def _try_timeout_release(self, state, guard, obs):
+        retry = self._timeout_recovery
+        # StateLock covers all writes since the revision check at tick entry,
+        # including the daemon's own fresh DNS proof and any table refresh.
+        retry.version = recheck.revision()
+        if not self._recheck_current(retry):
+            self._timeout_recovery = None
+            return False
+        if not retry.ready(state, obs, self.clock(), self._direct.pending):
+            return False
+        self._timeout_recovery = None  # one attempt only, even on a failed final check
+        try:
+            self._release_checked(state, guard, "auto", "超时后原出口连续两次匹配，完整核验通过，自动解除隔离",
+                                  retry=retry)
+        except UserError:
+            events.add("release_refused", "超时后最终核验未通过，保持隔离，请手动复核")
+            return False
+        self._resample = True
+        self.notify("NetGuard：已解除临时隔离", "原出口已恢复并通过完整核验。Claude 不会自动启动。")
+        return True
+
+    def _release_checked(self, state, guard, kind, message, *, retry=None):
         """Single gate for manual unlock, real-IP exit and automatic recovery.
         The on-disk state keeps enforcing isolation until verified commit.
         """
@@ -785,6 +866,9 @@ class Service:
             findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
         if not findings and not policy.verified(obs, self.clock()):
             findings.append(events.finding("unverified", "出口核验已过期，保持隔离"))
+        if retry and (not self._recheck_current(retry) or not retry.isolated(state, guard)
+                      or self._direct.pending or not retry.clean(state, obs, self.clock())):
+            findings.append(events.finding("unverified", "复核已失效或出口发生变化，保持隔离"))
         if not findings and (self._config_stamp() != self._cfg_stamp or self.inspector().identity() != obs["identity"]):
             findings.append(events.finding("core", "代理或设置发生变化，保持锁定"))
         if not findings and (state.get("iso_tun") != obs.get("tun") or
@@ -812,6 +896,7 @@ class Service:
             if (self.foreign_permits(direct=bool(target["direct"]), tunnel=obs["tun"])
                     or (self.probes.tun_interface(), self.probes.route_interface()) != (obs["tun"], obs["route"])
                     or self.inspector().confirm_path(obs)
+                    or (retry and not self._recheck_current(retry))
                     or not policy.verified(obs, self.clock()) or self._config_stamp() != self._cfg_stamp):
                 raise UserError("核验期间网络或设置发生变化，保持隔离")
             snapshots.commit(target, released)
@@ -871,6 +956,12 @@ class Service:
         details = dict(last_event=last[-1] if last else None, source=util.read_json(paths.SOURCE, None),
                        claude=self.claude_status(), update=self.update_summary(),
                        quick_checks=list(self._quick_history), interval=INTERVAL)
+        retry = self._timeout_recovery
+        if retry and not (error or issued) and retry.isolated(state, guard) and self._recheck_current(retry):
+            if integ.get("complete") and integ.get("token_live"):
+                details["timeout_recovery"] = int(retry.first is not None)
+            else:
+                self._timeout_recovery = None
         stamp = self._cfg_stamp if self._config_stamp() == self._cfg_stamp else None
         status = reporting.project(state, guard, issued, self.cfg, stamp, integ, self.clock(), details)
         util.write_json(paths.STATUS, status, mode=0o644)
@@ -921,7 +1012,11 @@ class Service:
                             and policy.fresh(guard["last_verified"], self.clock()))
             identity = self.inspector().identity() if initializing else obs.get("identity")
             binding = p.tun_binding(tun) if initializing else obs.get("tun_binding")
-            result = quick.check(attempt, whitelist, still_valid=still_valid, stats=stats)
+            # A different allowed node also invalidates the current decision.
+            # Don't wait for a slow peer before returning that veto.
+            previous = obs.get("claude_egress")
+            allowed = [previous] if config.ip_in_whitelist(previous, whitelist) else whitelist
+            result = quick.check(attempt, allowed, still_valid=still_valid, stats=stats, rescue=True)
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
                 return events.finding("egress_claude", "快速核验发现 Claude 出口不在白名单")
@@ -940,6 +1035,9 @@ class Service:
                 return None
             if self.direct_on(state) and (p.tun_interface() != tun or p.route_interface() != tun):
                 return events.finding("proxy_down", "快速核验未确认代理隧道路由")
+            if result.pure_timeout and not result.changed and not result.ip and not initializing:
+                stats["pure_timeout"] = True
+                reason = "请求全部超时"
         except Exception:
             reason = "核验出错"
         return events.finding("unverified", "快速核验未能确认 Claude 出口（%s），保持隔离" % reason)
@@ -953,7 +1051,8 @@ class Service:
             return False
         self._last_fast = self.clock()
         self.reload_config()
-        state, guard = snapshots.read()
+        version = recheck.revision()
+        state, guard, issued = snapshots.read_with_grant()
         wl = self.cfg["whitelist"]
         if not guard["enabled"] or guard["lockdown"] or not wl or state["claude_block"]:
             return False
@@ -972,6 +1071,10 @@ class Service:
             self._fast_finding = self._quick_claude(state, guard, tun, stats)
             if self._fast_finding:
                 outcome = self._fast_finding["key"]
+                if stats.get("pure_timeout") and outcome == "unverified" and not self._direct.pending:
+                    self._fast_finding["timeout"] = recheck.TimeoutRecovery.capture(
+                        state, guard, self.cfg, self._cfg_stamp, version, issued, self.clock(),
+                        self._isolation_failures)
             elif not guard["observations"].get("claude_egress"):
                 outcome = "full_check"
             elif stats.get("missing"):
@@ -1039,7 +1142,7 @@ class Service:
                     if elapsed < 0 or elapsed >= policy.EXIT_TTL:
                         self._path_changed = True
                         break
-                    if elapsed >= INTERVAL:
+                    if elapsed >= (EGRESS_FAST if self._timeout_recovery else INTERVAL):
                         break
                     if self._direct.ready() or self._resample:
                         self._resample = False

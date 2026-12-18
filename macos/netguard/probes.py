@@ -456,9 +456,11 @@ class Probes:
         current, name, addr = target
         if current != tun:
             return quick.Sample(stages=stages, reason="TUN 变化", changed=True)
-        # Leave room for process cleanup and the final route check. Never
-        # accept a successful response that arrives after the decision deadline.
-        left = deadline - time.monotonic() - 0.05
+        # The overlapping retry has a longer budget. Finish it ~50 ms ahead
+        # of first-timeout + 2 s instead of racing that decision timer. Give
+        # curl time to emit its structured result before Python kills it.
+        reserve = 0.100 if deadline - started > 2.0 else 0.050
+        left = deadline - time.monotonic() - reserve
         if stop.is_set() or left < 0.05:
             return quick.Sample(stages=stages, reason="解析耗时过长")
         # Use the same unique TUN answer and certificate-verified hostname as
@@ -466,13 +468,26 @@ class Probes:
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", "%.3f" % left,
                 "--resolve", name + ":443:" + addr, "--max-filesize", "8192",
                 "--write-out", "\\n%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}", url]
-        result = self.runner(args, timeout=left)
+        result = self.runner(args, timeout=left + 0.049)
         data = result.stdout if isinstance(result.stdout, str) else ""
         body, _, summary = data.rpartition("\n")
         code, stages = trace_stages(summary, resolved)
         if result.returncode:
+            # A partial response can contradict a successful peer, even if
+            # curl reports a connection reset or Python only captured bytes.
+            empty = (data.startswith("\n") and not body and code == "000"
+                     and summary.endswith(" 0.000000"))
+            if result.stdout and not empty:
+                return quick.Sample(stages=stages, reason="检测页响应不完整", changed=True)
             if result.returncode in (28, 124):
-                return quick.Sample(stages=stages, reason="超时")
+                # A subprocess deadline (124) may have truncated curl's
+                # output. Only curl itself can confirm a transport timeout
+                # with no HTTP status, response body or first byte.
+                if result.returncode != 28 or not empty:
+                    return quick.Sample(stages=stages, reason="超时")
+                if probe.route_interface(addr) != tun:
+                    return quick.Sample(stages=stages, reason="目标路由变化", changed=True)
+                return quick.Sample(stages=stages, reason="超时", timed_out=True)
             return quick.Sample(stages=stages, reason=curl_reason(result), changed=result.returncode not in (7, 35, 52, 56))
         ip = parse_trace(body)
         if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):

@@ -12,6 +12,7 @@ from netguard import quick
 GOOD = quick.Sample(ip="203.0.113.10")
 OTHER = quick.Sample(ip="192.0.2.3")
 TIMEOUT = quick.Sample(reason="超时")
+CURL_TIMEOUT = quick.Sample(reason="超时", timed_out=True)
 
 
 class Schedule:
@@ -40,7 +41,8 @@ class Schedule:
         if not self.pending or self.pending[0][0] > until:
             self.now = until
             raise queue.Empty
-        self.now, item = heapq.heappop(self.pending)
+        due, item = heapq.heappop(self.pending)
+        self.now = max(due, self.now)
         return item
 
     def run(self, whitelist=(GOOD.ip,), valid=True, **settings):
@@ -128,6 +130,115 @@ class QuickBudget(unittest.TestCase):
         self.assertFalse(trace.run().ip)
         self.assertEqual(trace.requests, [(0, 2), (.05, 2.05)])
         self.assertEqual(trace.now, 2.05)
+
+
+class RescueBudget(unittest.TestCase):
+    def test_only_a_pending_retry_and_a_real_transport_timeout_can_launch_a_third(self):
+        for script in (((.10, GOOD),), ((.10, CURL_TIMEOUT), (1, GOOD)),
+                       ((1.98, GOOD), (2.2, GOOD)), ((1.98, TIMEOUT), (2.2, GOOD)),
+                       ((1.98, CURL_TIMEOUT), (1.7, GOOD)),
+                       ((2, CURL_TIMEOUT), (1.85, GOOD))):
+            with self.subTest(script=script):
+                trace = Schedule(*script)
+                self.assertEqual(trace.run(rescue=True), GOOD)
+                self.assertEqual(len(trace.requests), len(script))
+        plain = Schedule((1.98, CURL_TIMEOUT), (2.2, GOOD))
+        self.assertEqual(plain.run(), GOOD)
+        self.assertEqual(len(plain.requests), 2)
+
+    def test_midpoint_veto_precedes_third_connection(self):
+        trace = Schedule((1.98, CURL_TIMEOUT), (3, GOOD))
+        answer = trace.run(rescue=True, valid=False)
+        self.assertTrue(answer.changed)
+        self.assertFalse(answer.pure_timeout)
+        self.assertEqual(len(trace.requests), 2)
+        self.assertEqual(trace.validated, [1.98])
+        self.assertTrue(trace.stop.is_set())
+
+    def test_third_can_rescue_two_confirmed_transport_timeouts(self):
+        trace = Schedule((1.98, CURL_TIMEOUT), (3.79, CURL_TIMEOUT), (.6, GOOD))
+        self.assertEqual(trace.run(rescue=True), GOOD)
+        self.assertEqual(trace.stats, {"attempts": 3, "missing": True, "timeouts": 2})
+        self.assertEqual(trace.validated, [1.98])
+        self.assertEqual(trace.requests[:2], [(0, 2), (.15, 4)])
+        self.assertEqual(trace.requests[2][0], 1.98)
+        self.assertLess(trace.requests[2][1], 3.94)
+        self.assertAlmostEqual(trace.now, 3.94)
+        self.assertTrue(trace.stop.is_set())
+
+    def test_slow_second_stays_eligible_even_after_a_third_timeout(self):
+        for latency in (2.05, 3.79):
+            trace = Schedule((1.98, CURL_TIMEOUT), (latency, GOOD), (1.8, CURL_TIMEOUT))
+            self.assertEqual(trace.run(rescue=True), GOOD)
+            self.assertEqual(trace.stats["timeouts"], 2)
+            self.assertAlmostEqual(trace.now, max(1.98 + 1.8, .15 + latency))
+
+    def test_risk_veto_in_either_order_even_after_a_good_reply(self):
+        for risk in (OTHER, quick.Sample(reason="目标路由变化", changed=True)):
+            for second, third in (((3, risk), (.5, GOOD)), ((2, GOOD), (1, risk)),
+                                  ((2, risk), (1, GOOD)), ((3, GOOD), (.5, risk))):
+                trace = Schedule((1.98, CURL_TIMEOUT), second, third)
+                self.assertEqual(trace.run(rescue=True), risk)
+                self.assertAlmostEqual(trace.now, .15 + second[0] if second[1] == risk else 1.98 + third[0])
+                self.assertTrue(trace.stop.is_set())
+        conflict = Schedule((1.98, CURL_TIMEOUT), (3, OTHER), (.5, GOOD))
+        self.assertTrue(conflict.run(whitelist=[GOOD.ip, OTHER.ip], rescue=True).changed)
+
+    def test_neither_diagnostic_text_nor_unrelated_failures_can_enable_rescue(self):
+        for missing in (TIMEOUT, quick.Sample(reason="TLS 握手失败"),
+                        quick.Sample(reason="连接被拒绝")):
+            trace = Schedule((1.98, CURL_TIMEOUT), (3.5, missing), (.6, GOOD))
+            result = trace.run(rescue=True)
+            self.assertFalse(result.ip or result.pure_timeout)
+
+    def test_never_wait_for_a_third_when_the_first_two_have_failed(self):
+        trace = Schedule((1.98, CURL_TIMEOUT), (2.05, CURL_TIMEOUT), (.6, GOOD))
+        answer = trace.run(rescue=True)
+        self.assertFalse(answer.ip or answer.pure_timeout)
+        self.assertEqual(trace.stats["attempts"], 3)
+        self.assertAlmostEqual(trace.now, 2.2)
+        self.assertEqual(len(trace.pending), 1)
+        self.assertTrue(trace.stop.is_set())
+
+    def test_pure_timeout_requires_every_issued_request_and_transport_evidence(self):
+        for first, second in ((CURL_TIMEOUT, TIMEOUT), (TIMEOUT, CURL_TIMEOUT), (TIMEOUT, TIMEOUT)):
+            self.assertFalse(Schedule((1, first), (2, second)).run().pure_timeout)
+        self.assertTrue(Schedule((1, CURL_TIMEOUT), (2, CURL_TIMEOUT)).run().pure_timeout)
+        for third in (CURL_TIMEOUT, TIMEOUT, quick.Sample(changed=True, timed_out=True)):
+            trace = Schedule((1.98, CURL_TIMEOUT), (3.79, CURL_TIMEOUT), (.45, third))
+            answer = trace.run(rescue=True)
+            self.assertFalse(answer.ip)
+            self.assertEqual(answer.pure_timeout, third == CURL_TIMEOUT)
+            self.assertEqual(trace.stats["attempts"], 3)
+
+    def test_at_the_deadline_only_complete_failure_evidence_survives(self):
+        for last in (GOOD, CURL_TIMEOUT, TIMEOUT):
+            trace = Schedule((2, CURL_TIMEOUT), (3.85, last), (1, CURL_TIMEOUT))
+            answer = trace.run(rescue=True)
+            self.assertFalse(answer.ip)
+            self.assertEqual(answer.pure_timeout, last == CURL_TIMEOUT)
+            self.assertEqual(trace.now, 4)
+            self.assertEqual(trace.stats["attempts"], 3)
+        # A good third cannot replace a second request whose result never arrived.
+        stalled = Schedule((1.98, CURL_TIMEOUT), (4, GOOD), (.6, GOOD))
+        answer = stalled.run(rescue=True)
+        self.assertFalse(answer.ip or answer.pure_timeout)
+        self.assertAlmostEqual(stalled.now, 3.98)
+
+    def test_late_processing_cannot_grant_or_classify_a_stalled_probe_as_eligible(self):
+        class Delay(Schedule):
+            def get(self, timeout):
+                number, sample = super().get(timeout)
+                if number == delayed:
+                    self.now += extra
+                return number, sample
+
+        for delayed, extra, eligible in ((1, .1, False), (2, .04, True), (2, .1, False)):
+            for last in (CURL_TIMEOUT, GOOD):
+                trace = Delay((2, CURL_TIMEOUT), (3.85, last))
+                result = trace.run()
+                self.assertFalse(result.ip)
+                self.assertEqual(result.pure_timeout, eligible and last == CURL_TIMEOUT)
 
 
 if __name__ == "__main__":

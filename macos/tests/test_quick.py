@@ -161,12 +161,57 @@ class Transport(unittest.TestCase):
         self.p = probes.Probes(self.cfg, self.runner)
         self.stop = threading.Event()
 
-    def trace(self, rc=0, data="ip=" + GOOD + "\n\n200", addresses=("198.18.0.8",)):
+    def trace(self, rc=0, data="ip=" + GOOD + "\n\n200", addresses=("198.18.0.8",),
+              budget=2, final_route="utun5"):
         self.runner.return_value = subprocess.CompletedProcess([], rc, data, "user:private")
         with mock.patch.object(probes.Probes, "tun_interface", return_value="utun5"), \
                 mock.patch.object(probes.Probes, "tun_addresses", return_value=addresses), \
-                mock.patch.object(probes.Probes, "route_interface", return_value="utun5"):
-            return self.p.quick_trace(self.cfg["claude_check_url"], "utun5", time.monotonic()+2, self.stop)
+                mock.patch.object(probes.Probes, "route_interface",
+                                  side_effect=["utun5"] * 3 + [final_route]):
+            return self.p.quick_trace(self.cfg["claude_check_url"], "utun5", time.monotonic()+budget, self.stop)
+
+    def test_only_structured_empty_curl_timeouts_are_eligible(self):
+        for stages in ("0.000000 0.000000", "0.053743 0.000000", "0.008273 0.314056"):
+            result = self.trace(28, "\n000 " + stages + " 0.000000")
+            self.assertTrue(result.timed_out)
+            self.assertFalse(result.ip or result.changed or result.pure_timeout)
+        empty = "\n000 0.005000 0.260000 0.000000"
+        for rc in (7, 35, 52, 56, 60, 124):
+            self.assertFalse(self.trace(rc, empty).timed_out)
+        for rc in (28, 124):
+            self.assertFalse(self.trace(rc, "").timed_out)
+        moved = self.trace(28, empty, final_route="en0")
+        self.assertTrue(moved.changed)
+        self.assertFalse(moved.timed_out)
+
+    def test_partial_curl_responses_veto_other_results(self):
+        for data in ("\n000", "\n000 0.005000 0.250000 0.300000",
+                     "\n000 0.005000 0.250000 bad", "\n200 0.005000 0.250000 0.000000",
+                     "ip=" + BAD + "\n\n200 0.005000 0.250000 0.300000",
+                     b"ip=192.0.2.9", "partial\n000 0.005000 0.250000 0.000000"):
+            for rc in (28, 56, 124):
+                with self.subTest(rc=rc, data=data):
+                    result = self.trace(rc, data)
+                    self.assertTrue(result.changed)
+                    self.assertFalse(result.ip or result.timed_out)
+                    self.assertNotIn(BAD, str(result))
+
+    def test_curl_has_time_to_report_before_process_and_round_deadlines(self):
+        def limits(budget):
+            with mock.patch.object(probes.time, "monotonic", return_value=10.0):
+                self.trace(budget=budget)
+            args = self.runner.call_args.args[0]
+            duration = float(args[args.index("--max-time") + 1])
+            process = self.runner.call_args.kwargs["timeout"]
+            self.assertGreaterEqual(process - duration, .048)
+            self.assertLess(process, budget)
+            return duration
+
+        first = limits(2)
+        second = .15 + limits(4 - .15)
+        self.assertGreaterEqual(first, 1.95)
+        self.assertGreaterEqual(second, 3.90)
+        self.assertGreater(first + 2 - second, .04)
 
     def test_stage_timings_record_only_completed_parts(self):
         x = self.trace(data="ip=" + GOOD + "\n\n200 0.020000 0.130000 0.231000")

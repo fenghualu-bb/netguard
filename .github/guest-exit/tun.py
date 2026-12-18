@@ -17,7 +17,7 @@ import time
 
 import desktop as d
 from evidence import Evidence
-from netguard import config, paths, policy, quick
+from netguard import config, direct, events, paths, policy, quick
 
 MAC = Path(d.__file__).resolve().parents[1]
 SUDO = ['/usr/bin/sudo', '-n']
@@ -26,6 +26,7 @@ PROBE = d.probes.Probes(config.validate({}))
 HOME = Path.home() / 'Library/Application Support/com.follow.clash'
 OUTAGE = Path('outage')
 JITTER = Path('jitter')
+STALL = Path('stall')
 
 
 def isolated():
@@ -37,7 +38,7 @@ def isolated():
             and os.environ.get('GITHUB_RUN_ID') and os.uname().machine == 'x86_64'
             and Path.cwd() == Path(os.environ['RUNNER_TEMP']).resolve() / 'pair'
             and not d.ROOT.exists() and not HOME.exists() and not d.desktop() and not PROBE.find_core()
-            and not PROBE.tun_interface() and not OUTAGE.exists() and not JITTER.exists())
+            and not PROBE.tun_interface() and not any(p.exists() for p in (OUTAGE, JITTER, STALL)))
 
 
 def fingerprints():
@@ -395,19 +396,127 @@ def delay_test(external, capture):
             d.require(not locked() and get('state')['guard']['triggers'] == original and
                       owners == desktop_instance(), 'lock or restart while awaiting full check')
             return (protected(external) and get('state')['flow_grant']['verified'] > before
-                    and any(row.get('outcome') == 'confirmed' and row.get('timeouts') == 1 and
+                    and any(row.get('outcome') == 'confirmed' and row.get('attempts') == 3 and
+                            row.get('timeouts') == 2 and
                             row.get('at', 0) >= delayed_at and
                             all(type((row.get('stages') or {}).get(k)) is int for k in
                                 ('resolve_ms', 'connect_ms', 'tls_ms', 'first_byte_ms'))
                             for row in get('status').get('quick_checks', [])))
         d.wait(renewed, 25, 'fresh full grant and daemon retry during delay')
         d.require(tunnel_up(), 'lost TUN during delay')
-        print('PASS daemon confirmed delayed trace with stage timings, one timeout and a clean full grant', flush=True)
+        print('PASS daemon confirmed delayed trace with stage timings, two timeouts and a clean full grant', flush=True)
     finally:
         JITTER.unlink()
     d.online()
     d.require(protected(external), 'lost protection after delay')
     print('PASS refreshed full grant, no lock or Desktop restart during slow upstream', flush=True)
+
+
+def rescue_test(external):
+    # Before installing the daemon, delay only the first two real connections.
+    # The third one has to verify the same HTTPS exit within the original budget.
+    d.mark('restore new streams at the quick-check midpoint')
+    probe = d.probes.Probes(config.validate(dict(whitelist=[external])))
+    tun = probe.tun_interface()
+    d.require(tun and tun == probe.route_interface(), 'no TUN for recovery control')
+    samples, stats = [], {}
+
+    def attempt(deadline, stop):
+        delayed = STALL.exists()
+        sample = probe.quick_trace(config.DEFAULTS['claude_check_url'], tun, deadline, stop)
+        samples.append((delayed, sample))
+        return sample
+
+    def midpoint():
+        STALL.unlink(missing_ok=True)
+        return probe.tun_interface() == tun == probe.route_interface()
+
+    STALL.touch(exist_ok=False)
+    try:
+        start = time.monotonic()
+        answer = quick.check(attempt, [external], rescue=True, still_valid=midpoint, stats=stats)
+        elapsed = time.monotonic() - start
+        print('OBS midpoint rescue', len(samples), 'samples,', sum(s.timed_out for _, s in samples),
+              'transport timeouts, %.2fs' % elapsed, flush=True)
+        d.require(answer.ip == external and stats.get('attempts') == len(samples) == 3 and
+                  sum(1 for delayed, sample in samples if delayed and sample.timed_out) == 2 and
+                  any(not delayed and sample.ip == external for delayed, sample in samples),
+                  'third connection did not confirm the original exit')
+        print('PASS two stalled TUN requests, third verified the same exit in %.2fs' % elapsed, flush=True)
+    finally:
+        STALL.unlink(missing_ok=True)
+
+
+def timeout_test(external, capture):
+    d.mark('stall all quick checks after a clean grant, keeping TUN and proxy up')
+    capture.phase = 'timeout'
+    # Finish any resampling triggered by the previous relay test. A transient
+    # post-release grant must not count as a stable pre-incident baseline.
+    prior = get('state')['guard']['last_verified']
+    d.wait(lambda: protected(external) and get('state')['guard']['last_verified'] > prior,
+           35, 'stable grant after relay recovery')
+    d.require(not d.desktop(), 'need Desktop closed before timeout')
+    current = get('state')
+    baseline = current['guard']
+    key = direct.path_key(baseline['observations'])
+    triggers = baseline['triggers'] + 1
+    d.require(key and direct.recovered(current['direct_check'], baseline['observations']) and tunnel_up(),
+              'missing baseline path')
+    injected = int(time.time())
+    STALL.touch(exist_ok=False)
+    try:
+        # Longer than the quick budget but shorter than a full probe's 8 s.
+        # Remove the delay on the first restrictive commit, before rechecks.
+        d.wait(locked, 45, 'all-timeout round did not revoke the grant and isolate')
+    finally:
+        STALL.unlink()
+    guard = get('state')['guard']
+    d.require(guard['triggers'] == triggers and guard['reason_codes'] == ['unverified']
+              and not guard['manual_required'] and tunnel_up(), 'unexpected timeout cause')
+    since = guard['since']
+    capture.phase = 'timeout-recovery'
+    progress = []
+
+    def restored():
+        state, info = get('state'), get('status')
+        d.require(not d.desktop() and state['guard']['triggers'] == triggers,
+                  'Desktop started or repeated lock during timeout recovery')
+        if state['claude_block']:
+            d.require(state['guard']['lockdown'] and state.get('flow_grant') is None,
+                      'premature authorization during timeout recovery')
+            step = info.get('timeout_recovery')
+            if step is not None and step not in progress:
+                d.require(step == len(progress) and info['phase'] == 'isolated' and
+                          not info['flow_authorized'] and info['active_killswitch'], 'unsafe recovery stage')
+                if step == 0:
+                    row = info['quick_checks'][-1]
+                    d.require(row['at'] >= injected and row['outcome'] == 'unverified' and
+                              row['attempts'] == row['timeouts'] == 3, 'expected three timeouts')
+                    print('PASS all three timed out, isolated with grant revoked', flush=True)
+                else:
+                    obs = info['observations']
+                    d.require(policy.verified(obs, time.time()) and obs['checked_at'] >= since and
+                              obs['claude_egress'] == external and direct.path_key(obs) == key,
+                              'invalid first recovery sample')
+                    print('PASS still isolated after one fresh matching check', flush=True)
+                progress.append(step)
+            return False
+        check = state['direct_check']
+        d.require(progress == [0, 1] and not state['guard']['lockdown'] and direct.confirmed(check)
+                  and check['at'] >= since and check['path_key'] == key, 'premature or stale recovery')
+        return protected(external)
+
+    try:
+        d.wait(restored, 85, 'automatic timeout recovery and fresh grant')
+    except SystemExit:
+        diagnostics()
+        raise
+    state = get('state')
+    d.require(state['flow_grant']['verified'] > since and direct.path_key(state['guard']['observations']) == key
+              and any(e.get('type') == 'release' and e['ts'] >= since and '超时后' in e['summary']
+                      for e in events.read(10)),
+              'unconfirmed post-timeout release')
+    print('PASS same path and exit recovered automatically, fresh grant and no Desktop restart', flush=True)
 
 
 def exercise(core, port, trace, baseline, external, capture):
@@ -420,6 +529,7 @@ def exercise(core, port, trace, baseline, external, capture):
     known = [addr for addr in answers if any(ipaddress.ip_address(addr) in ipaddress.ip_network(net)
                                             for net in config.ANTHROPIC_V4)]
     d.require(known, 'no confirmed in-range IPv4 for pf canary')
+    rescue_test(external)
     install(external)
     capture.phase = 'healthy'
     launch(core, port, external)
@@ -456,6 +566,7 @@ def exercise(core, port, trace, baseline, external, capture):
         OUTAGE.unlink()
     capture.phase = 'relay-recovery'
     recover(external)
+    timeout_test(external, capture)
     checked(SUDO + [d.NG, 'verify'], 'final full verification')
     d.require(PROBE.claude_egress(config.DEFAULTS['claude_check_url']) == external and not d.desktop(), 'final state')
     print('PASS final full verification and Claude trace, Desktop stayed closed', flush=True)

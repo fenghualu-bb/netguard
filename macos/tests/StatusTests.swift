@@ -189,6 +189,23 @@ struct StatusTests {
         precondition(checks[1].stageDetail == "单次请求 · 路由与解析 23 ms · TCP 连接 0 ms · TLS 握手 2143 ms · 等待首字节 64 ms")
         precondition(checks[2].stageDetail == "单次请求 · 路由与解析 9 ms · TCP 连接 15 ms")
         precondition(checks[2].descriptionText.contains("两次超时") && checks[2].descriptionText.contains("15 ms"))
+        let third = history[2].merging(["attempts": 3, "timeouts": 3]) { _, new in new }
+        var automatic = isolated
+        automatic["flow_authorized"] = false
+        automatic["quick_checks"] = [third]
+        for i in [0, 1] {
+            automatic["timeout_recovery"] = i
+            try expect(.bad, automatic, guardChanges: timeout)
+            precondition(model.timeoutProgress == i && model.summaryTitle.contains("\(i)/2"))
+            precondition(!model.canLaunchClaude && model.resolution.contains("仍在隔离"))
+            precondition(model.status?.quick_checks?.first?.label == "三次超时")
+        }
+        try expect(.bad, automatic, guardChanges: timeout.merging(["manual_required": true]) { _, v in v })
+        precondition(model.timeoutProgress == nil && !model.resolution.contains("自动解锁"))
+        try expect(.stale, automatic.merging(["updated_at": now - 31]) { _, v in v }, guardChanges: timeout)
+        precondition(model.timeoutProgress == nil)
+        try expect(.bad, automatic, guardChanges: ["lockdown": true, "reason_codes": ["egress_claude"]])
+        precondition(model.timeoutProgress == nil)
         let noTimings = [NSNull(), [:], ["unknown": 90]].map { value in
             history[2].merging(["stages": value]) { _, new in new }
         }

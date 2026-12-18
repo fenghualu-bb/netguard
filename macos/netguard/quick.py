@@ -1,4 +1,4 @@
-"""Two fresh TUN traces share the old 2 + 2 second budget. Never issue a grant."""
+"""Fresh TUN traces share the old 2 + 2 second budget. Never issue a grant."""
 import queue
 import threading
 import time
@@ -12,28 +12,44 @@ class Sample(NamedTuple):
     reason: str = ""
     changed: bool = False
     stages: dict = None
+    timed_out: bool = False     # Transport evidence from one completed curl.
+    pure_timeout: bool = False  # All issued requests returned that evidence.
 
 
-def check(attempt, whitelist, *, still_valid=None, stats=None, clock=time.monotonic, interval=2.0, stagger=0.15):
-    """Overlap a slow first request with one independent connection.
+def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
+          clock=time.monotonic, interval=2.0, stagger=0.15):
+    """Overlap slow connections. A fresh result cannot overrule a veto.
 
-    A 150 ms head start keeps a single request on the fast path and leaves
-    the retry up to 3.85 s within the same 4 s absolute deadline.
-    No race-to-first-success: an out-of-policy observation on either connection
-    vetoes a good one. Only the caller consumes results, never a late worker.
+    A 150 ms head start keeps a single request on the fast path. The optional
+    third connection has to finish *within* the second one's remaining time.
+    Only the caller consumes results, never a late worker.
     """
     replies = queue.Queue()
     stop = threading.Event()
     start = clock()
+    midpoint = start + interval
     end = start + 2 * interval
+    deadlines = {}
+    results = {}
+    rechecked = False
+    eligible = False
 
-    def expired():
-        reasons = [s.reason for s in results.values() if s.reason]
-        return Sample(reason="、".join(reasons + ["核验超时"]))
+    def failure(expired=False):
+        reasons = [s.reason or "无有效结果" for s in results.values()]
+        if expired:
+            reasons.append("核验超时")
+        # A late success never passes. A small scheduling delay after curl
+        # timed out can still identify a pure timeout for post-lock checks.
+        pure = (rechecked and len(deadlines) >= 2 and len(results) == len(deadlines)
+                and clock() <= end + .05 and all(s.timed_out and not s.ip and not s.changed
+                                                for s in results.values()))
+        return Sample(reason="、".join(reasons), pure_timeout=pure)
 
     def launch(number, deadline):
+        deadlines[number] = deadline
         if stats is not None:
             stats["attempts"] = number
+
         def run():
             try:
                 sample = attempt(deadline, stop)
@@ -42,62 +58,76 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, clock=time.monoto
             replies.put((number, sample))
         threading.Thread(target=run, name="netguard-trace", daemon=True).start()
 
-    results = {}
-    second = False
-    midpoint = start + interval
-    rechecked = False
     try:
         launch(1, midpoint)
         while True:
             now = clock()
             if now >= end:
-                return expired()
-            # Retain the route check that used to precede the serial retry.
-            # A second request in flight cannot defer it to the end of the round.
+                return failure(expired=True)
+            # Keep the original path check after a first failure, or at the
+            # midpoint if the first worker has yet to return.
             if not rechecked and (now >= midpoint or 1 in results):
                 rechecked = True
                 if still_valid is not None and not still_valid():
                     return Sample(reason="TUN 路由、配置或授权变化", changed=True)
                 continue
-            if not second and (results or now >= start + stagger):
-                second = True
+            if 2 not in deadlines and (results or now >= start + stagger):
                 launch(2, end)
-            until = end if second else start + stagger
+            until = end if 2 in deadlines else start + stagger
             if not rechecked:
                 until = min(until, midpoint)
+            # Drain an already queued second reply before issuing extra work.
+            # If both originals have failed, never wait for a pending rescue.
+            try_rescue = eligible and 2 not in results and 3 not in deadlines
+            originals_failed = (1 in results and 2 in results
+                                and not results[1].ip and not results[2].ip)
+            if try_rescue or originals_failed:
+                until = now
             try:
                 number, sample = replies.get(timeout=max(0, until - clock()))
             except queue.Empty:
+                if originals_failed:
+                    return failure()
+                if try_rescue:
+                    eligible = False
+                    if clock() < end - .25:
+                        launch(3, end - .125)
                 continue
             if stats is not None and sample.stages and (sample.ip or not any(s.ip for s in results.values())):
                 stats["stages"] = dict(sample.stages)
             if stats is not None and not sample.ip:
                 stats["missing"] = True
-                if "超时" in sample.reason:
+                if sample.timed_out or "超时" in sample.reason:
                     stats["timeouts"] = stats.get("timeouts", 0) + 1
             if sample.ip and not config.ip_in_whitelist(sample.ip, whitelist):
                 return sample
             if sample.changed:
                 return Sample(reason=sample.reason, changed=True)
+            if sample.ip and any(s.ip and s.ip != sample.ip for s in results.values()):
+                return Sample(reason="两次出口不一致", changed=True)
             now = clock()
+            if now > deadlines[number] + .05:
+                sample = sample._replace(timed_out=False)
             if now >= end:
-                return expired()
+                results[number] = sample
+                return failure(expired=True)
             if number == 1:
                 if sample.ip and now > midpoint:
                     sample = Sample(reason="首轮核验超时")
                 if not sample.ip:
-                    # Even with a retry in flight, never wait longer after a
-                    # first failure than a sequential two-second retry.
+                    # Never wait longer after a first failure than a serial retry.
                     end = min(end, now + interval)
+                    eligible = (rescue and still_valid is not None and sample.timed_out
+                                and 2 in deadlines and 2 not in results)
+            if number == 3 and sample.ip and now >= deadlines[3]:
+                sample = Sample(reason="补充核验超时")
             results[number] = sample
-            if not second and sample.ip:
-                return sample
-            if len(results) == 2:
-                first, other = results[1], results[2]
-                if first.ip and other.ip and first.ip != other.ip:
-                    return Sample(reason="两次出口不一致", changed=True)
-                if first.ip or other.ip:
-                    return first if first.ip else other
-                return Sample(reason="、".join(s.reason or "无有效结果" for s in (first, other)))
+            if len(results) == len(deadlines):
+                if 2 not in deadlines and not sample.ip:
+                    continue
+                if 3 in results and not results[2].ip and not results[2].timed_out:
+                    # A third result can only rescue two actual timeouts.
+                    return failure()
+                return next((s for s in results.values() if s.ip), None) or failure()
     finally:
         stop.set()

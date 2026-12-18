@@ -406,8 +406,16 @@ func connect() {
 			}
 			// Guest-only timing control. Delay new connections without
 			// inspecting TLS or changing the destination allow list.
-			if _, err := os.Stat("jitter"); err == nil {
-				time.Sleep(2050 * time.Millisecond)
+			// Select the delay once per connection. Removing the marker
+			// restores new connections without rescuing a stalled stream.
+			var delay time.Duration
+			if _, err := os.Stat("stall"); err == nil {
+				delay = 4200 * time.Millisecond
+			} else if _, err := os.Stat("jitter"); err == nil {
+				delay = 2050 * time.Millisecond
+			}
+			if delay > 0 {
+				time.Sleep(delay)
 				if _, err := os.Stat("outage"); !os.IsNotExist(err) {
 					c.Close()
 					return

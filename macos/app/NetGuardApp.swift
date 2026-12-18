@@ -391,7 +391,9 @@ struct NGQuick: Decodable {
         case "full_check": return "等待完整核验"
         case "egress_claude": return "出口不匹配"
         case "proxy_down": return "代理未就绪"
-        case "unverified": return timeouts == 2 ? "两次超时" : "出口未确认"
+        case "unverified":
+            if attempts == 3 && timeouts == 3 { return "三次超时" }
+            return attempts == 2 && timeouts == 2 ? "两次超时" : "出口未确认"
         default: return "结果未知"
         }
     }
@@ -404,7 +406,7 @@ struct NGQuick: Decodable {
         }
     }
     var detail: String {
-        let count = timeouts > 0 && label != "两次超时" ? " · \(timeouts) 次超时" : ""
+        let count = timeouts > 0 && !label.hasSuffix("次超时") ? " · \(timeouts) 次超时" : ""
         return "\(fmtTime(at).suffix(8))  \(label) · \(ms) ms · \(attempts) 次请求" + count
     }
 
@@ -528,11 +530,13 @@ struct NGStatus: Decodable {
     var directCheck: NGDirectCheck?
     var update: NGUpdate?
     var quick_checks: [NGQuick]?
+    var timeoutRecovery: Int?
 
     enum CodingKeys: String, CodingKey {
         case status_version, flow_authorized
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
+        case timeoutRecovery = "timeout_recovery"
         case directBlock = "direct_block"
         case directCheck = "direct_check"
         case updatedAt = "updated_at"
@@ -742,9 +746,21 @@ final class Model: ObservableObject {
         return LockCause(codes: g.reason_codes ?? [], details: g.reasons ?? [])
     }
 
+    // Only the live daemon can signal a pending recheck. Old timeout records
+    // and historical probe counts are never instructions to wait for release.
+    var timeoutProgress: Int? {
+        guard let s = status, s.phase == "isolated", lockCause == .timeout,
+              s.claudeBlock == true, s.flow_authorized == false, s.rulesVerified,
+              s.directCheck?.anomaly != true, s.guardInfo?.check_error == nil,
+              s.guardInfo?.manual_required != true, let step = s.timeoutRecovery,
+              (0...1).contains(step) else { return nil }
+        return step
+    }
+
     var badge: String {
         guard overall != .stale else { return overall.word }
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
+        if timeoutProgress != nil { return "隔离复核中" }
         if let cause = lockCause {
             return cause == .timeout || cause == .missing ? "预防性锁定" : "已锁定"
         }
@@ -776,6 +792,9 @@ final class Model: ObservableObject {
             return "保持隔离，先完成自检并确认保护规则完整。"
         }
         if proxyOffIsolation { return "其他程序可能直连。代理恢复后会重新核验，全部检查通过才会解除隔离。" }
+        if let step = timeoutProgress {
+            return "仍在隔离，原出口复核 \(step)/2。连续两轮匹配并通过最终检查后自动解锁，无需手动操作。"
+        }
         if !s.proxyVerified { return "等待代理隧道和出口恢复，再重新核验。" }
         if s.directCheck?.anomaly == true || (s.direct == true && s.directCheck?.primaryVerified != true) {
             return "保持隔离，等待 Claude 主站地址核验通过。"
@@ -819,6 +838,7 @@ final class Model: ObservableObject {
         if s.phase == "initializing" { return "等待首次完整核验" }
         if s.phase == "unverified" { return s.guardInfo?.last_findings?.first ?? "当前出口尚未通过核验" }
         if proxyOffIsolation { return "代理已断开：Claude 已隔离，其他程序可直连" }
+        if timeoutProgress != nil { return resolution }
         if s.guardInfo?.lockdown == true, let reasons = s.guardInfo?.reasons, let first = reasons.first {
             return "已锁定 Claude：" + first + (reasons.count > 1 ? "（等 \(reasons.count) 项）" : "")
         }
@@ -844,6 +864,7 @@ final class Model: ObservableObject {
         if status?.phase == "degraded" { return "保护未完整核验" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
+        if let step = timeoutProgress { return "出口超时 · 自动复核 \(step)/2" }
         if let cause = lockCause { return cause.title }
         if overall == .warn {
             if status?.realip == true { return "真实 IP 模式" }
@@ -2127,8 +2148,8 @@ struct LockPanel: View {
                 Spacer(minLength: 0)
                 Button("查看记录") { model.page = .records }.buttonStyle(.link)
             }
-            if let first = g?.reasons?.first, first.contains("超时、超时") {
-                Text("两次请求都超时，未能在时限内确认 Claude 出口。").font(.callout)
+            if cause == .timeout {
+                Text("未能在时限内确认 Claude 出口，已暂停 Claude 联网。").font(.callout)
             } else if let first = g?.reasons?.first {
                 Text(first).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
