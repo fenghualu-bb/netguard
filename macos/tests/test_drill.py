@@ -36,7 +36,8 @@ class FakeDrill(Drill):
         self.opened = True
         if self.comes_back:
             self.pr.tun = "utun5"
-            self.pr.cores = [{"pid": 9, "uid": 0, "gid": 20, "comm": "FlClashCore", "privileged": True}]
+            self.pr.cores = [{"pid": 9, "uid": 0, "gid": 20, "start": (1700000001, 123),
+                              "comm": "FlClashCore", "privileged": True}]
 
     def gateway(self):
         return "192.168.1.1"

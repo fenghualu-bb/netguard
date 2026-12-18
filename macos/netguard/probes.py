@@ -1,4 +1,5 @@
 """Read-only observations of the Mac. Every method is overridable in tests."""
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -242,6 +243,26 @@ class Probes:
                     continue
         return None
 
+    def tun_binding(self, tun):
+        """Bind a sample to one live utun instance, not just its reusable name."""
+        if not tun or not re.fullmatch(r"utun[0-9]+", tun):
+            return None
+        try:
+            index = socket.if_nametoindex(tun)
+            info = self.interfaces().get(tun, {})
+            if not index or "UP" not in info.get("flags", ()) or index != socket.if_nametoindex(tun):
+                return None
+            sources = []
+            for family, key in (("inet", "tun_v4"), ("inet6", "tun_v6")):
+                network = ipaddress.ip_network(self.cfg[key])
+                sources.append(sorted(addr for addr in info.get(family, ())
+                                      if ipaddress.ip_address(addr) in network))
+        except (OSError, ValueError):
+            return None
+        if len(sources[0]) != 1:
+            return None
+        return hashlib.sha256(json.dumps([tun, index, sources]).encode()).hexdigest()
+
     def physical_interfaces(self):
         tun = ipaddress.ip_network(self.cfg["tun_v4"])
         found = []
@@ -470,43 +491,62 @@ class Probes:
 
         The response body (which would contain the real IP) is discarded.
         """
-        result = self.runner([paths.CURL, "-s", "-o", "/dev/null", "--noproxy", "*",
-                              "--interface", interface, "--connect-timeout", "4", "--max-time", "6",
-                              "-w", "%{http_code}", "https://%s/cdn-cgi/trace" % target], timeout=10)
+        result = self.direct_probe(interface, target)
         return result.returncode == 0 and (result.stdout or "").strip() not in ("", "000")
 
-    def tun_addresses(self, domains, resolver="1.1.1.1", *, ipv4_only=False, interface=None):
-        """Fake-ip answers for `domains`: addresses inside the TUN range, sorted.
+    def direct_probe(self, interface, target):
+        """Retain the curl result for the full self-check, including bind and timeout errors."""
+        return self.runner([paths.CURL, "-q", "-s", "-o", "/dev/null", "--noproxy", "*",
+                            "--interface", interface, "--connect-timeout", "4", "--max-time", "6",
+                            "-w", "%{http_code}", "https://%s/cdn-cgi/trace" % target], timeout=10)
 
-        dig asks `resolver` directly (bypassing /etc/hosts, which ClaudeGuard may have
-        poisoned); with TUN DNS hijack FlClash answers. Real (non-TUN) answers are ignored:
-        Anthropic's own ranges are refused separately.
-        """
+    def _tun_queries(self, domains, resolver, ipv4_only, interface, detailed):
+        """Query the TUN resolver only, bound to its unique source address."""
         from concurrent.futures import ThreadPoolExecutor
-        nets = [ipaddress.ip_network(self.cfg["tun_v4"], strict=False),
-                ipaddress.ip_network(self.cfg["tun_v6"], strict=False)]
-
+        net = ipaddress.ip_network(self.cfg["tun_v4"], strict=False)
         interface = interface or self.tun_interface()
         if not interface or not re.fullmatch(r"utun[0-9]+", interface):
-            return []
-        sources = [a for a in self.interfaces().get(interface, {}).get("inet", [])
-                   if ipaddress.ip_address(a) in nets[0]]
+            return {}
+
+        def bound_sources():
+            return [a for a in self.interfaces().get(interface, {}).get("inet", [])
+                    if ipaddress.ip_address(a) in net]
+
+        sources = bound_sources()
         if len(sources) != 1 or self.route_interface(resolver) != interface:
-            return []
-        bind = ["-b", sources[0]]
+            return {}
+        output = ["+nocmd", "+noall", "+comments", "+question", "+answer", "+noedns"] if detailed else ["+short"]
+        args = [paths.DIG, "@" + resolver, "-b", sources[0]] + output
 
         def one(job):
             name, rtype = job
-            result = self.runner([paths.DIG, "@" + resolver] + bind + ["+short", "+time=1", "+tries=1", rtype, name],
-                                 timeout=4)
-            return result.stdout if result.returncode == 0 else ""
+            return self.runner(args + ["+time=1", "+tries=1", rtype, name], timeout=4)
 
         jobs = [(d, t) for d in domains for t in (("A",) if ipv4_only else ("A", "AAAA"))]
         with ThreadPoolExecutor(max_workers=16) as pool:
-            outputs = list(pool.map(one, jobs))
+            results = dict(zip(jobs, pool.map(one, jobs)))
+        if detailed and (bound_sources() != sources or self.route_interface(resolver) != interface):
+            return {}
+        return results
+
+    def isolation_records(self, domains, interface):
+        """Keep DNS error and NODATA separate for each (name, address family)."""
+        from .isolation_dns import parse_answer
+        networks = {"A": ipaddress.ip_network(self.cfg["tun_v4"]),
+                    "AAAA": ipaddress.ip_network(self.cfg["tun_v6"])}
+        results = self._tun_queries(domains, "1.1.1.1", False, interface, True)
+        return {(d, t): parse_answer(result, d, t, networks[t]) for (d, t), result in results.items()}
+
+    def tun_addresses(self, domains, resolver="1.1.1.1", *, ipv4_only=False, interface=None):
+        """Flat fake-IP candidates for the HTTPS trace only. No isolation proof."""
+        nets = [ipaddress.ip_network(self.cfg["tun_v4"], strict=False),
+                ipaddress.ip_network(self.cfg["tun_v6"], strict=False)]
+        results = self._tun_queries(domains, resolver, ipv4_only, interface, False)
         found = set()
-        for text in outputs:
-            for line in (text or "").splitlines():
+        for result in results.values():
+            if result.returncode:
+                continue
+            for line in (result.stdout or "").splitlines():
                 try:
                     addr = ipaddress.ip_address(line.strip())
                 except ValueError:
@@ -525,37 +565,49 @@ class Probes:
         answers are dropped.
         """
         from concurrent.futures import ThreadPoolExecutor
-        tun = [ipaddress.ip_network(self.cfg["tun_v4"], strict=False),
-               ipaddress.ip_network(self.cfg["tun_v6"], strict=False)]
+        from .direct import Answers
+        result = Answers(domains)
+        if via != "doh":
+            return result
+        tun = [ipaddress.ip_network(self.cfg[k], strict=False) for k in ("tun_v4", "tun_v6")]
 
         def one(job):
-            name, rtype = job
-            if via == "doh":
-                result = self.runner([paths.CURL, "-q", "-s", "--max-time", "6", "--noproxy", "*",
-                                      "-H", "accept: application/dns-json", self.DOH_URL % (name, rtype)],
-                                     timeout=10)
-                try:
-                    answers = json.loads(result.stdout or "{}").get("Answer") or []
-                    return [str(a.get("data", "")) for a in answers if a.get("type") in (1, 28)]
-                except (ValueError, AttributeError):
-                    return []
-            return []
+            name, version = job
+            code, qtype = (1, "A") if version == 4 else (28, "AAAA")
+            response = self.runner([paths.CURL, "-q", "-fsS", "--max-time", "6", "--noproxy", "*",
+                                    "--max-filesize", "65536", "-H", "accept: application/dns-json",
+                                    self.DOH_URL % (name, qtype)], timeout=10)
+            if response.returncode:
+                return None
+            try:
+                data = json.loads(response.stdout)
+                question, = data["Question"]
+                if (data["Status"] != 0 or data.get("TC") is not False or
+                        question["name"].rstrip(".").lower() != name or question["type"] != code):
+                    return None
+                entries = data.get("Answer", [])
+                if not isinstance(entries, list):
+                    return None
+                found = set()
+                for entry in entries:
+                    if entry["type"] != code:
+                        continue
+                    addr = ipaddress.ip_address(entry["data"])
+                    if (addr.version != version or not addr.is_global or addr.is_multicast
+                            or any(addr in net for net in tun) or "%" in str(addr)):
+                        return None
+                    found.add(str(addr))
+                return found
+            except (ValueError, AttributeError, TypeError, KeyError):
+                return None
 
-        jobs = [(d, t) for d in domains for t in ("A", "AAAA")]
+        jobs = [(name, v) for name in result for v in (4, 6)]
         with ThreadPoolExecutor(max_workers=16) as pool:
-            outputs = list(pool.map(one, jobs))
-        found = {d: set() for d in domains}
-        for (name, _), values in zip(jobs, outputs):
-            for value in values:
-                try:
-                    addr = ipaddress.ip_address(value.strip())
-                except ValueError:
-                    continue  # CNAME targets
-                if addr.is_private or addr.is_loopback or addr.is_unspecified or \
-                        any(addr.version == n.version and addr in n for n in tun):
-                    continue
-                found[name].add(str(addr))
-        return {d: sorted(v) for d, v in found.items()}
+            for (name, version), records in zip(jobs, pool.map(one, jobs)):
+                if records is not None:
+                    result.confirmed.add((name, version))
+                    result[name].extend(sorted(records))
+        return result
 
     def dns_ok(self, name="www.apple.com"):
         result = self.runner([paths.DSCACHEUTIL, "-q", "host", "-a", "name", name], timeout=10)
@@ -605,6 +657,13 @@ class Probes:
     def flclash_ui(self):
         return any(os.path.basename(r["comm"]) == "FlClash" for r in self.processes())
 
+    @staticmethod
+    def _profile_stamp(info):
+        # Detect atomic replacements and multiple writes in one second. Never
+        # include the profile contents (which may contain credentials).
+        fields = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
     def flclash_config(self):
         """Proxy mode from FlClash's own files. Only the mode is read; never nodes or credentials."""
         home = self.user_home()
@@ -618,31 +677,40 @@ class Probes:
         for base in bases:
             path = os.path.join(base, "config.yaml")
             try:
-                found.append((os.stat(path).st_mtime, path))
+                info = os.stat(path)
+                found.append((info.st_mtime_ns, path, self._profile_stamp(info)))
             except OSError:
                 continue
         if found:
-            mtime, path = max(found)
-            result.update(path=path, mtime=int(mtime), source="config.yaml")
+            mtime, path, stamp = max(found)
+            result.update(path=path, mtime=mtime // 1_000_000_000, source="config.yaml", profile_stamp=stamp)
             try:
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as stream:
                     head = stream.read(400_000)
+                    if (self._profile_stamp(os.fstat(stream.fileno())) != stamp
+                            or self._profile_stamp(os.stat(path)) != stamp):
+                        return dict(result, unstable=True)
                 mode = re.search(r'^mode:\s*["\']?(global|rule|direct)["\']?\s*(?:#.*)?$', head, re.M | re.I)
                 if mode:
                     result["mode"] = mode.group(1).lower()
             except OSError:
-                pass
+                return dict(result, unstable=True)
         if result["mode"] is None:
             for base in bases:
                 prefs = util.read_json(os.path.join(base, "shared_preferences.json"), None)
                 try:
                     patch = json.loads(prefs["flutter.config"])["patchClashConfig"]
+                    if not isinstance(patch, dict):
+                        continue
                     mode = str(patch.get("mode", "")).lower()
                 except (TypeError, KeyError, ValueError):
                     continue
                 if mode in ("global", "rule", "direct"):
+                    # Shared preferences also change on unrelated UI actions.
+                    # Only bind the proxy patch, never expose its contents.
+                    encoded = json.dumps([result.get("profile_stamp"), patch], sort_keys=True).encode()
                     result.update(mode=mode, path=os.path.join(base, "shared_preferences.json"),
-                                  source="shared_preferences.json")
+                                  source="shared_preferences.json", profile_stamp=hashlib.sha256(encoded).hexdigest())
                     break
         return result
 

@@ -18,14 +18,14 @@ import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
-from . import policy, quick, state as snapshots
+from . import direct as domains, policy, quick, state as snapshots
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
 
 INTERVAL = 10
-DIRECT_REFRESH = 600          # re-resolve Claude's hosts for the ng_direct table this often
-DIRECT_KEEP = 7 * 86400       # an address not seen for this long leaves the table
+DIRECT_REFRESH = domains.REFRESH
+DIRECT_KEEP = domains.KEEP
 EGRESS_FAST = 3  # between full checks, the ordinary exit is re-read this often
 ENFORCE_EVERY = 2
 ENFORCE_ISOLATED = 0.25  # dedicated thread: a relaunched Claude is ended within about a quarter second
@@ -64,11 +64,12 @@ class Service:
         self._fast_finding = None
         self._quick_history = []  # daemon-local display data only, never an authorization source
         self._path_changed = False
+        self._resample = False
         self._watch_error = None
         self._config_error = None
         self._process_error = None
         self._cfg_stamp = self._config_stamp()
-        self._direct = {"running": False, "result": None, "at": 0, "via": None}
+        self._direct = domains.Refresh()
         self._spawn = self._spawn_thread
 
     @staticmethod
@@ -78,74 +79,47 @@ class Service:
 
     # ------------------------------------------------------------------ direct mode: Claude's hosts
     def resolve_direct_hosts(self, via):
-        """Blocking (seconds). Real addresses of Claude's hosts and the main-host range check."""
-        nets = [ipaddress.ip_network(n) for n in self.cfg["anthropic_v4"] + self.cfg["anthropic_v6"]]
-
-        def inside(ip):
-            addr = ipaddress.ip_address(ip)
-            return any(addr.version == n.version and addr in n for n in nets)
+        cfg = self.cfg
         answers = self.probes.resolve_public(claude.MAIN_HOSTS + claude.AUX_HOSTS, via=via)
-        moved = sorted(set(ip for h in claude.MAIN_HOSTS for ip in answers.get(h, []) if not inside(ip)))
-        aux = sorted(set(ip for h in claude.AUX_HOSTS for ip in answers.get(h, []) if not inside(ip)))
-        return {"at": int(self.clock()), "via": via, "aux": aux, "moved": moved,
-                "answered": sum(1 for v in answers.values() if v)}
-
-    def start_direct_refresh(self, via):
-        if self._direct["running"]:
-            return
-        self._direct.update(running=True, at=self.clock(), via=via)
-
-        def job():
-            try:
-                self._direct["result"] = self.resolve_direct_hosts(via)
-            except Exception as exc:
-                util.log("Claude 地址解析失败：%s" % exc, "direct")
-            finally:
-                self._direct["running"] = False
-        self._spawn(job)
+        return domains.assess(answers, cfg, int(self.clock()), via)
 
     def merge_direct(self, state, result):
-        """Fold one resolution into the ng_direct table (kept DIRECT_KEEP). True if it changed."""
-        if not result or not result.get("answered"):
-            return False  # nothing resolved (offline): keep what is loaded
-        now = int(self.clock())
-        before = set(self.direct_block(state))
-        table = dict(state.get("direct_block") or {})
-        for ip in result["aux"] + result["moved"]:
-            table[ip] = now
-        table = {ip: seen for ip, seen in table.items() if now - int(seen) < DIRECT_KEEP}
-        state["direct_block"] = table
-        old_moved = set((state.get("direct_check") or {}).get("moved") or [])
-        state["direct_check"] = {k: result[k] for k in ("at", "via", "moved", "answered")}
-        if result["moved"] and set(result["moved"]) != old_moved:
-            events.add("anthropic_moved", "Claude 主站解析到 Anthropic 网段以外的地址，已加入拦截表：%s"
-                       % "、".join(result["moved"]), [events.finding("anthropic_moved", "主站地址不在官方网段")])
-        return set(table) != before
+        if not result:
+            return False
+        changed, new = domains.merge(state, result, int(self.clock()))
+        if new:
+            events.add("anthropic_moved", "发现主站网段异常，已请求拦截 %d 个新地址" % len(new),
+                       [events.finding("anthropic_moved", "主站地址不在官方网段")])
+        return changed
+
+    def _consume_direct(self, state, guard):
+        """Persist evidence before any slow action. A failed pf write cannot revive a grant."""
+        result = self._direct.take()
+        if result is None or not self.direct_on(state):
+            return False
+        changed = self.merge_direct(state, result)
+        if changed:
+            state["rules_fp"] = None
+        if state["direct_check"]["moved"]:
+            guard["last_verified"] = 0
+            if guard["lockdown"]:
+                guard["manual_required"] = True
+        snapshots.commit(state, guard)
+        return True
 
     def direct_housekeeping(self, state, obs):
-        """Called from tick with the lock held: apply a finished resolution, start the next."""
+        if self.direct_on(state):
+            self._direct.schedule(state.get("direct_check") or {}, obs, self.clock(),
+                                  self._spawn, self.resolve_direct_hosts)
+
+    def _check_direct(self, state, guard, findings):
         if not self.direct_on(state):
             return
-        result, self._direct["result"] = self._direct["result"], None
-        if result and self.merge_direct(state, result):
-            try:
-                self.refresh_rules(state)
-                util.log("直连模式拦截表更新为 %d 个地址" % len(state["direct_block"]), "direct")
-            except pfrules.PFError as exc:
-                util.log("直连模式拦截表加载失败：%s" % exc, "direct")
-        elif result:
-            self.write_state(state)
-        # A dropped tunnel must not cause an inventory of Claude names to be sent
-        # to the local resolver. Keep every cached deny entry while offline.
-        if not obs.get("proxy_up") or not obs.get("claude_egress_ok"):
-            self._direct["via"] = "paused"
-            return
-        via = "doh"
         check = state.get("direct_check") or {}
-        last = max(float(check.get("at") or 0), float(self._direct["at"]))
-        last_via = self._direct["via"] or check.get("via")
-        if self.clock() - last >= DIRECT_REFRESH or via != last_via:
-            self.start_direct_refresh(via)
+        if check.get("moved") and not any(f["key"] == "anthropic_moved" for f in findings):
+            findings.append(events.finding("anthropic_moved", "Claude 主站解析到官方网段以外的地址"))
+        if check.get("moved") and guard["lockdown"]:
+            guard["manual_required"] = True
 
     # ------------------------------------------------------------------ config
     @staticmethod
@@ -341,6 +315,8 @@ class Service:
             state.pop("iso_addresses", None)
             state.pop("iso_unverified", None)
             state.pop("iso_tun", None)
+            state.pop("iso_identity", None)
+            state.pop("iso_binding", None)
             self.pf.drop_claude_table()
             self._claude_table = {"at": 0, "count": None}
         fp = pfrules.fingerprint(self.pf.anchor_rules())
@@ -352,33 +328,61 @@ class Service:
         return fp
 
     def fill_claude_table(self, state, reloaded=False):
-        """Do not erase known addresses merely because DNS is unavailable."""
-        self._claude_table["at"] = self.clock()
-        previous = state.get("iso_addresses") or []
+        """Partial answers may extend the deny set, never shrink or verify it."""
+        from .isolation_dns import inventory
+        self._claude_table = {"at": self.clock(), "count": None, "verified": False}
+        previous = set(state.get("iso_addresses") or [])
         state["iso_unverified"] = True
         try:
+            # Re-establish the last known restrictions before waiting for DNS.
+            if reloaded and previous:
+                self.pf.set_claude_table(sorted(previous))
             tun = self.probes.tun_interface()
-            addresses = self.probes.tun_addresses(claude.DOMAINS) if tun else []
-            if addresses and self.probes.tun_interface() != tun:
-                addresses = []
-            if addresses:
-                state["iso_addresses"] = sorted(set(addresses))
-            if addresses or (reloaded and previous):
-                self.pf.set_claude_table(state["iso_addresses"])
-            self._claude_table["count"] = len(self.pf.table_addresses())
-            if addresses:
-                state.update(iso_tun=tun, iso_unverified=False)
+            if not tun or self.probes.route_interface() != tun:
+                return
+            identity = self.inspector().identity()
+            binding = self.probes.tun_binding(tun)
+            if not binding:
+                return
+
+            def unchanged():
+                return (self.probes.tun_interface() == tun and self.probes.route_interface() == tun
+                        and self.probes.tun_binding(tun) == binding and self.inspector().identity() == identity)
+
+            records = self.probes.isolation_records(claude.DOMAINS, tun)
+            if not unchanged():
+                return
+            answers, missing = inventory(claude.DOMAINS, records)
+            desired = previous | answers if missing else answers
+            self._claude_table["missing"] = missing
+            try:
+                if desired != previous:
+                    state["iso_addresses"] = sorted(desired)
+                    self.pf.set_claude_table(state["iso_addresses"])
+                actual = set(self.pf.table_addresses())
+                self._claude_table["count"] = len(actual)
+                if desired and not missing and actual == desired and unchanged():
+                    state.update(iso_tun=tun, iso_identity=identity, iso_binding=binding, iso_unverified=False)
+                    self._claude_table["verified"] = True
+            finally:
+                # Do not retire a deny if the path changed during pf I/O, or if
+                # readback failed. Keep the union on disk even if pf remains down.
+                if state["iso_unverified"] and previous - desired:
+                    state["iso_addresses"] = sorted(previous | desired)
+                    self.pf.set_claude_table(state["iso_addresses"])
         except Exception as exc:
-            self._claude_table["count"] = None
-            util.log("隔离地址表更新失败：%s" % exc, "watch")
+            util.log("隔离地址表更新失败（%s）" % type(exc).__name__, "watch")
 
     def claude_table_note(self):
         count = self._claude_table["count"]
+        missing = self._claude_table.get("missing")
+        if missing:
+            return "，%d 项域名记录未核实，保留已知拦截地址" % len(missing)
         if count is None:
             return ""
-        if count:
+        if self._claude_table.get("verified"):
             return "；TUN 内同时拒绝 Claude 域名的 %d 个代理地址" % count
-        return "；未取得 Claude 域名的代理地址（FlClash 未使用 fake-ip 时属正常）"
+        return "，隔离地址表未核实"
 
     def remove_rules(self):
         self.pf.flush()
@@ -405,6 +409,8 @@ class Service:
             if integ["rules_match"] and integ["pf_enabled"] and integ["token_live"]:
                 if state["claude_block"] and (not integ.get("table_match") or state.get("iso_unverified") or
                         state.get("iso_tun") != self.probes.tun_interface() or
+                        state.get("iso_identity") != self.inspector().identity() or
+                        state.get("iso_binding") != self.probes.tun_binding(state.get("iso_tun")) or
                         self.clock() - self._claude_table["at"] >= CLAUDE_TABLE_EVERY):
                     self.fill_claude_table(state, reloaded=not integ.get("table_match"))
                     self.write_state(state)
@@ -561,11 +567,13 @@ class Service:
                 guard.update(last_verified=0, observations={})
                 snapshots.commit(state, guard)
                 self._path_changed = False
-            # Do not lose a fast-path observation to a second, successful sample.
-            if self._fast_finding and guard["enabled"] and not state["claude_block"]:
-                item = self._fast_finding
-                guard.update(last_findings=[item["text"]], observations={}, last_verified=0)
-                self._lock(state, guard, [item])
+            self._consume_direct(state, guard)
+            urgent = [self._fast_finding] if self._fast_finding else []
+            self._check_direct(state, guard, urgent)
+            if urgent and guard["enabled"] and not state["claude_block"]:
+                guard.update(last_check=int(self.clock()), last_findings=[x["text"] for x in urgent],
+                             observations={}, last_verified=0)
+                self._lock(state, guard, urgent)
                 self._fast_finding = None
                 return guard
             self._fast_finding = None
@@ -573,22 +581,33 @@ class Service:
             findings, obs = self.observe(state, integ)
             self._watch_error = None
             guard["check_error"] = self._config_error
+            # Do not wait for background DNS or extra I/O to act on a bad exit.
+            if not any(f["key"] in policy.IMMEDIATE for f in findings):
+                if self.dns_safety_valve(state, obs):
+                    integ = self.ensure_rules(state)
+                    obs["integrity"] = integ
+                self.track_flclash(state, obs)
+                self.check_exemption(state, obs)
+            self.direct_housekeeping(state, obs)
+            obs["dns_block"] = bool(state.get("dns_block"))
+            if self._consume_direct(state, guard):
+                self._check_direct(state, guard, findings)
+                if not any(f["key"] in policy.IMMEDIATE for f in findings):
+                    integ = self.ensure_rules(state)
+                    obs["integrity"] = integ
+                    if not integ["complete"] or not integ.get("token_live"):
+                        findings.append(events.finding("killswitch", "后台地址表未能完成核验"))
             if (guard["enabled"] and not state["claude_block"]
                     and any(f["key"] in policy.IMMEDIATE for f in findings)):
                 guard.update(last_check=int(self.clock()), last_findings=[x["text"] for x in findings],
                              observations=obs, duration=round(self.clock() - started, 1))
                 self._lock(state, guard, findings)
-                self.direct_housekeeping(state, obs)
                 return guard
-            if self.dns_safety_valve(state, obs):
-                integ = self.ensure_rules(state)
-            self.direct_housekeeping(state, obs)
-            self.track_flclash(state, obs)
-            self.check_exemption(state, obs)
-            obs["dns_block"] = bool(state.get("dns_block"))
+            if self.direct_on(state) and not domains.confirmed(state.get("direct_check")):
+                obs["direct_unverified"] = True
             now = self.clock()
             previous = guard["observations"]
-            if previous and (previous.get("policy_key") != obs["policy_key"] or previous.get("tun") != obs["tun"]):
+            if policy.path_replaced(previous, obs):
                 guard["last_verified"] = 0
             if policy.verified(obs, now) and not findings and not self._config_error:
                 guard["last_verified"] = obs["checked_at"]
@@ -641,11 +660,33 @@ class Service:
             else:
                 if guard["bad_streak"] == 1 and not state["claude_block"]:
                     events.add("suspect", "发现异常，等待同类异常再次确认", findings)
-                stamp = self._config_stamp()
-                grant = (policy.flow_grant(state, guard, self.cfg, stamp, now)
-                         if stamp == self._cfg_stamp else None)
-                snapshots.commit(state, guard, flow_grant=grant)
+                self._publish_decision(state, guard)
             return guard
+
+    def _publish_decision(self, state, guard):
+        """Recheck the live path after bookkeeping, at the single grant writer."""
+        now = self.clock()
+        obs = guard["observations"]
+        grant = policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, now)
+        if grant:
+            changed = self.inspector().confirm_path(obs)
+            if self._config_stamp() != self._cfg_stamp or not policy.fresh(obs["checked_at"], self.clock()):
+                changed.append(events.finding("unverified", "设置变化或出口核验过期"))
+            if changed:
+                guard.update(last_verified=0, last_findings=[x["text"] for x in changed])
+                self._lock(state, guard, changed + [events.finding("unverified", "发布前核验失效")])
+                return
+        if self._consume_direct(state, guard):
+            # DNS completed during final validation. Never publish an older decision.
+            findings = []
+            self._check_direct(state, guard, findings)
+            if findings:
+                guard["last_findings"] = [x["text"] for x in findings]
+                self._lock(state, guard, findings)
+            else:
+                self._resample = True
+            return
+        snapshots.commit(state, guard, flow_grant=grant)
 
     def _restrict(self, state, guard):
         # Commit the restrictive intent FIRST. Process enforcement must not wait
@@ -730,11 +771,15 @@ class Service:
         if not state["claude_block"] or not state["core_gid"]:
             raise UserError("未能核对当前隔离策略，拒绝解锁")
         findings, obs = self.observe(state, integ, require=True)
+        if self.direct_on(state) and not domains.confirmed(state.get("direct_check")):
+            findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
         if not findings and not policy.verified(obs, self.clock()):
             findings.append(events.finding("unverified", "出口核验已过期，保持隔离"))
         if not findings and (self._config_stamp() != self._cfg_stamp or self.inspector().identity() != obs["identity"]):
             findings.append(events.finding("core", "代理或设置发生变化，保持锁定"))
         if not findings and (state.get("iso_tun") != obs.get("tun") or
+                             state.get("iso_identity") != obs.get("identity") or
+                             state.get("iso_binding") != obs.get("tun_binding") or
                              not self.integrity(state)["complete"] or not self.token_live()):
             findings.append(events.finding("killswitch", "核验期间隔离规则变化，保持锁定"))
         if findings:
@@ -756,7 +801,7 @@ class Service:
                 raise pfrules.PFError("解除后的防火墙规则未通过核验")
             if (self.foreign_permits(direct=bool(target["direct"]), tunnel=obs["tun"])
                     or (self.probes.tun_interface(), self.probes.route_interface()) != (obs["tun"], obs["route"])
-                    or self.inspector().identity() != obs["identity"]
+                    or self.inspector().confirm_path(obs)
                     or not policy.verified(obs, self.clock()) or self._config_stamp() != self._cfg_stamp):
                 raise UserError("核验期间网络或设置发生变化，保持隔离")
             snapshots.commit(target, released)
@@ -892,6 +937,7 @@ class Service:
             initializing = (not obs and guard["last_check"] == 0 and not guard["check_error"]
                             and policy.fresh(guard["last_verified"], self.clock()))
             identity = self.inspector().identity() if initializing else obs.get("identity")
+            binding = p.tun_binding(tun) if initializing else obs.get("tun_binding")
             result = quick.check(attempt, whitelist, still_valid=still_valid, stats=stats)
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
@@ -900,6 +946,7 @@ class Service:
                 reason = result.reason
             elif ((not initializing and obs.get("policy_key") != policy.config_key(self.cfg))
                   or identity != self.inspector().identity()
+                  or not binding or binding != p.tun_binding(tun)
                   or not same_path()):
                 reason = "代理、路由或配置变化"
             elif not policy.fresh(guard["last_verified"], self.clock()):
@@ -997,6 +1044,9 @@ class Service:
                 except Exception as exc:
                     util.log("隔离执行出错：%s" % exc, "watch")
                 try:
+                    if self._direct.ready() or self._resample:
+                        self._resample = False
+                        break
                     if not blocked and self.fast_egress_due():
                         util.log("快速核验发现变化，立即处理", "watch")
                         break  # the next full check locks on this first sighting
@@ -1145,6 +1195,8 @@ class Service:
             state["direct"] = direct
             if direct:
                 self.merge_direct(state, resolved)
+                if not resolved or not domains.confirmed(state.get("direct_check")):
+                    raise UserError("尚未验证 Claude 主站地址或发现异常网段，未切换防火墙")
             problems, after, physical = [], None, []
             for dns_block in attempts:
                 state["dns_block"] = dns_block
@@ -1488,8 +1540,8 @@ class Service:
                 out("ℹ️ 代理断开时：允许直连（Claude 立即隔离，代理恢复且检查通过后自动解除）")
                 row(bool(state.get("direct_block")), "Claude 其他地址拦截表", "%d 个地址" % len(state.get("direct_block") or {}))
                 check = state.get("direct_check") or {}
-                row(bool(check) and not check.get("moved"), "Claude 主站解析在 Anthropic 网段内",
-                    ("尚未核对" if not check else "、".join(check.get("moved") or []) or
+                row(domains.confirmed(check), "Claude 主站解析在 Anthropic 网段内",
+                    ("主站解析未完成" if not check.get("primary") and not check.get("moved") else "、".join(check.get("moved") or []) or
                      "%s 核对（%s）" % (time.strftime("%m-%d %H:%M", time.localtime(check.get("at", 0))),
                                      "经代理 DoH" if check.get("via") == "doh" else "系统 DNS")))
                 with util.StateLock():  # the daemon must not reload the table during the test

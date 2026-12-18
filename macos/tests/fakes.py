@@ -146,9 +146,11 @@ class FakeProbes:
         self.egress_ip = "203.0.113.10"
         self.claude_ip = "203.0.113.10"
         self.why = {}
-        self.cores = [{"pid": 50, "uid": 0, "gid": 20, "comm": "/Applications/FlClash.app/Contents/MacOS/FlClashCore",
+        self.cores = [{"pid": 50, "uid": 0, "gid": 20, "start": (1700000000, 123),
+                       "comm": "/Applications/FlClash.app/Contents/MacOS/FlClashCore",
                        "privileged": True}]
         self.tun = "utun5"
+        self.tun_id = "test-tun-id"
         self.physical = ["en0"]
         self.bypass = False
         self.dns = True
@@ -183,11 +185,22 @@ class FakeProbes:
         if answers is None:
             answers = {"claude.ai": ["160.79.104.10"], "assets.claude.ai": ["34.120.108.227"],
                        "claude.usercontent.com": ["23.239.4.93", "2600:3c01::1"]}
-        return {d: list(answers.get(d, [])) for d in domains}
+        from netguard.direct import Answers
+        result = Answers(domains)
+        for d in domains:
+            result[d] = list(answers.get(d, []))
+            if result[d]:
+                result.confirmed.update((d, v) for v in (4, 6))
+        return result
 
     def tun_addresses(self, domains, resolver="1.1.1.1"):
         self.resolve_calls += 1
         return list(self.fake_ips)
+
+    def isolation_records(self, domains, interface):
+        addresses = self.tun_addresses(domains)
+        return {(name, family): tuple(ip for ip in addresses if (":" in ip) == (family == "AAAA"))
+                for name in domains for family in ("A", "AAAA")}
 
     def egress(self, url, max_time=8):
         self.egress_calls = getattr(self, "egress_calls", 0) + 1
@@ -205,6 +218,9 @@ class FakeProbes:
 
     def tun_interface(self):
         return self.tun
+
+    def tun_binding(self, tun):
+        return self.tun_id if tun and tun == self.tun else None
 
     def physical_interfaces(self):
         return list(self.physical)

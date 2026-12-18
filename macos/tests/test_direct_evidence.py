@@ -1,0 +1,154 @@
+"""Replay background DoH completion orders without a resolver or a real pf instance."""
+import json
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from test_direct_mode import enabled
+from netguard import claude, config, direct, paths, probes, service
+
+BAD = "198.51.100.44"
+OTHER = "198.51.100.45"
+GOOD = "160.79.104.10"
+AUX = "assets.claude.ai"
+HOST = "claude.ai"
+
+
+class Decisions(unittest.TestCase):
+    def setUp(self):
+        self.s, self.pf, self.p, self.clock, self.kills, _ = enabled(
+            self, exit_check="claude", require_claudeguard=False)
+        self.s.tick()
+        self.assertTrue(self.snapshot()["flow_grant"])
+
+    def snapshot(self):
+        return json.loads(Path(paths.STATE).read_bytes())
+
+    def refresh(self, answers):
+        self.p.public_answers = answers
+        self.clock.advance(service.DIRECT_REFRESH + 1)
+        self.s.tick()
+        return self.snapshot()
+
+    def test_same_tick_restricts_before_kill(self):
+        self.s._killer = lambda: self.assertIsNone(self.snapshot()["flow_grant"]) or 0
+        s = self.refresh({HOST: [BAD], AUX: [OTHER]})
+        self.assertEqual(s["direct_check"]["moved"], [BAD])
+        self.assertTrue(s["guard"]["lockdown"] and s["claude_block"])
+        self.assertIn(BAD, self.pf.direct)
+        self.assertIsNone(s["flow_grant"])
+
+    def test_completed_before_tick_never_waits_for_exit_probe(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.refresh({HOST: [BAD]})
+        jobs.pop()()
+        self.assertTrue(self.s._direct.ready())
+        self.p.claude_egress = lambda *a, **kw: self.fail("slow check before urgent lockdown")
+        self.s.tick()
+        self.assertTrue(self.snapshot()["guard"]["lockdown"])
+
+    def test_completed_inside_exit_probe_is_not_deferred(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.refresh({HOST: [BAD]})
+        old = self.p.claude_egress
+        self.p.claude_egress = lambda *a, **kw: jobs.pop()() or old(*a, **kw)
+        self.s.tick()
+        self.assertTrue(self.snapshot()["guard"]["lockdown"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+
+    def test_auxiliary_answer_cannot_clear_missing_main_or_unlock(self):
+        self.refresh({HOST: [BAD]})
+        self.clock.advance(service.DIRECT_KEEP)
+        s = self.refresh({AUX: [OTHER]})
+        self.assertFalse(direct.confirmed(s["direct_check"]))
+        self.assertEqual(s["direct_check"]["moved"], [BAD])
+        self.assertIn(BAD, self.pf.direct)
+        with self.assertRaises(service.UserError):
+            self.s.release(out=lambda *_: None)
+        self.refresh({HOST: [GOOD]})
+        self.assertTrue(self.snapshot()["guard"]["lockdown"])
+        self.s.release(out=lambda *_: None)
+        self.assertFalse(self.snapshot()["guard"]["lockdown"])
+
+    def test_incomplete_answer_cannot_clear_another_host_or_same_host(self):
+        self.refresh({"www.claude.ai": [BAD], HOST: [OTHER]})
+        s = self.refresh({HOST: [GOOD]})
+        self.assertEqual(s["direct_check"]["moved"], [BAD])
+        source = self.p.resolve_public
+        def missing_v6(*args, **kwargs):
+            a = source(*args, **kwargs)
+            a.confirmed.discard(("www.claude.ai", 6))
+            return a
+        self.p.resolve_public = missing_v6
+        s = self.refresh({HOST: [GOOD], "www.claude.ai": [GOOD]})
+        self.assertEqual(s["direct_check"]["moved"], [BAD])
+
+    def test_legacy_violation_needs_full_confirmation(self):
+        st = self.s.read_state()
+        st["direct_check"] = dict(moved=[BAD], at=self.clock())
+        self.p.public_answers = {HOST: [GOOD]}
+        self.s.merge_direct(st, self.s.resolve_direct_hosts("doh"))
+        self.assertEqual(st["direct_check"]["moved"], [BAD])
+        self.p.public_answers = {h: [GOOD] for h in claude.MAIN_HOSTS}
+        self.s.merge_direct(st, self.s.resolve_direct_hosts("doh"))
+        self.assertEqual(st["direct_check"]["moved"], [])
+
+    def test_reload_failure_cannot_lose_violation(self):
+        with patch.object(self.s.pf, "load", side_effect=service.pfrules.PFError("test")):
+            s = self.refresh({HOST: [BAD]})
+        self.assertIsNone(s["flow_grant"])
+        self.assertTrue(s["guard"]["lockdown"])
+        self.assertEqual(s["direct_check"]["moved"], [BAD])
+        self.s.tick()
+        self.assertIn(BAD, self.pf.direct)
+
+    def test_missing_answer_withholds_grant_then_recovers(self):
+        self.clock.advance(service.DIRECT_REFRESH - 4)
+        self.s.tick()
+        self.clock.advance(5)
+        self.p.public_answers = {AUX: [OTHER]}
+        self.s.tick()
+        s = self.snapshot()
+        self.assertFalse(s["direct_check"]["primary"])
+        self.assertIsNone(s["flow_grant"])
+        self.assertFalse(s["guard"]["lockdown"])
+        self.assertFalse(self.s.verify(out=lambda *_: None))
+        self.clock.advance(direct.RETRY + 1)
+        self.p.public_answers = {HOST: [GOOD]}
+        self.s.tick()
+        self.assertTrue(self.snapshot()["flow_grant"])
+        self.assertFalse(self.kills)
+
+    def test_missing_or_moved_main_cannot_enable(self):
+        for answers in ({AUX: [OTHER]}, {HOST: [BAD]}, {}):
+            with self.subTest(answers=answers):
+                self.p.public_answers = answers
+                prior = self.pf.anchor_text
+                with self.assertRaises(service.UserError):
+                    self.s.enable(out=lambda *_: None)
+                self.assertEqual(prior, self.pf.anchor_text)
+
+
+class Resolver(unittest.TestCase):
+    def answer(self, errors=None):
+        def run(args, **kwargs):
+            v4 = args[-1].endswith("=A")
+            data = {"Status": 0, "TC": False, "Question": [{"name": HOST + ".", "type": 1 if v4 else 28}]}
+            if v4:
+                data["Answer"] = [{"type": 1, "data": GOOD}]
+            else:
+                data.update(errors or {})
+            return subprocess.CompletedProcess(args, 0, json.dumps(data))
+        cfg = config.validate({})
+        answers = probes.Probes(cfg, runner=run).resolve_public([HOST])
+        return direct.assess(answers, cfg, 1, 'doh')
+
+    def test_clean_empty_aaaa_is_valid_but_not_a_timeout_or_unrelated_reply(self):
+        self.assertIn(HOST, self.answer()["complete"])
+        for failure in [{"TC": True}, {"Status": 2}, {"Question": []}, {"Answer": [{}]},
+                        {"Question": [{"name": AUX, "type": 28}]}]:
+            with self.subTest(failure=failure):
+                self.assertNotIn(HOST, self.answer(failure)["complete"])

@@ -951,7 +951,8 @@ class ShutdownLockTests(unittest.TestCase):
 class FakeCores:
     @staticmethod
     def healthy():
-        return [{"pid": 51, "uid": 0, "gid": 20, "comm": "FlClashCore", "privileged": True}]
+        return [{"pid": 51, "uid": 0, "gid": 20, "start": (1700000002, 123),
+                 "comm": "FlClashCore", "privileged": True}]
 
 
 class ReleaseTests(unittest.TestCase):

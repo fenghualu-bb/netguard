@@ -546,35 +546,46 @@ def claudeguard_running(read_state=None):
 
 def follow_claudeguard(policy, state, now, pin_path=PIN, installer=None, running=claudeguard_running,
                        sleep=time.sleep):
-    pin = util.read_json(pin_path, None)
-    if not policy.get("claudeguard") or not isinstance(pin, dict):
+    from . import pkgtrust
+    import subprocess
+    import tempfile
+    if not policy.get("claudeguard"):
         return {"action": "off", "note": "未启用"}
-    version = str(pin.get("version"))
-    if pin.get("kind") != "pkg":
-        return {"action": "keep", "version": version, "note": "已验证版本是源码安装，保持现状"}
+    pin = util.read_json(pin_path, None) if pkgtrust.protected(pin_path) else None
+    if isinstance(pin, dict) and pin.get("kind") == "source":
+        return {"action": "keep", "version": pin.get("version"), "note": "已验证版本是源码安装，保持现状"}
+    if (not isinstance(pin, dict) or pin.get("kind") != "pkg"
+            or not pkgtrust.trusted(pin, state.get("claudeguard_installed"))):
+        return {"action": "hold", "note": "ClaudeGuard 版本、签名来源或文件权限未通过核验，暂停安装"}
+    version = pin["version"]
     if state.get("claudeguard_installed") == version:
         return {"action": "current", "version": version, "note": "已是已验证版本"}
     if version in (state.get("claudeguard_bad") or []):
         return {"action": "skip", "version": version, "note": "这个版本安装后没能正常运行，已停止重试"}
-    target = os.path.join(WORK, "ClaudeGuard-%s.pkg" % version)
-    os.makedirs(WORK, mode=0o700, exist_ok=True)
     try:
         if installer is None:
-            download(pin["url"], target)
-            if sha256(target) != pin["sha256"]:
-                raise UpdateError("ClaudeGuard 安装包的哈希不符，拒绝安装")
-            result = run(["/usr/sbin/installer", "-pkg", target, "-target", "/"], timeout=900)
-            if result.returncode != 0:
-                raise UpdateError("installer 失败：%s" % (result.stderr or result.stdout).strip()[-200:])
+            os.makedirs(WORK, mode=0o700, exist_ok=True)
+            if not pkgtrust.protected(WORK, folder=True):
+                raise UpdateError("更新目录权限异常")
+            with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+                target = os.path.join(tmp, "ClaudeGuard.pkg")
+                download(pin["url"], target)
+                if sha256(target) != pin["sha256"]:
+                    raise UpdateError("ClaudeGuard 安装包的哈希不符，拒绝安装")
+                if not pkgtrust.signed(target, pin["installer_team_id"], run):
+                    raise UpdateError("ClaudeGuard 安装包签名或发布者核验失败")
+                if (not pkgtrust.protected(pin_path) or util.read_json(pin_path) != pin
+                        or sha256(target) != pin["sha256"]):
+                    raise UpdateError("核验期间 ClaudeGuard 安装来源发生变化")
+                result = run(["/usr/sbin/installer", "-pkg", target, "-target", "/"], timeout=900)
+                if result.returncode != 0:
+                    raise UpdateError("installer 失败：%s" % (result.stderr or result.stdout).strip()[-200:])
         else:
             installer(pin)
-    except (UpdateError, KeyError, OSError) as exc:
+    except (UpdateError, KeyError, OSError, subprocess.SubprocessError) as exc:
         state.setdefault("claudeguard_bad", []).append(version)
         tell("ClaudeGuard 自动升级失败", str(exc)[:180])
         return {"action": "failed", "version": version, "note": str(exc)}
-    finally:
-        if os.path.exists(target):
-            os.unlink(target)
     for _ in range(24):
         if running():
             state["claudeguard_installed"] = version

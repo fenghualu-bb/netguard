@@ -298,7 +298,10 @@ class UpdateFlowTests(Base):
 class ClaudeGuardFollowTests(Base):
     def pin(self, **kw):
         path = os.path.join(self.root, "pin.json")
-        data = {"kind": "pkg", "version": "2.2", "url": "https://x/ClaudeGuard.pkg", "sha256": "0" * 64}
+        base = "https://github.com/fenghualu-bb/netguard/releases/download/claudeguard-2.2/"
+        data = dict(kind="pkg", version="2.2", url=base + "ClaudeGuard.pkg", sha256="0" * 64,
+                    source_url=base + "ClaudeGuard-2.2-source.tar.gz", source_sha256="1" * 64,
+                    upstream_tag="v2.2", upstream_commit="a" * 40, installer_team_id="EXAMPLE123")
         data.update(kw)
         with open(path, "w") as stream:
             json.dump(data, stream)
@@ -331,6 +334,57 @@ class ClaudeGuardFollowTests(Base):
             out = updater.follow_claudeguard(POLICY, st, 0, pin_path=self.pin())
         self.assertEqual(out["action"], "failed")
         self.assertIn("哈希不符", out["note"])
+
+    def test_old_or_malformed_pin_cannot_trigger_download(self):
+        with mock.patch.object(updater, "download", side_effect=AssertionError("unexpected download")):
+            p = Path(self.pin())
+            old = json.loads(p.read_text())
+            for field in ("installer_team_id", "upstream_commit", "source_sha256"):
+                del old[field]
+            p.write_text(json.dumps(old))
+            self.assertEqual(updater.follow_claudeguard(POLICY, {}, 0, pin_path=p)["action"], "hold")
+            for change in (dict(version="../x"), dict(upstream_tag="v2.6"), dict(installer_team_id=""),
+                           dict(url="https://example.invalid/ClaudeGuard.pkg"), dict(upstream_commit="missing"),
+                           dict(source_url="https://example.invalid/source.tar.gz")):
+                with self.subTest(change=change):
+                    self.assertEqual(updater.follow_claudeguard(POLICY, {}, 0, pin_path=self.pin(**change))["action"],
+                                     "hold")
+            state = dict(claudeguard_installed="2.10")
+            self.assertEqual(updater.follow_claudeguard(POLICY, state, 0, pin_path=self.pin())["action"], "hold")
+
+    def test_untrusted_pin_permissions_and_links_are_held(self):
+        p = Path(self.pin())
+        with mock.patch.object(updater, "download", side_effect=AssertionError("unexpected download")):
+            p.chmod(0o666)
+            self.assertEqual(updater.follow_claudeguard(POLICY, {}, 0, pin_path=p)["action"], "hold")
+            p.chmod(0o644)
+            link = p.with_name("symlink")
+            link.symlink_to(p)
+            self.assertEqual(updater.follow_claudeguard(POLICY, {}, 0, pin_path=link)["action"], "hold")
+
+    def test_authenticate_exact_installer_before_use(self):
+        import hashlib
+        import subprocess
+        package = b"mock package"
+        path = self.pin(sha256=hashlib.sha256(package).hexdigest())
+        signer = "Developer ID Installer: Example (EXAMPLE123)"
+        for failure in ["signer", "pkgutil", "gatekeeper", "changed", "ok"]:
+            def run(args, **kwargs):
+                if args[1] == "--check-signature":
+                    return subprocess.CompletedProcess(args, int(failure == "pkgutil"),
+                                                       "1. " + (signer if failure != "signer" else "unsigned"), "")
+                if args[1] == "--assess":
+                    if failure == "changed":
+                        Path(args[-1]).write_bytes(b"different")
+                    return subprocess.CompletedProcess(args, int(failure == "gatekeeper"), "", "origin=" + signer)
+                self.assertEqual((failure, args[0]), ("ok", "/usr/sbin/installer"))
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with self.subTest(failure=failure), mock.patch.object(updater, "run", side_effect=run), \
+                    mock.patch.object(updater, "download", lambda u, p: Path(p).write_bytes(package)):
+                result = updater.follow_claudeguard(POLICY, {}, 0, pin_path=path, running=lambda: True)
+                self.assertEqual(result["action"], "installed" if failure == "ok" else "failed")
+                self.assertEqual(list(Path(updater.WORK).iterdir()), [])
 
     def test_shipped_pin_is_valid(self):
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

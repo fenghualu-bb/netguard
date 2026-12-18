@@ -16,8 +16,38 @@ class Inspector:
             profile = self.probes.proxy_config(cores)
         keys = ("pid", "start", "uid", "gid", "path", "comm", "privileged", "proxy_client")
         rows = [[core.get(k) for k in keys] for core in cores]
-        context = [rows, {k: profile.get(k) for k in ("client", "mode", "mtime", "ports", "mixed_port", "ambiguous")}]
+        binding = ("client", "mode", "path", "source", "mtime", "profile_stamp", "ports", "mixed_port",
+                   "ambiguous", "unstable")
+        context = [rows, {k: profile.get(k) for k in binding}]
         return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _started(core):
+        start = core.get("start")
+        return (isinstance(start, (tuple, list)) and len(start) == 2
+                and all(type(n) is int for n in start) and start[0] > 0 and 0 <= start[1] < 1_000_000)
+
+    @staticmethod
+    def _invalidate(obs, reason):
+        # Never reuse the old exit as evidence for the replacement path. A
+        # definitive non-whitelisted exit is retained separately in findings.
+        obs.update(path_changed=True, egress=None, egress_ok=False, egress_why=reason,
+                   claude_egress=None, claude_egress_ok=False, claude_egress_why=reason)
+
+    def confirm_path(self, obs, *, identity=None):
+        """Recheck a sample after I/O and again just before publishing a grant."""
+        changes = []
+        if identity is None:
+            identity = self.identity()
+        if identity != obs.get("identity") or obs.get("policy_key") != policy.config_key(self.cfg):
+            changes.append(events.finding("core", "核验期间代理内核或配置发生变化"))
+        tun = self.probes.tun_interface()
+        if (not tun or tun != obs.get("tun") or tun != obs.get("route") or self.probes.route_interface() != tun
+                or not obs.get("tun_binding") or self.probes.tun_binding(tun) != obs["tun_binding"]):
+            changes.append(events.finding("tun", "核验期间 TUN 或路由发生变化"))
+        if changes:
+            self._invalidate(obs, changes[0]["text"])
+        return changes
 
     @staticmethod
     def because(why):
@@ -37,7 +67,8 @@ class Inspector:
         route = self.probes.route_interface()
         proxy_up = bool(tun) and route == tun
         obs.update(tun=tun, route=route, proxy_up=proxy_up, policy_key=policy.config_key(cfg))
-        before = self.identity() if require else None
+        if proxy_up:
+            obs.update(identity=self.identity(), tun_binding=self.probes.tun_binding(tun))
         direct_down = policy.direct_on(state) and not proxy_up
         obs["proxy_down_direct"] = direct_down
         if direct_down:
@@ -63,8 +94,15 @@ class Inspector:
             isolated = bool(state.get("claude_block"))
             if isolated and not state.get("killswitch"):
                 cip, cwhy = None, "锁定期间断网保护未开启，暂停 Claude 出口核验"
-            elif not tun or route != tun or self.probes.route_interface() != tun:
+            elif not proxy_up:
                 cip, cwhy = None, "未确认公网路由经过 TUN，暂停 Claude 出口核验"
+            elif (not obs["tun_binding"] or self.probes.tun_interface() != tun
+                  or self.probes.route_interface() != tun):
+                # Even a brief route change invalidates the sample if the
+                # original route comes back before the final check.
+                cip, cwhy = None, "核验期间 TUN 或路由发生变化"
+                self._invalidate(obs, cwhy)
+                f.append(events.finding("tun", cwhy))
             else:
                 cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=isolated)
                 cwhy = self.probes.why.get("claude") if not cip else None
@@ -77,9 +115,9 @@ class Inspector:
                 f.append(events.finding("egress_claude", "claude.ai 出口 %s 不在白名单" % cip))
         cores = self.probes.find_core()
         fl = self.probes.proxy_config(cores)
-        obs["identity"] = self.identity(cores, fl)
-        if require and before != obs["identity"]:
-            f.append(events.finding("core", "核验期间代理内核或配置发生变化"))
+        identity = self.identity(cores, fl)
+        if not proxy_up:
+            obs["identity"] = identity
         client = fl.get("client") or "代理"
         privileged = [core for core in cores if core["privileged"]]
         core = next(iter(privileged or cores), {})
@@ -101,6 +139,10 @@ class Inspector:
             f.append(events.finding("core", "%s 内核未获授权（TUN 未开启），断网保护会拦住它的流量" % client + (
                 "。FlClash 刚从 %s 更新到 %s，请在 FlClash 里重新开启 TUN 并按提示输入密码授权内核"
                 % (state.get("flclash_authorized_version"), version) if reauth else "")))
+        elif not self._started(core) or fl.get("unstable"):
+            reason = "无法核实代理内核启动时间" if not self._started(core) else "读取期间代理配置发生变化或无法核实"
+            f.append(events.finding("core", reason))
+            self._invalidate(obs, reason)
         elif state.get("killswitch") and {c["gid"] for c in privileged} != {state.get("core_gid")}:
             f.append(events.finding("core", "代理内核身份与当前断网规则不一致，保持锁定"))
         if direct_down:
@@ -181,9 +223,8 @@ class Inspector:
                                   % ("、".join(cg.get("app_installed") or []), cg.get("app_path")))
                 if broken:
                     f.append(events.finding("claude_path", "；".join(broken)))
-        if tun and not direct_down and (self.probes.tun_interface(), self.probes.route_interface()) != (tun, route):
-            obs["path_changed"] = True
-            f.append(events.finding("tun", "核验期间 TUN 或路由发生变化，保持锁定"))
+        if proxy_up and not obs.get("path_changed"):
+            f.extend(self.confirm_path(obs, identity=identity))
         if len(cores) > 1 and not fl.get("ambiguous"):
             f.append(events.finding("core", "未确认唯一运行的代理内核"))
         return f, obs

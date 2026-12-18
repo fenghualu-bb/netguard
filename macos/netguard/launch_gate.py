@@ -111,7 +111,9 @@ class Gate:
                   and not cg.get("network_blocked") and cg.get("network_ok") is not False,
                   "ClaudeGuard 尚未放行。")
         check(obs["flclash"]["mode"] == "global", "安全启动需要确认代理正在全局模式运行。")
-        binding = (obs["identity"], obs["tun"], obs["claude_egress"])
+        # Old snapshots have no instance proof. Wait for the first new tick.
+        check(bool(obs.get("tun_binding")), "等待后台核实当前 TUN 网卡身份。")
+        binding = (obs["identity"], obs["tun"], obs["claude_egress"], obs["tun_binding"])
         check(self.binding is None or binding == self.binding, "代理、隧道或出口已变化，请重新核验后启动。")
         self.binding = binding
         self.last_verified = verified
@@ -130,6 +132,7 @@ class Gate:
         check(profile.get("mode") == "global" and profile.get("client") in ("FlClash", "Clash Verge")
               and obs["identity"] == Inspector(self.cfg, p, None, self.clock).identity([core], profile)
               and p.tun_interface() == obs["tun"] == p.route_interface()
+              and p.tun_binding(obs["tun"]) == obs["tun_binding"]
               and (p.wake_time() or 0) < self.last_verified, "代理配置或 TUN 路由已变化，等待下一次检查。")
         self.pid = core["pid"]
         port = port_for(p, profile)

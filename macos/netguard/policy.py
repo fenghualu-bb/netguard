@@ -3,6 +3,8 @@ import hashlib
 import json
 import math
 
+from . import direct as domains
+
 CONFIRM = 2
 EXIT_TTL = 30
 IMMEDIATE = frozenset(("egress", "egress_claude", "proxy_down", "anthropic_moved", "unverified"))
@@ -49,8 +51,25 @@ def status_view(status, now):
     return status
 
 
+def path_replaced(previous, obs):
+    """An unreadable mode withholds authorization but cannot extend the old deadline."""
+    if obs.get("path_changed"):
+        return True
+    if not previous:
+        return False
+    if any(previous.get(k) != obs.get(k) for k in ("policy_key", "tun", "tun_binding")):
+        return True
+    if obs.get("identity") == previous.get("identity"):
+        return False
+    core, prior = obs.get("core") or {}, previous.get("core") or {}
+    if (obs.get("mode_unknown") and list(core.get("start") or ()) == list(prior.get("start") or ())
+            and all(core.get(k) == prior.get(k) for k in ("pid", "uid", "gid"))):
+        return False
+    return True
+
+
 def verified(obs, now):
-    return bool(not obs.get("mode_unknown") and not obs.get("path_changed")
+    return bool(not obs.get("direct_unverified") and not obs.get("mode_unknown") and not obs.get("path_changed")
                 and obs.get("proxy_up") is True and obs.get("tun") and obs.get("tun") == obs.get("route")
                 and obs.get("claude_egress_ok") is True
                 and (obs.get("egress_checked") is False or obs.get("egress_ok") is True)
@@ -97,6 +116,8 @@ def phase(state, guard, integrity, now):
         return "off"
     if not guard["last_check"]:
         return "initializing"
+    if (direct_on(state) and not domains.confirmed(state.get("direct_check"))):
+        return "unverified"
     if (guard["last_findings"] or not fresh(guard.get("last_verified"), now)
             or not fresh(guard["last_check"], now) or not verified(guard["observations"], now)):
         return "unverified"
