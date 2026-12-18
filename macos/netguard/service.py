@@ -761,25 +761,31 @@ class Service:
         """
         previous = guard["observations"]
         tun = previous.get("tun")
-        last_integrity = [0]
+        last_integrity = 0
 
         def reject(message, code="unverified"):
             urgent[:] = [events.finding(code, message)]
             return "invalid"
 
         def valid():
+            nonlocal last_integrity
             if (self._direct.pending or not self._recheck_current(candidate)
                     or not policy.fresh(guard["last_verified"], self.clock())):
+                reject("出口复核期间配置、解析或授权变化")
                 return False
             if self._route_events and self._route_events.wait(.001):
                 self._path_changed = True
+                reject("出口复核期间收到路由通知，需重新验证路径")
                 return False
-            if time.monotonic() - last_integrity[0] >= 1:
+            if time.monotonic() - last_integrity >= 1:
                 if not self.integrity(state)["complete"] or not self.token_live():
                     reject("出口复核期间断网保护失效", "killswitch")
                     return False
-                last_integrity[0] = time.monotonic()
-            return not self.inspector().confirm_path(dict(previous))
+                last_integrity = time.monotonic()
+            if self.inspector().confirm_path(dict(previous)):
+                reject("出口复核期间代理身份或隧道发生变化")
+                return False
+            return True
 
         review = recheck.SessionReview(candidate, guard["last_verified"], self.clock,
                                       self.probes, self.cfg, valid)
@@ -789,16 +795,19 @@ class Service:
         row = self._quick_history[-1]
         row["outcome"] = "reviewing"
         state["timeout_review_until"] = review.until
-        reject("出口复核条件发生变化或未能按时完成，保持隔离")
+        reject("出口复核未按时完成，保持隔离")
         outcome = "unverified"
         try:
             snapshots.commit(state, guard)
             candidate.version = recheck.revision()
             status = self._publish()
             if (status.get("phase") != "unverified" or not status["active_killswitch"]
-                    or status.get("flow_authorized") or not valid()
-                    or self.foreign_permits(direct=bool(state["direct"]), tunnel=tun)):
+                    or status.get("flow_authorized")):
+                return reject("出口复核前未确认防护状态")
+            if not valid():
                 return "invalid"
+            if self.foreign_permits(direct=bool(state["direct"]), tunnel=tun):
+                return reject("复核时发现可能绕过隔离的规则", "pf_bypass")
             findings, obs = self.inspector().observe(state, status["integrity"], require=True, review=review)
             sample = review.sample
             if sample and sample.ip and sample.ip != candidate.exit_ip:
@@ -812,12 +821,20 @@ class Service:
             if risks:
                 urgent.extend(risks)
                 return "invalid"
-            if (not sample or sample.changed or review.interrupted or not candidate.same_path(obs)
-                    or not valid() or review.remaining() <= 0):
+            if review.interrupted or not sample or sample.changed:
+                if sample and sample.reason and sample.reason != "复核条件已变化":
+                    # Probe reasons are fixed categories. Do not surface raw responses.
+                    return reject("复核探测失败（%s），保持隔离" % sample.reason)
+                return "invalid"
+            if not candidate.same_path(obs):
+                return reject("出口复核无法确认原路径，保持隔离")
+            if not valid() or review.remaining() <= 0:
                 return "invalid"
             integ = self.integrity(state)
             integ["token_live"] = self.token_live()
-            if not integ["complete"] or not integ["token_live"] or not valid() or review.remaining() <= 0:
+            if not integ["complete"] or not integ["token_live"]:
+                return reject("出口复核期间断网保护失效", "killswitch")
+            if not valid() or review.remaining() <= 0:
                 return "invalid"
             if not sample.ip and sample.timed_out:
                 urgent[:] = [events.finding("unverified", "快检和复核均超时，未能确认 Claude 出口")]
@@ -825,15 +842,16 @@ class Service:
             if (findings or not policy.verified(obs, self.clock()) or obs.get("claude_egress") != candidate.exit_ip
                     or obs["checked_at"] < int(candidate.started) or self._direct.pending
                     or (self.direct_on(state) and not domains.recovered(state["direct_check"], obs))):
-                return "invalid"
+                return reject("出口复核未通过完整检查，保持隔离")
             obs.update(integrity=integ, dns_block=bool(state.get("dns_block")))
             # Use the full sample and the regular grant writer, never
             # restore the previous grant or treat the fast trace as one.
             state.pop("timeout_review_until")
             proposed = dict(guard)
             policy.record_sample(state, proposed, self.cfg, obs, findings, candidate.started, self.clock())
-            if (findings or not policy.flow_grant(state, proposed, self.cfg, self._cfg_stamp, self.clock())
-                    or not valid() or review.remaining() <= 0):
+            if findings or not policy.flow_grant(state, proposed, self.cfg, self._cfg_stamp, self.clock()):
+                return reject("出口复核未取得新授权，保持隔离")
+            if not valid() or review.remaining() <= 0:
                 return "invalid"
             if not self._publish_decision(state, proposed, review=review):
                 return "invalid"
@@ -844,7 +862,7 @@ class Service:
             return "verified"
         except Exception as exc:
             util.log("出口复核失败（%s）" % type(exc).__name__, "watch")
-            return "invalid"
+            return reject("出口复核运行出错，保持隔离")
         finally:
             state.pop("timeout_review_until", None)
             row["outcome"] = outcome

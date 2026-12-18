@@ -209,7 +209,9 @@ def diagnostics():
     obs = guard.get('observations') or {}
     codes = ('proxy_down', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
     tags = ('快速核验', '主站', '超时', '出口没有有效', '路径', '配置变化', '授权变化', '过期', '复核',
-            '目标路由', '没有取得唯一', '检测页', '核验出错', '连接', '发布前', '不一致', '响应不完整')
+            '目标路由', '没有取得唯一', '检测页', '核验出错', '连接', '发布前', '不一致', '响应不完整',
+            '路由通知', '代理身份', '未按时', '未确认防护', '探测失败', '完整检查', '新授权', '运行出错',
+            'TLS', '对方没有', '请求失败', '返回', '解析', '耗时过长', '断网保护')
     reason = ' '.join(guard.get('reasons', []))
     print('OBS reason tags', [k for k in tags if k in reason],
           'review', bool(info.get('timeout_review_until')),

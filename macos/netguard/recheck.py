@@ -169,6 +169,7 @@ class SessionReview:
                     self.sample = result
                     break
                 if (not result.ip and not result.timed_out) or time.monotonic() >= deadline:
+                    self.sample = result
                     self.interrupted = True
                     break
                 answers.append(result)
