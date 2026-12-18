@@ -11,6 +11,7 @@ class Sample(NamedTuple):
     ip: str = ""
     reason: str = ""
     changed: bool = False
+    stages: dict = None
 
 
 def check(attempt, whitelist, *, still_valid=None, stats=None, clock=time.monotonic, interval=2.0, stagger=0.15):
@@ -68,6 +69,8 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, clock=time.monoto
                 number, sample = replies.get(timeout=max(0, until - clock()))
             except queue.Empty:
                 continue
+            if stats is not None and sample.stages and (sample.ip or not any(s.ip for s in results.values())):
+                stats["stages"] = dict(sample.stages)
             if stats is not None and not sample.ip:
                 stats["missing"] = True
                 if "超时" in sample.reason:

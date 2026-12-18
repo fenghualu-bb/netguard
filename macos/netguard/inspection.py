@@ -22,7 +22,7 @@ class Inspector:
         return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
-    def _started(core):
+    def started(core):
         start = core.get("start")
         return (isinstance(start, (tuple, list)) and len(start) == 2
                 and all(type(n) is int for n in start) and start[0] > 0 and 0 <= start[1] < 1_000_000)
@@ -139,8 +139,8 @@ class Inspector:
             f.append(events.finding("core", "%s 内核未获授权（TUN 未开启），断网保护会拦住它的流量" % client + (
                 "。FlClash 刚从 %s 更新到 %s，请在 FlClash 里重新开启 TUN 并按提示输入密码授权内核"
                 % (state.get("flclash_authorized_version"), version) if reauth else "")))
-        elif not self._started(core) or fl.get("unstable"):
-            reason = "无法核实代理内核启动时间" if not self._started(core) else "读取期间代理配置发生变化或无法核实"
+        elif not self.started(core) or fl.get("unstable"):
+            reason = "无法核实代理内核启动时间" if not self.started(core) else "读取期间代理配置发生变化或无法核实"
             f.append(events.finding("core", reason))
             self._invalidate(obs, reason)
         elif state.get("killswitch") and {c["gid"] for c in privileged} != {state.get("core_gid")}:

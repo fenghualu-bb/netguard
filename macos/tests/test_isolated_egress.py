@@ -34,7 +34,7 @@ class IsolatedProbeTests(unittest.TestCase):
         if argv[0] == '/usr/sbin/lsof':
             return subprocess.CompletedProcess(argv, 0, self.owner, '')
         self.assertEqual(argv[0], paths.CURL)
-        return subprocess.CompletedProcess(argv, self.curl_rc, self.curl_body, '')
+        return subprocess.CompletedProcess(argv, self.curl_rc, self.curl_body + "\n200", '')
 
     def test_same_https_endpoint_through_verified_loopback_socks(self):
         url = self.probe.cfg['claude_check_url']
@@ -316,7 +316,7 @@ class CorePortDiscoveryTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, 'p50\nu0\n', '')
         proxy = argv[argv.index('--socks5-hostname') + 1]
         ok = proxy.endswith(':7890')  # 9090 is the controller API, not SOCKS
-        return subprocess.CompletedProcess(argv, 0 if ok else 97, 'ip=203.0.113.10\n' if ok else '', '')
+        return subprocess.CompletedProcess(argv, 0 if ok else 97, 'ip=203.0.113.10\n\n200' if ok else '', '')
 
     def test_discovers_the_core_port_and_skips_non_socks_ones(self):
         self.assertEqual(self.probe.claude_egress('https://claude.ai/cdn-cgi/trace', isolated=True), '203.0.113.10')
@@ -332,6 +332,12 @@ class EgressReasonTests(unittest.TestCase):
         p = Probes(config.validate({}), runner=lambda *a, **k: queue.pop(0))
         return p
 
+    def test_full_check_requires_status_200_and_one_address(self):
+        for body in ("ip=203.0.113.10\n\n301", "ip=203.0.113.10\n\n503", "ip=203.0.113.10\n",
+                     "ip=203.0.113.10\nip=192.0.2.1\n\n200", "ip=203.0.113.10\n" + "a"*8192 + "\n200"):
+            p = self.probes(subprocess.CompletedProcess([], 0, body, ""))
+            self.assertIsNone(p.egress("https://claude.ai/cdn-cgi/trace"))
+
     def test_curl_codes_become_plain_reasons_without_curl_text(self):
         from types import SimpleNamespace as R
         p = self.probes(*[R(returncode=56, stdout="", stderr="proxy http://user:secret@host failed")] * 2)
@@ -341,7 +347,7 @@ class EgressReasonTests(unittest.TestCase):
 
     def test_one_quick_retry_for_a_transient_failure(self):
         from types import SimpleNamespace as R
-        p = self.probes(R(returncode=35, stdout="", stderr=""), R(returncode=0, stdout="ip=203.0.113.9\n", stderr=""))
+        p = self.probes(R(returncode=35, stdout="", stderr=""), R(returncode=0, stdout="ip=203.0.113.9\n\n200", stderr=""))
         self.assertEqual(p.egress("https://claude.ai/cdn-cgi/trace"), "203.0.113.9")
         self.assertEqual(p.why, {})
 
@@ -354,7 +360,7 @@ class EgressReasonTests(unittest.TestCase):
     def test_blocked_page_and_recovery(self):
         from types import SimpleNamespace as R
         p = self.probes(R(returncode=0, stdout="<html>Access denied</html>", stderr=""),
-                        R(returncode=0, stdout="ip=203.0.113.9\n", stderr=""))
+                        R(returncode=0, stdout="ip=203.0.113.9\n\n200", stderr=""))
         url = "https://claude.ai/cdn-cgi/trace"
         self.assertIsNone(p.egress(url))
         self.assertIn("拦截", p.why["claude"])

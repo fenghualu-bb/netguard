@@ -151,6 +151,19 @@ class Transport(unittest.TestCase):
                 mock.patch.object(probes.Probes, "route_interface", return_value="utun5"):
             return self.p.quick_trace(self.cfg["claude_check_url"], "utun5", time.monotonic()+2, self.stop)
 
+    def test_stage_timings_record_only_completed_parts(self):
+        x = self.trace(data="ip=" + GOOD + "\n\n200 0.020000 0.130000 0.231000")
+        self.assertEqual(x.ip, GOOD)
+        self.assertIn("resolve_ms", x.stages)
+        self.assertEqual([x.stages[k] for k in ("connect_ms", "tls_ms", "first_byte_ms")], [20, 110, 101])
+        x = self.trace(rc=28, data="\n000 0.028000 0.000000 0.000000")
+        self.assertEqual(x.reason, "超时")
+        self.assertEqual(set(x.stages), {"resolve_ms", "connect_ms"})
+        self.assertEqual(x.stages["connect_ms"], 28)
+        x = self.trace(data="ip=" + GOOD + "\n\n200 user:private")
+        self.assertFalse(x.ip)
+        self.assertNotIn("private", str(x))
+
     def test_only_pinned_tun_over_verified_tls(self):
         self.assertEqual(self.trace().ip, GOOD)
         args = self.runner.call_args.args[0]
@@ -252,6 +265,15 @@ class Enforcement(unittest.TestCase):
         self.s.tick()
         self.assertTrue(self.snapshot()["flow_grant"])
         self.assertEqual(self.snapshot()["guard"]["triggers"], 1)
+
+    def test_retry_records_its_own_completed_stages(self):
+        self.clock.advance(5)
+        timings = {"resolve_ms": 12, "connect_ms": 20, "tls_ms": 300, "first_byte_ms": 283}
+        self.p.quick_trace = mock.Mock(side_effect=[FAIL, quick.Sample(ip=GOOD, stages=timings)])
+        self.assertFalse(self.s.fast_egress_due())
+        entry, = self.s.write_status()["quick_checks"]
+        self.assertEqual(entry["stages"], timings)
+        self.assertNotIn(GOOD, str(entry))
 
     def test_recent_history_bounded_and_cannot_authorize_after_failure(self):
         for _ in range(13):

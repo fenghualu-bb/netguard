@@ -96,8 +96,10 @@ struct StatusTests {
         try expect(.warn, guardChanges: ["lockdown": NSNull()])
         let history: [[String: Any]] = [
             ["at": now - 15, "ms": 720, "attempts": 1, "timeouts": 0, "outcome": "matched"],
-            ["at": now - 10, "ms": 2825, "attempts": 2, "timeouts": 1, "outcome": "confirmed"],
-            ["at": now - 5, "ms": 3950, "attempts": 2, "timeouts": 2, "outcome": "unverified"]
+            ["at": now - 10, "ms": 2825, "attempts": 2, "timeouts": 1, "outcome": "confirmed",
+             "stages": ["first_byte_ms": 64, "tls_ms": 2143, "resolve_ms": 23, "connect_ms": 0]],
+            ["at": now - 5, "ms": 3950, "attempts": 2, "timeouts": 2, "outcome": "unverified",
+             "stages": ["resolve_ms": 9, "connect_ms": 15, "unknown": 80, "tls_ms": -1]]
         ]
         let recovered = proxy
         let isolated: [String: Any] = ["phase": "isolated", "claude_block": true, "observations": recovered,
@@ -109,6 +111,16 @@ struct StatusTests {
         precondition(model.resolution.contains("仍在隔离") && model.exitVerdict.tone == .neutral)
         precondition(!model.exitVerdict.text.contains("不在白名单"))
         precondition(model.status?.quick_checks?.map(\.label) == ["出口匹配", "波动后确认", "两次超时"])
+        let checks = model.status!.quick_checks!
+        precondition(checks[0].stageDetail == nil && checks[0].descriptionText == checks[0].detail)
+        precondition(checks[1].stageDetail == "单次请求 · 路由与解析 23 ms · TCP 连接 0 ms · TLS 握手 2143 ms · 等待首字节 64 ms")
+        precondition(checks[2].stageDetail == "单次请求 · 路由与解析 9 ms · TCP 连接 15 ms")
+        precondition(checks[2].descriptionText.contains("两次超时") && checks[2].descriptionText.contains("15 ms"))
+        let noTimings = [NSNull(), [:], ["unknown": 90]].map { value in
+            history[2].merging(["stages": value]) { _, new in new }
+        }
+        try expect(.ok, ["quick_checks": noTimings])
+        precondition(model.status?.quick_checks?.allSatisfy { $0.stageDetail == nil } == true)
         try expect(.bad, isolated, guardChanges: ["lockdown": true, "reason_codes": ["unverified"]])
         precondition(model.lockCause == .missing && !model.summaryTitle.contains("超时"))
         try expect(.bad, isolated, guardChanges: ["lockdown": true, "reason_codes": ["unverified","egress_claude"]])

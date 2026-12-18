@@ -72,9 +72,15 @@ def print_status(status, out=print):
                                             "是" if status.get("realip") else "否"))
     if status.get("direct"):
         check = status.get("direct_check") or {}
+        evidence = "待核验"
+        if check.get("moved"):
+            evidence = "✗ " + "、".join(check["moved"])
+        elif check.get("primary") is True:
+            done, total = check.get("main_complete"), check.get("main_total")
+            if done and total:
+                evidence = "✓" if done == total else "已核对 %s/%s，其他地址待确认" % (done, total)
         out("  代理断开时：允许直连（Claude 立即隔离）   拦截表：%s 个地址   主站网段核对：%s" % (
-            status.get("direct_block"), "未核对" if not check else ("✗ " + "、".join(check["moved"]))
-            if check.get("moved") else "✓"))
+            status.get("direct_block"), evidence))
     else:
         out("  代理断开时：整机断网（只剩局域网）")
     cl = status.get("claude") or {}

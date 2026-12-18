@@ -96,6 +96,9 @@ class Refresh:
         wait = REFRESH if confirmed(check) else RETRY
         if self.pending or (not self.paused and 0 <= now - last < wait):
             return
+        # Results may arrive after a config/route change, a manual update
+        # or a later synchronous enable. Keep the evidence they started with.
+        origin = {k: obs.get(k) for k in ("tun", "route", "tun_binding", "identity", "policy_key")}
         self.pending = True
         self.paused = False
         self.at = now
@@ -106,7 +109,7 @@ class Refresh:
             except Exception as exc:
                 util.log("Claude 地址解析失败（%s）" % type(exc).__name__, "direct")
                 value = {"at": int(now), "via": "doh", "answered": 0, "moved": [], "aux": []}
-            self.results.put(value)
+            self.results.put((origin, check, value))
 
         try:
             spawn(job)
@@ -114,12 +117,21 @@ class Refresh:
             self.pending = False
             raise
 
-    def take(self):
+    def take(self, current, same_path):
         try:
-            result = self.results.get_nowait()
+            origin, baseline, result = self.results.get_nowait()
         except queue.Empty:
             return None
         self.pending = False
+        try:
+            unchanged = baseline == current and not self.paused and same_path(origin)
+        except Exception:
+            unchanged = False
+        if not unchanged:
+            # Retain new denies, but a late or unbound answer cannot clear
+            # a newer finding, expire anything, or count as a fresh proof.
+            self.paused = True
+            result = dict(result, complete=[], answered=0)
         return result
 
     def ready(self):

@@ -285,7 +285,8 @@ def health_problem(status, previous, expected_commit, now):
     if status.get("wanted_killswitch") is True:
         if phase == "isolated" and status.get("claude_block") is True:
             return None
-        if (phase == "protected" and guard_policy.fresh(guard.get("last_verified"), now)
+        if (phase == "protected" and status.get("flow_authorized", True) is True
+                and guard_policy.fresh(guard.get("last_verified"), now)
                 and guard.get("enabled") is True and not status.get("claude_block") and not guard.get("lockdown")):
             return None
     return "新版本未通过保护核验"

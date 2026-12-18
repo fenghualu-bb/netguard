@@ -94,7 +94,11 @@ class Service:
 
     def _consume_direct(self, state, guard):
         """Persist evidence before any slow action. A failed pf write cannot revive a grant."""
-        result = self._direct.take()
+        def same_path(origin):
+            return (not self._config_error and self._cfg_stamp == self._config_stamp()
+                    and not self.inspector().confirm_path(origin))
+
+        result = self._direct.take(state.get("direct_check") or {}, same_path)
         if result is None or not self.direct_on(state):
             return False
         changed = self.merge_direct(state, result)
@@ -564,7 +568,9 @@ class Service:
             state, guard = snapshots.read()
             self.handle_pending(state)
             if self._path_changed:
-                guard.update(last_verified=0, observations={})
+                policy.invalidate_path(guard)
+                if self._direct.pending:
+                    self._direct.paused = True
                 snapshots.commit(state, guard)
                 self._path_changed = False
             self._consume_direct(state, guard)
@@ -603,22 +609,7 @@ class Service:
                              observations=obs, duration=round(self.clock() - started, 1))
                 self._lock(state, guard, findings)
                 return guard
-            if self.direct_on(state) and not domains.confirmed(state.get("direct_check")):
-                obs["direct_unverified"] = True
-            now = self.clock()
-            previous = guard["observations"]
-            if policy.path_replaced(previous, obs):
-                guard["last_verified"] = 0
-            if policy.verified(obs, now) and not findings and not self._config_error:
-                guard["last_verified"] = obs["checked_at"]
-            elif (state["killswitch"] and not state["claude_block"] and obs["proxy_up"]
-                  and not policy.fresh(guard["last_verified"], now)
-                  and (not findings or obs.get("path_changed") or not obs.get("claude_egress")
-                       or (self.checks_ordinary_exit() and not obs.get("egress")))
-                  and not any(f["key"] in policy.IMMEDIATE for f in findings)):
-                findings.append(events.finding("unverified", "出口没有有效核验结果，暂停 Claude"))
-            guard.update(last_check=int(now), last_findings=[x["text"] for x in findings],
-                         observations=obs, duration=round(now - started, 1))
+            policy.record_sample(state, guard, self.cfg, obs, findings, started, self.clock())
             findings = self.settle(findings)
             grace = self.grace_info()
             guard["grace_until"] = int(grace["until"]) if grace["active"] else 0
@@ -703,6 +694,8 @@ class Service:
         return killed, bool(complete)
 
     def _lock(self, state, guard, findings):
+        if any(f["key"] in policy.MANUAL for f in findings):
+            guard["manual_required"] = True
         guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1,
                      reasons=[f["text"] for f in findings], reason_codes=sorted({f["key"] for f in findings}),
                      last_verified=0)
@@ -972,6 +965,7 @@ class Service:
                 "at": int(self.clock()), "ms": round((time.monotonic() - start) * 1000),
                 "attempts": stats.get("attempts", 0), "timeouts": stats.get("timeouts", 0),
                 "outcome": outcome,
+                **({"stages": stats["stages"]} if stats.get("stages") else {}),
             })
             self._quick_history = self._quick_history[-12:]
             # A missing observation has already withheld the grant. Confirm a
@@ -1017,6 +1011,14 @@ class Service:
                 except Exception as exc:
                     util.log("隔离执行出错：%s" % exc, "watch")
                 try:
+                    # Sleep can finish long after the expected wake-up. Never
+                    # run a veto-only quick probe against an expired baseline.
+                    elapsed = self.clock() - start
+                    if elapsed < 0 or elapsed >= policy.EXIT_TTL:
+                        self._path_changed = True
+                        break
+                    if elapsed >= INTERVAL:
+                        break
                     if self._direct.ready() or self._resample:
                         self._resample = False
                         break
@@ -1064,8 +1066,10 @@ class Service:
         tun = self.probes.tun_interface()
         if not tun:
             raise UserError("没有找到 FlClash 的 TUN 网卡（%s）。请在 FlClash 开启 TUN。" % self.cfg["tun_v4"])
-        if self.probes.route_interface() != tun or len(cores) != 1:
-            raise UserError("未确认唯一代理及其 TUN 公网路由，拒绝开启断网保护。")
+        binding = self.probes.tun_binding(tun)
+        if (not binding or self.probes.route_interface() != tun or len(cores) != 1
+                or not Inspector.started(cores[0]) or current.get("unstable")):
+            raise UserError("未确认唯一代理身份及其 TUN 公网路由，拒绝开启断网保护。")
         ip = self.probes.egress(self.cfg["check_url"])
         if not ip:
             raise UserError("当前无法通过代理联网，拒绝开启，以免整机断网。")
@@ -1075,7 +1079,7 @@ class Service:
         problem = self.claude_exit_problem(isolated)
         if problem:
             raise UserError("当前%s，拒绝开启。请确认代理里 Claude 的线路可用。" % problem)
-        return gids[0], tun, self.inspector().identity(cores, current), isolated
+        return gids[0], tun, binding, self.inspector().identity(cores, current), isolated
 
     def claude_exit_problem(self, isolated):
         tun = self.probes.tun_interface()
@@ -1144,10 +1148,11 @@ class Service:
         self.reload_config()
         if self._config_error:
             raise UserError(self._config_error)
-        gid, original_tun, identity, isolated = self.preflight()
+        gid, original_tun, binding, identity, isolated = self.preflight()
         def unchanged():
             return (self._cfg_stamp == self._config_stamp()
                     and original_tun == self.probes.tun_interface() == self.probes.route_interface()
+                    and binding == self.probes.tun_binding(original_tun)
                     and identity == self.inspector().identity())
         direct = self.cfg["proxy_down"] == "direct"
         mode = self.cfg["block_lan_dns"]

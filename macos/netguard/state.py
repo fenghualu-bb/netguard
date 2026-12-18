@@ -96,7 +96,7 @@ def decode(data):
         if not isinstance(view[field], list) or not all(isinstance(s, str) for s in view[field]):
             raise SnapshotError("防护记录字段无效")
     for value in [view[k] for k in ("since", "last_verified", "last_check", "triggers", "bad_streak",
-                                    "grace_until", "grace_noted")] + list(view["strikes"].values()):
+                                    "grace_until", "grace_noted")] + [view.get("watchdog_verified", 0)] + list(view["strikes"].values()):
         if type(value) not in (int, float) or not 0 <= value <= 2**53 or not math.isfinite(value):
             raise SnapshotError("防护记录时间或计数无效")
     if (not isinstance(state["direct_block"], dict) or not isinstance(state.get("iso_addresses", []), list)

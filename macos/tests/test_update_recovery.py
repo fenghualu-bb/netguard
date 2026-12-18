@@ -75,6 +75,10 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(updater.daemon_ok("a"))
         self.assertTrue(updater.daemon_ok("a"))
 
+    def test_healthy_cannot_ignore_withdrawn_authorization(self):
+        s = dict(status(), flow_authorized=False)
+        self.assertIsNotNone(updater.health_problem(s, self.before, OLD, s["updated_at"]))
+
     def test_heartbeat_does_not_reuse_pre_install_check_or_exit(self):
         self.patch(updater, "daemon_ok", return_value=True)
         for key in ("last_check", "last_verified"):

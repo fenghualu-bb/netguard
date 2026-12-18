@@ -122,6 +122,42 @@ class Decisions(unittest.TestCase):
         self.assertTrue(self.snapshot()["flow_grant"])
         self.assertFalse(self.kills)
 
+    def test_old_clean_answer_cannot_overwrite_newer_anomaly(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.refresh({HOST: [GOOD]})
+        jobs.pop()()
+        st = self.s.read_state()
+        self.p.public_answers = {HOST: [BAD]}
+        self.s.merge_direct(st, self.s.resolve_direct_hosts("doh"))
+        self.s.write_state(st)
+        self.s.tick()
+        self.assertEqual(self.snapshot()["direct_check"]["moved"], [BAD])
+        self.assertIn(BAD, self.pf.direct)
+        self.assertTrue(self.s.read_guard()["manual_required"])
+
+    def test_late_good_answer_requires_fresh_check_after_tunnel_replacement(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.refresh({HOST: [GOOD]})
+        self.p.tun_id = "changed"
+        jobs.pop()()
+        self.s.tick()
+        self.assertFalse(self.snapshot()["direct_check"]["primary"])
+        self.assertIsNone(self.snapshot()["flow_grant"])
+        self.assertTrue(jobs)
+
+    def test_old_route_anomaly_still_denies(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.refresh({HOST: [BAD]})
+        jobs.pop()()
+        self.s._path_changed = True
+        self.s.tick()
+        self.assertTrue(self.s.read_guard()["lockdown"])
+        self.assertIn(BAD, self.pf.direct)
+        self.assertIsNone(self.snapshot()["flow_grant"])
+
     def test_missing_or_moved_main_cannot_enable(self):
         for answers in ({AUX: [OTHER]}, {HOST: [BAD]}, {}):
             with self.subTest(answers=answers):

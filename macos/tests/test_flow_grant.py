@@ -70,7 +70,8 @@ class FlowGrant(unittest.TestCase):
             guard["observations"]["integrity"][field] = value
             self.assertIsNone(policy.flow_grant(snapshot, guard, self.s.cfg, self.s._cfg_stamp, self.clock()))
         for field, value in [("egress_checked", False), ("policy_key", None), ("mode_unknown", True),
-                             ("path_changed", True), ("claude_egress_ok", False)]:
+                             ("path_changed", True), ("claude_egress_ok", False), ("tun_binding", None),
+                             ("identity", None), ("claude_egress", "192.0.2.7"), ("egress", "192.0.2.8")]:
             snapshot, guard = state.read()
             guard["observations"][field] = value
             self.assertIsNone(policy.flow_grant(snapshot, guard, self.s.cfg, self.s._cfg_stamp, self.clock()))

@@ -61,6 +61,8 @@ def parse_ifconfig(output):
 
 
 def parse_trace(text):
+    if not isinstance(text, str) or len(text) > 8192 or "\x00" in text or len(re.findall(r"(?m)^ip=", text)) != 1:
+        return None
     match = re.search(r"(?m)^ip=(\S+)\s*$", text or "")
     if not match:
         return None
@@ -68,6 +70,36 @@ def parse_trace(text):
         return str(ipaddress.ip_address(match.group(1)))
     except ValueError:
         return None
+
+
+TRACE_OPTIONS = ["--max-filesize", "8192", "--write-out", "\\n%{http_code}"]
+
+
+def trace_request(runner, args, url, timeout):
+    """Require a single successful HTTPS response across all full-check paths."""
+    result = runner(args + TRACE_OPTIONS + [url], timeout=timeout)
+    if not result.returncode:
+        body, _, code = (result.stdout or "").rpartition("\n")
+        result.stdout = body if code == "200" else ""
+    return result
+
+
+def trace_stages(line, resolved):
+    """Convert curl cumulative times into individual stages. Zero means unfinished."""
+    stages = {"resolve_ms": max(0, round(resolved * 1000))}
+    parts = line.split(" ")
+    if len(parts) == 1:
+        return line, stages
+    if len(parts) != 4 or any(not re.fullmatch(r"\d{1,3}\.\d{1,9}", x) for x in parts[1:]):
+        return "", stages
+    previous = 0.0
+    for key, raw in zip(("connect_ms", "tls_ms", "first_byte_ms"), parts[1:]):
+        cumulative = float(raw)
+        if not cumulative or cumulative < previous:
+            break
+        stages[key] = round((cumulative - previous) * 1000)
+        previous = cumulative
+    return parts[0], stages
 
 
 def parse_sysctl_time(text):
@@ -285,13 +317,13 @@ class Probes:
             args += ["--interface", interface, "--proxy", "", "--fail"]
         if resolve:
             args += ["--resolve", resolve]
-        result = self.runner(args + [url], timeout=max_time + 4)
+        result = trace_request(self.runner, args, url, max_time + 4)
         # A slow node now and then fails one TLS handshake or drops one connection. Try once
         # more so a single hiccup is not reported as "exit not obtained" (and does not refuse
         # enable or release). Not for timeouts (bounded check time), quick re-reads between full
         # checks, or interface-pinned bypass tests.
         if result.returncode in QUICK_TRANSIENT and not interface and max_time >= 5:
-            result = self.runner(args + [url], timeout=max_time + 4)
+            result = trace_request(self.runner, args, url, max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
         return parse_trace(result.stdout) if result.returncode == 0 else None
 
@@ -413,38 +445,43 @@ class Probes:
     def quick_trace(self, url, tun, deadline, stop):
         """One fresh HTTPS connection. Never share diagnostics with another worker."""
         probe = Probes(self.cfg, runner=self.runner)
+        started = time.monotonic()
         target = probe.claude_target(url)
+        resolved = time.monotonic() - started
+        stages = {"resolve_ms": max(0, round(resolved * 1000))}
         if not target:
             if probe.tun_interface() != tun or probe.route_interface() != tun:
-                return quick.Sample(reason="TUN 路由变化", changed=True)
-            return quick.Sample(reason=probe.why["claude"])
+                return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True)
+            return quick.Sample(stages=stages, reason=probe.why["claude"])
         current, name, addr = target
         if current != tun:
-            return quick.Sample(reason="TUN 变化", changed=True)
+            return quick.Sample(stages=stages, reason="TUN 变化", changed=True)
         # Leave room for process cleanup and the final route check. Never
         # accept a successful response that arrives after the decision deadline.
         left = deadline - time.monotonic() - 0.05
         if stop.is_set() or left < 0.05:
-            return quick.Sample(reason="解析耗时过长")
+            return quick.Sample(stages=stages, reason="解析耗时过长")
         # Use the same unique TUN answer and certificate-verified hostname as
         # full verification. Do not let curl follow redirects or reuse a proxy.
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", "%.3f" % left,
                 "--resolve", name + ":443:" + addr, "--max-filesize", "8192",
-                "--write-out", "\\n%{http_code}", url]
+                "--write-out", "\\n%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}", url]
         result = self.runner(args, timeout=left)
+        data = result.stdout if isinstance(result.stdout, str) else ""
+        body, _, summary = data.rpartition("\n")
+        code, stages = trace_stages(summary, resolved)
         if result.returncode:
             if result.returncode in (28, 124):
-                return quick.Sample(reason="超时")
-            return quick.Sample(reason=curl_reason(result), changed=result.returncode not in (7, 35, 52, 56))
-        body, _, code = result.stdout.rpartition("\n")
+                return quick.Sample(stages=stages, reason="超时")
+            return quick.Sample(stages=stages, reason=curl_reason(result), changed=result.returncode not in (7, 35, 52, 56))
         ip = parse_trace(body)
         if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
-            return quick.Sample(ip=ip)
-        if code != "200" or len(body) > 8192 or len(re.findall(r"(?m)^ip=", body)) != 1 or not ip:
-            return quick.Sample(reason="检测页响应异常", changed=True)
+            return quick.Sample(stages=stages, ip=ip)
+        if code != "200" or not ip:
+            return quick.Sample(stages=stages, reason="检测页响应异常", changed=True)
         if probe.route_interface(addr) != tun:
-            return quick.Sample(reason="目标路由变化", changed=True)
-        return quick.Sample(ip=ip)
+            return quick.Sample(stages=stages, reason="目标路由变化", changed=True)
+        return quick.Sample(stages=stages, ip=ip)
 
     def claude_egress(self, url, isolated=False, max_time=8):
         """Check the same HTTPS endpoint without lifting Claude's isolation first.
@@ -483,8 +520,8 @@ class Probes:
         return None
 
     def socks_trace(self, proxy, url, max_time):
-        return self.runner([paths.CURL, "-q", "-s", "--socks5-hostname", proxy,
-                            "--noproxy", "", "--max-time", str(max_time), url], timeout=max_time + 4)
+        args = [paths.CURL, "-q", "-s", "--socks5-hostname", proxy, "--noproxy", "", "--max-time", str(max_time)]
+        return trace_request(self.runner, args, url, max_time + 4)
 
     def direct_bypass(self, interface, target):
         """True if a connection pinned to a physical interface SUCCEEDS (= kill switch broken).

@@ -3,7 +3,7 @@ import hashlib
 import json
 import math
 
-from . import direct as domains
+from . import config, direct as domains, events
 
 CONFIRM = 2
 EXIT_TTL = 30
@@ -41,8 +41,8 @@ def status_view(status, now):
     elif phase in ("protected", "isolated") and not fresh(status.get("updated_at"), now):
         phase = "unverified"
     elif phase == "protected" and not (
-            status.get("flow_authorized", True) is True and
-            fresh(guard.get("last_verified"), now) and fresh(guard.get("last_check"), now)
+            status.get("flow_authorized") is True and fresh(guard.get("last_verified"), now)
+            and fresh(guard.get("last_check"), now)
             and guard.get("enabled") is True and not guard.get("lockdown") and not guard.get("last_findings")
             and status.get("wanted_killswitch") is True and status.get("killswitch_complete") is True
             and not status.get("claude_block")):
@@ -71,10 +71,38 @@ def path_replaced(previous, obs):
 
 def verified(obs, now):
     return bool(not obs.get("direct_unverified") and not obs.get("mode_unknown") and not obs.get("path_changed")
+                and obs.get("identity") and obs.get("tun_binding")
                 and obs.get("proxy_up") is True and obs.get("tun") and obs.get("tun") == obs.get("route")
                 and obs.get("claude_egress_ok") is True
                 and (obs.get("egress_checked") is False or obs.get("egress_ok") is True)
                 and fresh(obs.get("checked_at"), now))
+
+
+def invalidate_path(guard):
+    """Withdraw authorization immediately, preserving only the stall watchdog."""
+    if guard["last_verified"]:
+        guard["watchdog_verified"] = guard["last_verified"]
+    guard.update(last_verified=0, observations={})
+
+
+def record_sample(state, guard, cfg, obs, findings, started, now):
+    """Compute the decision baseline once. Callers serialize I/O and escalation."""
+    guard.pop("watchdog_verified", None)
+    if direct_on(state) and not domains.confirmed(state.get("direct_check")):
+        obs["direct_unverified"] = True
+    previous = guard["observations"]
+    if path_replaced(previous, obs):
+        guard["last_verified"] = 0
+    if verified(obs, now) and not findings and not guard["check_error"]:
+        guard["last_verified"] = obs["checked_at"]
+    elif (state["killswitch"] and not state["claude_block"] and obs["proxy_up"]
+          and not fresh(guard["last_verified"], now)
+          and (not findings or obs.get("path_changed") or not obs.get("claude_egress")
+               or (check_ordinary(cfg) and not obs.get("egress")))
+          and not any(f["key"] in IMMEDIATE for f in findings)):
+        findings.append(events.finding("unverified", "出口没有有效核验结果，暂停 Claude"))
+    guard.update(last_check=int(now), last_findings=[x["text"] for x in findings],
+                 observations=obs, duration=round(now - started, 1))
 
 
 def stalled(state, guard, now):
@@ -83,9 +111,10 @@ def stalled(state, guard, now):
     A saved lock is enforced separately. Never manufacture a new process-kill
     decision from an uninitialized, disabled, or unreadable configuration.
     """
+    baseline = guard["last_verified"] or guard.get("watchdog_verified")
     return bool(state["killswitch"] and guard["enabled"] and not state["pending"]
-                and not state["claude_block"] and guard["last_verified"]
-                and not fresh(guard["last_verified"], now) and not fresh(guard["last_check"], now))
+                and not state["claude_block"] and baseline
+                and not fresh(baseline, now) and not fresh(guard["last_check"], now))
 
 
 def advance(guard, findings):
@@ -100,6 +129,7 @@ def advance(guard, findings):
 
 
 def clear(guard):
+    guard.pop("watchdog_verified", None)
     guard.update(lockdown=False, bad_streak=0, strikes={}, reasons=[], reason_codes=[],
                  check_error=None, last_findings=[], manual_required=False, last_verified=0,
                  observations={}, last_check=0)
@@ -131,7 +161,9 @@ def flow_grant(state, guard, cfg, stamp, now):
     if (stamp is None or state.get("pending") is not None or guard["manual_required"]
             or guard["bad_streak"] or guard["strikes"] or guard["check_error"] is not None
             or obs.get("policy_key") != config_key(cfg)
+            or not config.ip_in_whitelist(obs.get("claude_egress"), cfg["whitelist"])
             or obs.get("egress_checked") is not check_ordinary(cfg)
+            or (check_ordinary(cfg) and not config.ip_in_whitelist(obs.get("egress"), cfg["whitelist"]))
             or obs.get("checked_at") != guard["last_verified"]
             or phase(state, guard, obs.get("integrity") or {}, now) != "protected"):
         return None

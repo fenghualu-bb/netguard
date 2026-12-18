@@ -333,8 +333,12 @@ def delay_test(external, capture):
     d.require(tun and tun == probe.route_interface(), 'no TUN for delay control')
     original = get('state')['guard']['triggers']
     before = get('state')['flow_grant']['verified']
-    owners = {row['pid'] for row in d.desktop()}
-    d.require(owners, 'no Desktop before delay')
+    def desktop_instance():
+        return [(row['pid'], row['start']) for row in d.desktop()
+                if row['path'] == str(d.BUNDLE / 'Contents/MacOS/Claude')]
+
+    owners = desktop_instance()
+    d.require(len(owners) == 1 and owners[0][1], 'no unique Desktop instance before delay')
     delayed_at = time.time()
     JITTER.touch(exist_ok=False)
     try:
@@ -364,7 +368,7 @@ def delay_test(external, capture):
             d.require(answer.ip == external and len(results) == 2 and
                       any(s.reason == '超时' for s in results), 'unconfirmed delayed exit')
             clean = protected(external)
-            same = bool(owners.intersection(row['pid'] for row in d.desktop()))
+            same = owners == desktop_instance()
             if not clean or not same or get('state')['guard']['triggers'] != original:
                 diagnostics()
                 print('OBS continuous protection', bool(clean), 'same Desktop', same, flush=True)
@@ -372,13 +376,16 @@ def delay_test(external, capture):
             print('PASS slow trace verified in %.2fs, Desktop stayed protected' % elapsed, flush=True)
         def renewed():
             d.require(not locked() and get('state')['guard']['triggers'] == original and
-                      owners.intersection(row['pid'] for row in d.desktop()), 'lock or restart while awaiting full check')
+                      owners == desktop_instance(), 'lock or restart while awaiting full check')
             return (protected(external) and get('state')['flow_grant']['verified'] > before
                     and any(row.get('outcome') == 'confirmed' and row.get('timeouts') == 1 and
-                            row.get('at', 0) >= delayed_at for row in get('status').get('quick_checks', [])))
+                            row.get('at', 0) >= delayed_at and
+                            all(type((row.get('stages') or {}).get(k)) is int for k in
+                                ('resolve_ms', 'connect_ms', 'tls_ms', 'first_byte_ms'))
+                            for row in get('status').get('quick_checks', [])))
         d.wait(renewed, 25, 'fresh full grant and daemon retry during delay')
         d.require(tunnel_up(), 'lost TUN during delay')
-        print('PASS daemon confirmed delayed trace with one timeout and a clean full grant', flush=True)
+        print('PASS daemon confirmed delayed trace with stage timings, one timeout and a clean full grant', flush=True)
     finally:
         JITTER.unlink()
     d.online()

@@ -299,6 +299,7 @@ struct NGQuick: Decodable {
     let attempts: Int
     let timeouts: Int
     let outcome: String
+    let stages: [String: Int]?
 
     var label: String {
         switch outcome {
@@ -322,6 +323,22 @@ struct NGQuick: Decodable {
     var detail: String {
         let count = timeouts > 0 && label != "两次超时" ? " · \(timeouts) 次超时" : ""
         return "\(fmtTime(at).suffix(8))  \(label) · \(ms) ms · \(attempts) 次请求" + count
+    }
+
+    // The round can contain overlapping requests. Stage timings belong to one only.
+    var stageDetail: String? {
+        guard let stages else { return nil }
+        let names = [("resolve_ms", "路由与解析"), ("connect_ms", "TCP 连接"),
+                     ("tls_ms", "TLS 握手"), ("first_byte_ms", "等待首字节")]
+        let parts = names.compactMap { key, name -> String? in
+            guard let value = stages[key], value >= 0 else { return nil }
+            return "\(name) \(value) ms"
+        }
+        return parts.isEmpty ? nil : "单次请求 · " + parts.joined(separator: " · ")
+    }
+
+    var descriptionText: String {
+        [detail, stageDetail].compactMap { $0 }.joined(separator: "\n")
     }
 }
 
@@ -1676,8 +1693,8 @@ struct QuickHistory: View {
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(current?.at == check.at ? check.color : .clear))
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).help(check.detail)
-                        .accessibilityLabel(check.detail)
+                        .buttonStyle(.plain).help(check.descriptionText)
+                        .accessibilityLabel(check.descriptionText)
                     } else {
                         RoundedRectangle(cornerRadius: 4).fill(hairline).frame(height: 6).padding(.horizontal, 3)
                     }
@@ -1691,6 +1708,11 @@ struct QuickHistory: View {
                     if selected != nil {
                         Button("回到最新") { selected = nil }.font(.caption).buttonStyle(.link)
                     }
+                }
+                if let stages = check.stageDetail {
+                    Text(stages).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help("仅显示取得结果的那次请求的分段耗时。全部失败时，显示最后返回的请求中已测得的阶段。等待首字节从 TLS 握手完成时算起。")
                 }
             }
         }
