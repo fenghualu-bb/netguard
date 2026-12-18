@@ -159,7 +159,7 @@ class Transport(unittest.TestCase):
         self.cfg = config.validate({"whitelist": [GOOD]})
         self.runner = mock.Mock()
         self.p = probes.Probes(self.cfg, self.runner)
-        self.stop = threading.Event()
+        self.stop = quick.Round()
 
     def trace(self, rc=0, data="ip=" + GOOD + "\n\n200", addresses=("198.18.0.8",),
               budget=2, final_route="utun5"):
@@ -210,8 +210,25 @@ class Transport(unittest.TestCase):
         first = limits(2)
         second = .15 + limits(4 - .15)
         self.assertGreaterEqual(first, 1.95)
-        self.assertGreaterEqual(second, 3.85)
-        self.assertGreater(first + 2 - second, .09)
+        self.assertGreaterEqual(second, 3.81)
+        self.assertGreater(first + 2 - second, .13)
+
+    def test_busy_host_reserve_is_shared_across_workers_and_never_carried_over(self):
+        slow = quick.Round()
+        self.assertAlmostEqual(slow.reserve(.35), .21)
+        self.assertAlmostEqual(slow.reserve(.01), .21)
+        self.assertAlmostEqual(quick.Round().reserve(.004), .05)
+        # Observed busy-host overhead was 171 ms on the first request and
+        # 159 ms on the second. Neither should race its decision deadline.
+        self.stop = slow
+        ends = []
+        for budget, start, overhead in [(2, 0, .171), (3.85, .15, .159)]:
+            with mock.patch.object(probes.time, "monotonic", return_value=10.0):
+                self.trace(budget=budget)
+            args = self.runner.call_args.args[0]
+            ends.append(start + float(args[args.index("--max-time") + 1]) + overhead)
+        self.assertLess(ends[0], 2)
+        self.assertLess(ends[1], ends[0] + 2)
 
     def test_stage_timings_record_only_completed_parts(self):
         x = self.trace(data="ip=" + GOOD + "\n\n200 0.020000 0.130000 0.231000")

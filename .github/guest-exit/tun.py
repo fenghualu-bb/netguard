@@ -432,7 +432,9 @@ def rescue_test(external):
         samples.append((delayed, sample))
         print('OBS guest trace', 'delayed' if delayed else 'fresh',
               'timeout' if sample.timed_out else 'matched' if sample.ip == external else
-              'veto' if sample.changed else 'missing', '%.3fs' % (time.monotonic() - start), flush=True)
+              'veto' if sample.changed else 'missing', '%.3fs' % (time.monotonic() - start),
+              'setup_ms', (sample.stages or {}).get('resolve_ms', -1),
+              'budget %.3fs' % (deadline - start), flush=True)
         return sample
 
     def midpoint():

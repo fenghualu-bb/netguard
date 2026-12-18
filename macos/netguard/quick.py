@@ -2,9 +2,36 @@
 import queue
 import threading
 import time
+from threading import Lock
 from typing import NamedTuple
 
 from . import config
+
+
+class Round:
+    """Cancellation and one shared estimate of local process overhead."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self._lock = Lock()
+        self._reserve = None
+
+    def set(self):
+        self.cancelled.set()
+
+    def is_set(self):
+        return self.cancelled.is_set()
+
+    def wait(self, timeout=None):
+        return self.cancelled.wait(timeout)
+
+    def reserve(self, preparation):
+        # Use the first completed TUN lookup for the whole round. Independent
+        # estimates can put the retry's curl timer *after* first failure + 2 s.
+        with self._lock:
+            if self._reserve is None:
+                self._reserve = min(.210, max(.050, preparation))
+            return self._reserve
 
 
 class Sample(NamedTuple):
@@ -25,7 +52,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
     Only the caller consumes results, never a late worker.
     """
     replies = queue.Queue()
-    stop = threading.Event()
+    stop = Round()
     start = clock()
     midpoint = start + interval
     end = start + 2 * interval
@@ -91,7 +118,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 if try_rescue:
                     eligible = False
                     if clock() < end - .25:
-                        launch(3, end - .125)
+                        launch(3, end - .225)
                 continue
             if stats is not None and sample.stages and (sample.ip or not any(s.ip for s in results.values())):
                 stats["stages"] = dict(sample.stages)

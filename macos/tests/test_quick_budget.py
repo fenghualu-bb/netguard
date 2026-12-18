@@ -168,10 +168,10 @@ class RescueBudget(unittest.TestCase):
 
     def test_slow_second_stays_eligible_even_after_a_third_timeout(self):
         for latency in (2.05, 3.79):
-            trace = Schedule((1.98, CURL_TIMEOUT), (latency, GOOD), (1.8, CURL_TIMEOUT))
+            trace = Schedule((1.98, CURL_TIMEOUT), (latency, GOOD), (1.7, CURL_TIMEOUT))
             self.assertEqual(trace.run(rescue=True), GOOD)
             self.assertEqual(trace.stats["timeouts"], 2)
-            self.assertAlmostEqual(trace.now, max(1.98 + 1.8, .15 + latency))
+            self.assertAlmostEqual(trace.now, max(1.98 + 1.7, .15 + latency))
 
     def test_risk_veto_in_either_order_even_after_a_good_reply(self):
         for risk in (OTHER, quick.Sample(reason="目标路由变化", changed=True)):
