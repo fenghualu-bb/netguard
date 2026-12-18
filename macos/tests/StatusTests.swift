@@ -190,6 +190,57 @@ struct StatusTests {
         precondition(checks[2].stageDetail == "单次请求 · 路由与解析 9 ms · TCP 连接 15 ms")
         precondition(checks[2].descriptionText.contains("两次超时") && checks[2].descriptionText.contains("15 ms"))
         let third = history[2].merging(["attempts": 3, "timeouts": 3]) { _, new in new }
+        let reviewHistory = ["reverified", "reviewing"].map { outcome in
+            third.merging(["outcome": outcome]) { _, new in new }
+        }
+        let review: [String: Any] = ["phase": "unverified", "flow_authorized": false,
+                                     "timeout_review_until": now + 20, "quick_checks": reviewHistory]
+        try expect(.warn, review)
+        precondition(model.reviewingTimeout && model.badge == "出口复核中")
+        precondition(model.summaryTitle.contains("暂停启动") && !model.summaryTitle.contains("保留"))
+        precondition(model.status?.reviewingTimeout(at: now + 19.9) == true)
+        precondition(model.status?.reviewingTimeout(at: now + 20) == false)
+        precondition(model.lockCause == nil && model.timeoutProgress == nil)
+        precondition(model.status?.quick_checks?.map(\.label) == ["复核通过", "超时转复核"])
+        precondition(model.status?.displayedExits == nil && model.exitVerdict.tone != .ok)
+        let reviewNodes = chainNodes(model.status, overall: model.overall)
+        precondition(reviewNodes.last?.detail == "暂停启动")
+        precondition(reviewNodes.contains { $0.title == "Claude 出口" && $0.detail == "复核中" && $0.tone == .warn })
+        precondition(!reviewNodes.contains { $0.detail.contains("203.0.113.8") })
+        let desktop: [String: Any] = ["main_running": true, "checked_at": now, "count": 1]
+        try expect(.warn, review.merging(["claude": desktop]) { _, v in v })
+        precondition(model.summaryTitle.contains("保留当前会话") && model.headline.contains("尚未隔离"))
+        precondition(model.resolution.contains("自动恢复") && model.resolution.contains("持续异常会隔离"))
+        try expect(.warn, review.merging(["timeout_review_until": now - 1]) { _, v in v })
+        precondition(!model.reviewingTimeout && model.status?.displayedExits == nil)
+        precondition(model.summaryTitle == "等待重新核验" && !model.headline.contains("自动恢复"))
+        try expect(.warn, review.merging(["timeout_review_until": now + 31]) { _, v in v })
+        precondition(!model.reviewingTimeout)
+        try expect(.warn, review.merging(["phase": "protected", "flow_authorized": true]) { _, v in v })
+        precondition(!model.reviewingTimeout && !model.canLaunchClaude)
+        try expect(.warn, ["phase": "unverified", "flow_authorized": false, "quick_checks": reviewHistory])
+        precondition(!model.reviewingTimeout)
+        for changes in [["last_verified": now - 31], ["manual_required": true], ["last_findings": ["异常"]]] as [[String: Any]] {
+            try expect(.warn, review, guardChanges: changes)
+            precondition(!model.reviewingTimeout)
+        }
+        for changes in [["flow_authorized": true], ["claude_block": true], ["timeout_recovery": 0],
+                        ["observations": proxy.merging(["route": "en0"]) { _, v in v }]] as [[String: Any]] {
+            try expect(.warn, review.merging(changes) { _, v in v })
+            precondition(!model.reviewingTimeout)
+        }
+        let wrong = proxy.merging(["claude_egress": "192.0.2.1", "claude_egress_ok": false]) { _, v in v }
+        try expect(.warn, review.merging(["observations": wrong]) { _, v in v })
+        precondition(!model.reviewingTimeout && model.exitVerdict.tone == .bad)
+        try expect(.bad, review, guardChanges: ["check_error": "后台核验失败"])
+        precondition(!model.reviewingTimeout && model.headline == "后台核验失败")
+        try expect(.bad, review.merging(["killswitch_complete": false]) { _, v in v })
+        precondition(!model.reviewingTimeout)
+        try expect(.bad, review.merging(["direct_check": ["moved": ["192.0.2.1"]]]) { _, v in v })
+        precondition(!model.reviewingTimeout && model.summaryTitle.contains("主站地址异常"))
+        try expect(.bad, review.merging(["phase": "isolated", "claude_block": true]) { _, v in v },
+                   guardChanges: timeout)
+        precondition(!model.reviewingTimeout && model.lockCause == .timeout)
         var automatic = isolated
         automatic["flow_authorized"] = false
         automatic["quick_checks"] = [third]

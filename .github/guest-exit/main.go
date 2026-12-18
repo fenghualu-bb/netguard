@@ -106,19 +106,33 @@ func destination(line string, allowed map[string]bool) string {
 // the local CONNECT prefix only, preserving every byte for the remote allowlist.
 type bufferedConn struct {
 	net.Conn
-	reader *bufio.Reader
+	reader       *bufio.Reader
+	afterConnect func()
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
-func delayClaude(conn net.Conn, delay time.Duration) net.Conn {
+// The exit sends only the CONNECT response before the guest starts TLS.
+// Hold the return pump after that write to model a silent TLS peer without
+// triggering a local proxy CONNECT failure or looking at any TLS bytes.
+func (c *bufferedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err == nil && n > 0 && c.afterConnect != nil {
+		c.afterConnect()
+		c.afterConnect = nil
+	}
+	return n, err
+}
+
+func delayClaude(conn net.Conn, delay time.Duration, afterConnect func()) net.Conn {
 	const prefix = "CONNECT claude.ai:443 "
-	c := &bufferedConn{conn, bufio.NewReader(conn)}
+	c := &bufferedConn{Conn: conn, reader: bufio.NewReader(conn)}
 	c.SetReadDeadline(time.Now().Add(2 * time.Second))
 	head, err := c.reader.Peek(len(prefix))
 	c.SetReadDeadline(time.Time{})
 	if err == nil && strings.EqualFold(string(head), prefix) {
 		time.Sleep(delay)
+		c.afterConnect = afterConnect
 	}
 	return c
 }
@@ -437,7 +451,13 @@ func connect() {
 			}
 			var peer net.Conn = c
 			if delay > 0 {
-				peer = delayClaude(c, delay)
+				peer = delayClaude(c, delay, func() {
+					// A full sample may start before the first quick round.
+					// Only extend the fault after the guest observes revocation.
+					if _, err := os.Stat("hold-review"); err == nil {
+						time.Sleep(9 * time.Second)
+					}
+				})
 				if _, err := os.Stat("outage"); !os.IsNotExist(err) {
 					c.Close()
 					return

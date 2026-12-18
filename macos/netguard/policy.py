@@ -8,7 +8,7 @@ from . import config, direct as domains, events
 CONFIRM = 2
 EXIT_TTL = 30
 IMMEDIATE = frozenset(("egress", "egress_claude", "proxy_down", "anthropic_moved", "unverified"))
-MANUAL = frozenset(("egress", "egress_claude", "anthropic_moved", "pf_bypass", "claude_path"))
+MANUAL = frozenset(("egress", "egress_claude", "exit_changed", "anthropic_moved", "pf_bypass", "claude_path"))
 AUTO_RELEASE_CODES = frozenset(("proxy_down", "core", "tun"))
 
 
@@ -111,6 +111,9 @@ def stalled(state, guard, now):
     A saved lock is enforced separately. Never manufacture a new process-kill
     decision from an uninitialized, disabled, or unreadable configuration.
     """
+    if "timeout_review_until" in state and state["killswitch"] and guard["enabled"]:
+        return (not fresh(guard["last_verified"], now)
+                or now >= state["timeout_review_until"])
     baseline = guard["last_verified"] or guard.get("watchdog_verified")
     return bool(state["killswitch"] and guard["enabled"] and not state["pending"]
                 and not state["claude_block"] and baseline
@@ -145,6 +148,8 @@ def phase(state, guard, integrity, now):
         return "isolated" if state["killswitch"] else "degraded"
     if not state["killswitch"] or not guard["enabled"]:
         return "off"
+    if "timeout_review_until" in state:
+        return "unverified"
     if not guard["last_check"]:
         return "initializing"
     if (direct_on(state) and not domains.confirmed(state.get("direct_check"))):

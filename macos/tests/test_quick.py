@@ -248,10 +248,19 @@ class Transport(unittest.TestCase):
         self.assertEqual(args[:2], [paths.CURL, "-q"])
         self.assertEqual(args[-1], self.cfg["claude_check_url"])
         self.assertEqual(args[args.index("--resolve")+1], "claude.ai:443:198.18.0.8")
+        self.assertEqual(args[args.index("--interface")+1], "if!utun5")
+        self.assertNotIn("--http1.1", args)
         self.assertEqual(args[args.index("--noproxy")+1], "*")
         self.assertLessEqual(float(args[args.index("--max-time")+1]), 2)
         self.assertFalse(set(args).intersection(("-k", "--insecure", "--proxy", "--location", "--socks5-hostname")))
         self.assertEqual(self.p.why, {})
+
+    def test_review_uses_fresh_http1_on_same_tun(self):
+        self.stop = quick.Round(http1=True)
+        self.assertEqual(self.trace().ip, GOOD)
+        args = self.runner.call_args.args[0]
+        self.assertIn("--http1.1", args)
+        self.assertEqual(args[args.index("--interface")+1], "if!utun5")
 
     def test_no_curl_when_cancelled_or_resolution_ambiguous(self):
         for addresses in ([], ["198.18.0.5", "198.18.0.4"]):

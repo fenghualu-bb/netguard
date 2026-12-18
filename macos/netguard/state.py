@@ -106,6 +106,10 @@ def decode(data):
             or not all(isinstance(s, str) for s in state.get("iso_addresses", []))
             or (state["core_gid"] is not None and (type(state["core_gid"]) is not int or state["core_gid"] <= 0))):
         raise SnapshotError("防火墙状态无效")
+    if "timeout_review_until" in state:
+        deadline = state["timeout_review_until"]
+        if type(deadline) not in (int, float) or not 0 < deadline <= 2**53:
+            raise SnapshotError("出口复核截止时间无效")
     pending = state["pending"]
     if pending is not None:
         prev = pending.get("prev") if isinstance(pending, dict) else None
@@ -126,6 +130,8 @@ def decode(data):
 
 
 def commit(state, guard, *, flow_grant=None, resampling=False):
+    if "timeout_review_until" in state and flow_grant is not None:
+        raise SnapshotError("复核期间不能授权新连接")
     if guard["lockdown"] and not state["claude_block"]:
         raise SnapshotError("锁定期间不能单独取消隔离")
     snapshot = dict(state, guard=guard, flow_grant=flow_grant)

@@ -27,6 +27,7 @@ HOME = Path.home() / 'Library/Application Support/com.follow.clash'
 OUTAGE = Path('outage')
 JITTER = Path('jitter')
 STALL = Path('stall')
+HOLD_REVIEW = Path('hold-review')
 
 
 def isolated():
@@ -38,7 +39,7 @@ def isolated():
             and os.environ.get('GITHUB_RUN_ID') and os.uname().machine == 'x86_64'
             and Path.cwd() == Path(os.environ['RUNNER_TEMP']).resolve() / 'pair'
             and not d.ROOT.exists() and not HOME.exists() and not d.desktop() and not PROBE.find_core()
-            and not PROBE.tun_interface() and not any(p.exists() for p in (OUTAGE, JITTER, STALL)))
+            and not PROBE.tun_interface() and not any(p.exists() for p in (OUTAGE, JITTER, STALL, HOLD_REVIEW)))
 
 
 def fingerprints():
@@ -211,6 +212,7 @@ def diagnostics():
             '目标路由', '没有取得唯一', '检测页', '核验出错', '连接', '发布前', '不一致', '响应不完整')
     reason = ' '.join(guard.get('reasons', []))
     print('OBS reason tags', [k for k in tags if k in reason],
+          'review', bool(info.get('timeout_review_until')),
           'recheck', info.get('timeout_recovery'), 'manual', guard.get('manual_required'), flush=True)
     print('OBS sampler', 'grant', bool(state.get('flow_grant')), 'blocked', bool(state.get('claude_block')),
           'resampling', state.get('resampling') is True,
@@ -223,7 +225,8 @@ def diagnostics():
           'iso DNS', bool(state.get('iso_unverified')), flush=True)
     for row in info.get('quick_checks', [])[-4:]:
         print('OBS daemon trace', int(row.get('ms', 0)), int(row.get('timeouts', 0)), int(row.get('attempts', 0)),
-              [k for k in ('matched', 'confirmed', 'unverified', 'proxy_down', 'full_check') if k == row.get('outcome')],
+              [k for k in ('matched', 'confirmed', 'unverified', 'proxy_down', 'full_check',
+                           'reviewing', 'reverified') if k == row.get('outcome')],
               [int((row.get('stages') or {}).get(k, -1)) for k in
                ('resolve_ms', 'connect_ms', 'tls_ms', 'first_byte_ms')], flush=True)
 
@@ -365,6 +368,11 @@ def recover(external, *, auto=False):
     print('PASS fresh protected state after verified recovery', flush=True)
 
 
+def desktop_instance():
+    return [(row['pid'], row['start']) for row in d.desktop()
+            if row['path'] == str(d.BUNDLE / 'Contents/MacOS/Claude')]
+
+
 def delay_test(external, capture):
     d.mark('compare two sequential timeouts with overlapping TUN traces')
     capture.phase = 'jitter'
@@ -374,10 +382,6 @@ def delay_test(external, capture):
     d.require(tun and tun == probe.route_interface(), 'no TUN for delay control')
     original = get('state')['guard']['triggers']
     before = get('state')['flow_grant']['verified']
-    def desktop_instance():
-        return [(row['pid'], row['start']) for row in d.desktop()
-                if row['path'] == str(d.BUNDLE / 'Contents/MacOS/Claude')]
-
     owners = desktop_instance()
     d.require(len(owners) == 1 and owners[0][1], 'no unique Desktop instance before delay')
     delayed_at = time.time()
@@ -475,32 +479,139 @@ def rescue_test(external):
         STALL.unlink(missing_ok=True)
 
 
-def timeout_test(external, capture):
-    d.mark('stall all quick checks after a clean grant, keeping TUN and proxy up')
-    capture.phase = 'timeout'
-    # Require a stable pre-incident baseline before fault injection.
-    prior = get('state')['guard']['last_verified']
-    d.wait(lambda: protected(external) and get('state')['guard']['last_verified'] > prior,
-           35, 'stable grant before timeout injection')
-    d.require(not d.desktop(), 'need Desktop closed before timeout')
+def review_baseline(external, owners):
+    prior = get('state')['guard']
+
+    def ready():
+        guard = get('state')['guard']
+        d.require(guard['triggers'] == prior['triggers'] and owners == desktop_instance(),
+                  'unexpected lock or Desktop change before timeout')
+        return protected(external) and guard['last_verified'] > prior['last_verified']
+
+    d.wait(ready, 35, 'stable grant before timeout injection')
     current = get('state')
     baseline = current['guard']
     key = direct.path_key(baseline['observations'])
-    triggers = baseline['triggers'] + 1
-    d.require(key and direct.recovered(current['direct_check'], baseline['observations']) and tunnel_up(),
+    d.require(key and current.get('flow_grant') and current.get('rules_fp') and
+              direct.recovered(current['direct_check'], baseline['observations']) and tunnel_up(),
               'missing baseline path')
+    return current, key
+
+
+def await_review(current, injected, owners):
+    def reviewing():
+        state, info = get('state'), get('status')
+        guard = state['guard']
+        d.require(not state['claude_block'] and not guard['lockdown'] and
+                  guard['triggers'] == current['guard']['triggers'] and desktop_instance() == owners,
+                  'unexpected isolation or Desktop change before review')
+        deadline = state.get('timeout_review_until')
+        if not deadline or info.get('timeout_review_until') != deadline:
+            return False  # Two separately published files.
+        row = info['quick_checks'][-1]
+        now = time.time()
+        d.require(now < deadline <= min(now + 8, guard['last_verified'] + policy.EXIT_TTL)
+                  and state.get('flow_grant') is None and info['flow_authorized'] is False
+                  and info['phase'] == 'unverified' and info['active_killswitch']
+                  and state['rules_fp'] == current['rules_fp'] and row['at'] >= injected
+                  and row['outcome'] == 'reviewing' and row['attempts'] == row['timeouts'] == 3,
+                  'missing bounded review with three timeouts and revoked grant')
+        return row['at'], deadline
+
+    result = d.wait(reviewing, 45, 'missing review after all quick probes timed out')
+    # Read-only launch gate, no launch and no retry loop. Reject even if a
+    # previous grant would not otherwise have reached its expiry yet.
+    try:
+        d.launcher.Gate(False)
+    except d.launcher.Refused:
+        pass
+    else:
+        d.require(False, 'Desktop launch authorized during review')
+    d.require(tunnel_up(), 'lost TUN during timeout review')
+    print('PASS three timeouts, no grant, launch gate refused, base rules intact', flush=True)
+    return result
+
+
+def desktop_timeout_test(external, capture):
+    d.mark('keep the active Desktop instance through three timeouts and a clean review')
+    capture.phase = 'desktop-timeout'
+    owners = desktop_instance()
+    d.require(len(owners) == 1 and owners[0][1], 'need a unique running Desktop')
+    current, key = review_baseline(external, owners)
+    injected = int(time.time())
+    STALL.touch(exist_ok=False)
+    try:
+        at, deadline = await_review(current, injected, owners)
+    except SystemExit:
+        diagnostics()
+        raise
+    finally:
+        STALL.unlink()
+    capture.phase = 'desktop-review'
+
+    def reverified():
+        state, info = get('state'), get('status')
+        guard = state['guard']
+        d.require(desktop_instance() == owners and guard['triggers'] == current['guard']['triggers']
+                  and not guard['lockdown'] and not state['claude_block'] and state['rules_fp'] == current['rules_fp'],
+                  'Desktop exit, restart or isolation after transient timeout')
+        if state.get('timeout_review_until'):
+            d.require(state['timeout_review_until'] == deadline and state.get('flow_grant') is None,
+                      'extended review or grant during review')
+            return False
+        if info.get('timeout_review_until') or info['phase'] != 'protected' or not protected(external):
+            return False
+        obs = guard['observations']
+        d.require(any(row['at'] == at and row['outcome'] == 'reverified' and
+                      row['attempts'] == row['timeouts'] == 3 for row in info['quick_checks'])
+                  and direct.path_key(obs) == key and obs.get('claude_egress') == external
+                  and policy.verified(obs, time.time()) and state['flow_grant']['verified'] == obs['checked_at']
+                  and at <= obs['checked_at'] <= deadline
+                  and state['flow_grant']['verified'] > current['guard']['last_verified'],
+                  'missing fresh grant for original path and exit after review')
+        return True
+
+    try:
+        d.wait(reverified, max(0, deadline - time.time()) + 2, 'review did not finish with a fresh authorization')
+    except SystemExit:
+        diagnostics()
+        raise
+    print('PASS three timeouts reverified on original TUN and exit, same Desktop PID and start time, no lock',
+          flush=True)
+
+
+def timeout_test(external, capture):
+    d.mark('stall all quick checks and the bounded review, keeping TUN and proxy up')
+    capture.phase = 'timeout'
+    current, key = review_baseline(external, [])
+    d.require(not d.desktop(), 'need Desktop closed before timeout')
+    triggers = current['guard']['triggers'] + 1
     injected = int(time.time())
     print('OBS baseline confirmed, delaying only Claude CONNECT requests', flush=True)
     STALL.touch(exist_ok=False)
     try:
-        # Longer than the quick budget but shorter than a full probe's 8 s.
-        # Remove the delay on the first restrictive commit, before rechecks.
-        d.wait(locked, 45, 'all-timeout round did not revoke the grant and isolate')
+        # Keep full samples viable until there really is a quick timeout.
+        # The relay checks this second marker after acknowledging CONNECT,
+        # so the review is stalled even if its request has already started.
+        at, deadline = await_review(current, injected, [])
+        HOLD_REVIEW.touch(exist_ok=False)
+
+        def restricted():
+            state = get('state')
+            d.require(state.get('flow_grant') is None and not d.desktop(),
+                      'grant or Desktop launch during sustained timeout')
+            if state.get('timeout_review_until'):
+                d.require(state['timeout_review_until'] == deadline, 'review deadline extended')
+            return locked()
+
+        d.wait(restricted, max(0, deadline - time.time()) + 2, 'review did not isolate on deadline')
+        d.require(time.time() >= deadline - 2, 'review ended before the injected transport timeout')
         print('OBS lock persisted after %ds' % (time.time() - injected), flush=True)
     except SystemExit:
         diagnostics()
         raise
     finally:
+        HOLD_REVIEW.unlink(missing_ok=True)
         STALL.unlink()
     guard = get('state')['guard']
     d.require(guard['triggers'] == triggers and guard['reason_codes'] == ['unverified']
@@ -525,7 +636,7 @@ def timeout_test(external, capture):
                           not info['flow_authorized'] and info['active_killswitch'], 'unsafe recovery stage')
                 if step == 0:
                     row = info['quick_checks'][-1]
-                    d.require(row['at'] >= injected and row['outcome'] == 'unverified' and
+                    d.require(row['at'] == at and row['outcome'] == 'unverified' and
                               row['attempts'] == row['timeouts'] == 3, 'expected three timeouts')
                     print('PASS all three timed out, isolated with grant revoked', flush=True)
                 else:
@@ -571,6 +682,7 @@ def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'healthy'
     launch(core, port, external)
     delay_test(external, capture)
+    desktop_timeout_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
     capture.phase = 'tun-loss'
     start = time.monotonic()

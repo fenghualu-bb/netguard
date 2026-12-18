@@ -30,6 +30,9 @@ class TimeoutRecovery(unittest.TestCase):
         self.s.tick()
         self.assertTrue(snapshots.read_with_grant()[2])
         self.assertNotIn("timeout_recovery", self.s.write_status())
+        # This suite exercises actual isolation and post-lock recovery. Keep
+        # the outage in effect through the final in-session TUN request.
+        self.p.quick_trace = mock.Mock(return_value=quick.Sample(reason="超时", timed_out=True))
 
     def fast_timeout(self, *, transport=True):
         # Identical display text should make no difference to eligibility.

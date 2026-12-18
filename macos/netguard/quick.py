@@ -11,8 +11,9 @@ from . import config
 class Round:
     """Cancellation and one shared estimate of local process overhead."""
 
-    def __init__(self):
+    def __init__(self, *, http1=False):
         self.cancelled = threading.Event()
+        self.http1 = http1
         self._lock = Lock()
         self._reserve = None
 

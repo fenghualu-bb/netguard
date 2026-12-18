@@ -63,6 +63,7 @@ class Service:
         self._last_fast = 0
         self._fast_finding = None
         self._timeout_recovery = None
+        self._route_events = None
         self._quick_history = []  # daemon-local display data only, never an authorization source
         self._path_changed = False
         self._resample = False
@@ -581,6 +582,13 @@ class Service:
         with util.StateLock():
             self.reload_config()
             state, guard, issued = snapshots.read_with_grant()
+            if state.pop("timeout_review_until", None) is not None:
+                # The lock owner never leaves a review outstanding between
+                # ticks. A crash cannot reconstruct or extend this decision.
+                if state["killswitch"] and guard["enabled"] and not state["claude_block"]:
+                    self._fast_finding = events.finding("unverified", "上次出口复核中断，保持隔离")
+                else:
+                    snapshots.commit(state, guard)
             retry = self._timeout_recovery
             if retry and (not self._recheck_current(retry) or not retry.isolated(state, guard)
                           or issued or not self.integrity(state)["complete"] or not self.token_live()):
@@ -603,6 +611,13 @@ class Service:
             if urgent and guard["enabled"] and not state["claude_block"]:
                 if len(urgent) != 1 or urgent[0]["key"] != "unverified":
                     candidate = None
+                if candidate and self.cfg["require_global_mode"] and not self.cfg["require_claudeguard"]:
+                    action = self._review_timeout(state, guard, candidate, urgent)
+                    if action == "verified":
+                        self._fast_finding = None
+                        return guard
+                    if action != "timeout":
+                        candidate = None
                 if candidate and self.direct_on(state):
                     domains.invalidate(state)
                     self._direct.paused = True
@@ -709,7 +724,7 @@ class Service:
                 self._publish_decision(state, guard)
             return guard
 
-    def _publish_decision(self, state, guard):
+    def _publish_decision(self, state, guard, *, review=None):
         """Recheck the live path after bookkeeping, at the single grant writer."""
         now = self.clock()
         obs = guard["observations"]
@@ -718,6 +733,8 @@ class Service:
             changed = self.inspector().confirm_path(obs)
             if self._config_stamp() != self._cfg_stamp or not policy.fresh(obs["checked_at"], self.clock()):
                 changed.append(events.finding("unverified", "设置变化或出口核验过期"))
+            if review and (changed or not review.valid() or review.remaining() <= 0):
+                return False
             if changed:
                 guard.update(last_verified=0, last_findings=[x["text"] for x in changed])
                 self._lock(state, guard, changed + [events.finding("unverified", "发布前核验失效")])
@@ -733,6 +750,105 @@ class Service:
                 self._resample = True
             return
         snapshots.commit(state, guard, flow_grant=grant)
+        return bool(grant)
+
+    def _review_timeout(self, state, guard, candidate, urgent):
+        """Only a previously authorized, unchanged path may avoid a destructive lock.
+
+        StateLock remains held. Revoke the grant before more I/O, and leave
+        the original firewall up. This does not firewall an existing Desktop
+        connection. An interrupted review must never be replayed on restart.
+        """
+        previous = guard["observations"]
+        tun = previous.get("tun")
+        last_integrity = [0]
+
+        def reject(message, code="unverified"):
+            urgent[:] = [events.finding(code, message)]
+            return "invalid"
+
+        def valid():
+            if (self._direct.pending or not self._recheck_current(candidate)
+                    or not policy.fresh(guard["last_verified"], self.clock())):
+                return False
+            if self._route_events and self._route_events.wait(.001):
+                self._path_changed = True
+                return False
+            if time.monotonic() - last_integrity[0] >= 1:
+                if not self.integrity(state)["complete"] or not self.token_live():
+                    reject("出口复核期间断网保护失效", "killswitch")
+                    return False
+                last_integrity[0] = time.monotonic()
+            return not self.inspector().confirm_path(dict(previous))
+
+        review = recheck.SessionReview(candidate, guard["last_verified"], self.clock,
+                                      self.probes, self.cfg, valid)
+        if (review.remaining() < 1 or not tun or (previous.get("flclash") or {}).get("mode") != "global"
+                or not candidate.same_path(previous)):
+            return "invalid"
+        row = self._quick_history[-1]
+        row["outcome"] = "reviewing"
+        state["timeout_review_until"] = review.until
+        reject("出口复核条件发生变化或未能按时完成，保持隔离")
+        outcome = "unverified"
+        try:
+            snapshots.commit(state, guard)
+            candidate.version = recheck.revision()
+            status = self._publish()
+            if (status.get("phase") != "unverified" or not status["active_killswitch"]
+                    or status.get("flow_authorized") or not valid()
+                    or self.foreign_permits(direct=bool(state["direct"]), tunnel=tun)):
+                return "invalid"
+            findings, obs = self.inspector().observe(state, status["integrity"], require=True, review=review)
+            sample = review.sample
+            if sample and sample.ip and sample.ip != candidate.exit_ip:
+                if config.ip_in_whitelist(sample.ip, self.cfg["whitelist"]):
+                    return reject("出口已切换到另一白名单地址，请核验新路径", "exit_changed")
+                return reject("出口复核发现 Claude 出口不在白名单", "egress_claude")
+            if self.direct_on(state) and (self.probes.tun_interface() != tun or self.probes.route_interface() != tun):
+                urgent[:] = [events.finding("proxy_down", "出口复核期间代理隧道路由断开")]
+                return "invalid"
+            risks = [item for item in findings if item["key"] != "unverified"]
+            if risks:
+                urgent.extend(risks)
+                return "invalid"
+            if (not sample or sample.changed or review.interrupted or not candidate.same_path(obs)
+                    or not valid() or review.remaining() <= 0):
+                return "invalid"
+            integ = self.integrity(state)
+            integ["token_live"] = self.token_live()
+            if not integ["complete"] or not integ["token_live"] or not valid() or review.remaining() <= 0:
+                return "invalid"
+            if not sample.ip and sample.timed_out:
+                urgent[:] = [events.finding("unverified", "快检和复核均超时，未能确认 Claude 出口")]
+                return "timeout"
+            if (findings or not policy.verified(obs, self.clock()) or obs.get("claude_egress") != candidate.exit_ip
+                    or obs["checked_at"] < int(candidate.started) or self._direct.pending
+                    or (self.direct_on(state) and not domains.recovered(state["direct_check"], obs))):
+                return "invalid"
+            obs.update(integrity=integ, dns_block=bool(state.get("dns_block")))
+            # Use the full sample and the regular grant writer, never
+            # restore the previous grant or treat the fast trace as one.
+            state.pop("timeout_review_until")
+            proposed = dict(guard)
+            policy.record_sample(state, proposed, self.cfg, obs, findings, candidate.started, self.clock())
+            if (findings or not policy.flow_grant(state, proposed, self.cfg, self._cfg_stamp, self.clock())
+                    or not valid() or review.remaining() <= 0):
+                return "invalid"
+            if not self._publish_decision(state, proposed, review=review):
+                return "invalid"
+            guard.update(proposed)
+            outcome = "reverified"
+            self._last_fast = self.clock()
+            events.add("recovered", "出口快检超时，原出口和防护复核通过，未触发隔离")
+            return "verified"
+        except Exception as exc:
+            util.log("出口复核失败（%s）" % type(exc).__name__, "watch")
+            return "invalid"
+        finally:
+            state.pop("timeout_review_until", None)
+            row["outcome"] = outcome
+            row["review_ms"] = max(0, round((time.monotonic() - candidate.timer) * 1000))
 
     def _restrict(self, state, guard, *, check_base=False):
         # Commit the restrictive intent FIRST. Process enforcement must not wait
@@ -789,8 +905,9 @@ class Service:
         with util.StateLock():
             state, guard = snapshots.read()
             guard.update(check_error=self._watch_error, observations={}, last_findings=[item["text"]])
+            interrupted = state.pop("timeout_review_until", None) is not None
             if (state["killswitch"] and guard["enabled"] and not state["claude_block"]
-                    and not policy.fresh(guard["last_verified"], self.clock())):
+                    and (interrupted or not policy.fresh(guard["last_verified"], self.clock()))):
                 self._lock(state, guard, [item])
             else:
                 snapshots.commit(state, guard)
@@ -959,6 +1076,8 @@ class Service:
         details = dict(last_event=last[-1] if last else None, source=util.read_json(paths.SOURCE, None),
                        claude=self.claude_status(), update=self.update_summary(),
                        quick_checks=list(self._quick_history), interval=INTERVAL)
+        if "timeout_review_until" in state and not (error or issued or state["claude_block"]):
+            details["timeout_review_until"] = state["timeout_review_until"]
         retry = self._timeout_recovery
         if retry and not (error or issued) and retry.isolated(state, guard) and self._recheck_current(retry):
             if integ.get("complete") and integ.get("token_live"):
@@ -1103,6 +1222,7 @@ class Service:
         return False
 
     def watch(self, forever=True, route_events=None):
+        self._route_events = route_events
         prev = None
         if forever:
             self.start_enforcer()
@@ -1120,7 +1240,11 @@ class Service:
                 except Exception as failure:
                     util.log("无法持久化检查故障：%s" % failure, "watch")
             try:
-                self.write_status()
+                status = self.write_status()
+                if (isinstance(status, dict) and status.get("phase") == "protected"
+                        and status.get("flow_authorized") and not self.checks_ordinary_exit()):
+                    # Avoid a redundant burst right after a fresh full probe.
+                    self._last_fast = max(start, self._last_fast)
             except Exception as exc:
                 util.log("写状态出错：%s" % exc, "watch")
             while True:
@@ -1159,6 +1283,9 @@ class Service:
                 if left <= 0:
                     break
                 delay = min(ENFORCE_ISOLATED if blocked and not forever else ENFORCE_EVERY, left)
+                until_fast = self._last_fast + EGRESS_FAST - self.clock()
+                if not blocked and 0 < until_fast < delay:
+                    delay = until_fast
                 if route_events is None:
                     self.sleep(delay)
                 elif route_events.wait(delay):

@@ -53,11 +53,13 @@ class Inspector:
     def because(why):
         return "（%s）" % why if why else ""
 
-    def observe(self, state, integ=None, require=False):
+    def observe(self, state, integ=None, require=False, *, review=None):
         f = []
         obs = {"checked_at": int(self.clock())}
         cfg = self.cfg
         wl = cfg["whitelist"]
+        if review is not None and (state["claude_block"] or policy.check_ordinary(cfg) or cfg["require_claudeguard"]):
+            raise ValueError("review requires a non-isolated Claude-only policy")
         if require and not wl:
             f.append(events.finding("egress", "白名单为空，无法验证安全解除"))
         elif state.get("killswitch") and not wl:
@@ -78,16 +80,24 @@ class Inspector:
             obs.update(egress=None, egress_ok=False, claude_egress=None, claude_egress_ok=False)
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
         else:
-            ip = self.probes.egress(cfg["check_url"])
+            if review is None:
+                ip = self.probes.egress(cfg["check_url"])
+            else:
+                # A new, bounded TUN sample. Both requests start AFTER
+                # this inspection, never substitute an old IP or SOCKS.
+                ip = review.measure(obs)
+                if (review.interrupted or review.sample.changed
+                        or (review.sample.ip and review.sample.ip != review.candidate.exit_ip)):
+                    return f, obs
             ordinary = policy.check_ordinary(cfg)
             obs["egress"] = ip
             obs["egress_ok"] = config.ip_in_whitelist(ip, wl)
             obs["egress_checked"] = ordinary
-            why = self.probes.why.get("egress") if not ip else None
+            why = ("复核期间未取得" if review else self.probes.why.get("egress")) if not ip else None
             obs["egress_why"] = why
             # exit_check "claude": the ordinary exit is informational (other traffic may use
             # nodes whose address changes); only claude.ai's exit decides.
-            if require and not ip:
+            if require and not ip and review is None:
                 f.append(events.finding("unverified", "普通出口未取得%s，保持锁定" % self.because(why)))
             if ordinary and ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
@@ -103,6 +113,9 @@ class Inspector:
                 cip, cwhy = None, "核验期间 TUN 或路由发生变化"
                 self._invalidate(obs, cwhy)
                 f.append(events.finding("tun", cwhy))
+            elif review is not None:
+                cip = review.sample.ip or None
+                cwhy = review.sample.reason if not cip else None
             else:
                 cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=isolated)
                 cwhy = self.probes.why.get("claude") if not cip else None

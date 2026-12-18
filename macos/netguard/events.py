@@ -7,6 +7,7 @@ from . import paths
 
 # key -> (level, why). Same codes and wording as Windows where they mean the same thing.
 RISK = {
+    "exit_changed": ("高", "出口已变化，旧路径的核验结果不再有效。请确认当前节点并重新核验。"),
     "unverified": ("高", "出口核验缺失或已过期，需重新核验后放行。"),
     "egress": ("高", "普通流量出口不在白名单：代理节点或模式变了，经此出口的连接（包括 Claude 网页里的请求）用的不是白名单 IP。"),
     "egress_claude": ("高", "claude.ai 出口不在白名单：Claude 继续联网时对方看到的是非白名单 IP，账号有风控风险。"),

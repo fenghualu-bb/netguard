@@ -9,22 +9,39 @@ import (
 )
 
 func TestTimingControlPreservesConnect(t *testing.T) {
-	for _, target := range []string{"claude.ai", "example.invalid"} {
+	for _, target := range []string{"claude.ai", "example.invalid", "claude.ai.example.invalid"} {
 		a, b := net.Pipe()
 		request := "CONNECT " + target + ":443 HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+		reply := "HTTP/1.1 200 Connection established\r\n\r\n"
+		received := make(chan string, 1)
 		go func() {
 			defer b.Close()
 			io.WriteString(b, request)
+			buf, _ := io.ReadAll(b)
+			received <- string(buf)
 		}()
+		calls := 0
 		start := time.Now()
-		stream := delayClaude(a, 10*time.Millisecond)
+		stream := delayClaude(a, 10*time.Millisecond, func() { calls++ })
 		if target == "claude.ai" && time.Since(start) < 10*time.Millisecond {
 			t.Fatal("fault was not injected")
 		}
-		received, err := io.ReadAll(stream)
+		buf := make([]byte, len(request))
+		if _, err := io.ReadFull(stream, buf); err != nil || string(buf) != request || calls != 0 {
+			t.Fatal("changed CONNECT request or premature hold")
+		}
+		io.WriteString(stream, reply)
+		want := 0
+		if target == "claude.ai" {
+			want = 1
+		}
+		if calls != want {
+			t.Fatal("wrong target or response not held")
+		}
+		io.WriteString(stream, "test")
 		stream.Close()
-		if err != nil || string(received) != request {
-			t.Fatal("changed CONNECT request")
+		if <-received != reply+"test" || calls != want {
+			t.Fatal("changed reply or repeated hold")
 		}
 	}
 }

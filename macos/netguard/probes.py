@@ -466,9 +466,14 @@ class Probes:
             return quick.Sample(stages=stages, reason="解析耗时过长")
         # Use the same unique TUN answer and certificate-verified hostname as
         # full verification. Do not let curl follow redirects or reuse a proxy.
+        if not re.fullmatch(r"utun[0-9]+", tun or ""):
+            return quick.Sample(stages=stages, reason="无法绑定 TUN", changed=True)
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", "%.3f" % left,
                 "--resolve", name + ":443:" + addr, "--max-filesize", "8192",
+                "--interface", "if!" + tun,
                 "--write-out", "\\n%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}", url]
+        if getattr(stop, "http1", False):
+            args.insert(-1, "--http1.1")
         # Do not race curl's own timer while collecting its final status.
         # This bounds worker cleanup only. quick.check owns the independent
         # hard decision deadline and rejects late or incomplete responses.

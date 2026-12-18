@@ -73,3 +73,109 @@ class TimeoutRecovery:
         else:
             return now - self.first >= 1 and obs["checked_at"] > int(self.first)
         return False
+
+
+# This is carved out of the last verified sample's lifetime, never added
+# to it. A review is only for a lost response on an otherwise intact path.
+REVIEW_SECONDS = 8
+SECOND_TRACE_AFTER = 2
+
+
+class SessionReview:
+    """One read-only, time-bounded full inspection before ending a session.
+
+    The sampler owns all state changes. Workers only return new measurements.
+    An incomplete, cancelled or late result cannot issue permission.
+    """
+
+    def __init__(self, candidate, verified, clock, probes, cfg, valid):
+        self.candidate = candidate
+        self.clock = clock
+        self.probes = probes
+        self.cfg = cfg
+        self.valid = valid
+        self.until = min(verified + policy.EXIT_TTL, candidate.started + REVIEW_SECONDS)
+        self.deadline = candidate.timer + (self.until - candidate.started)
+        self.sample = None
+        self.interrupted = False
+
+    def remaining(self):
+        now = self.clock()
+        if not self.candidate.within(now, REVIEW_SECONDS):
+            return 0
+        return min(self.until - now, self.deadline - time.monotonic())
+
+    def measure(self, obs):
+        import queue
+        import threading
+        from . import quick
+
+        self.sample = quick.Sample(changed=True, reason="复核条件已变化")
+        if (not self.candidate.same_path(obs) or self.remaining() < .6 or not self.valid()):
+            self.interrupted = True
+            return None
+
+        results = queue.Queue()
+        # Reserve time for final local integrity and identity checks. If
+        # the first connection stalls, try a different TLS negotiation in
+        # parallel. Both must finish and neither can override a veto.
+        deadline = self.deadline - .75
+        second_at = time.monotonic() + SECOND_TRACE_AFTER
+        rounds = []
+
+        def trace(stop):
+            try:
+                sample = self.probes.quick_trace(self.cfg["claude_check_url"], obs["tun"], deadline, stop)
+            except Exception:
+                sample = quick.Sample(changed=True, reason="复核出错")
+            results.put(("claude", sample))
+
+        def launch(http1):
+            stop = quick.Round(http1=http1)
+            rounds.append(stop)
+            threading.Thread(target=trace, args=(stop,), name="netguard-review", daemon=True).start()
+
+        def ordinary():
+            # Informational only in this mode. Do not race another round's
+            # mutable diagnostics or wait on a slow non-Claude website.
+            import copy
+            try:
+                p = copy.copy(self.probes)
+                p.why = {}
+                ip = p.egress(self.cfg["check_url"], max_time=2)
+            except Exception:
+                ip = None
+            results.put(("ordinary", ip))
+
+        ip = None
+        answers = []
+        launch(True)
+        threading.Thread(target=ordinary, name="netguard-ordinary", daemon=True).start()
+        try:
+            while self.remaining() > .15:
+                try:
+                    kind, result = results.get(timeout=max(0, min(.30, self.remaining() - .15)))
+                except queue.Empty:
+                    if not self.valid():
+                        self.interrupted = True
+                        break
+                    if len(rounds) == 1 and second_at <= time.monotonic() < deadline - 1:
+                        launch(False)
+                    continue
+                if kind == "ordinary":
+                    ip = result
+                    continue
+                if result.changed or (result.ip and result.ip != self.candidate.exit_ip):
+                    self.sample = result
+                    break
+                if (not result.ip and not result.timed_out) or time.monotonic() >= deadline:
+                    self.interrupted = True
+                    break
+                answers.append(result)
+                if len(answers) == len(rounds):
+                    self.sample = next((a for a in answers if a.ip), answers[0])
+                    break
+        finally:
+            for stop in rounds:
+                stop.set()
+        return ip
