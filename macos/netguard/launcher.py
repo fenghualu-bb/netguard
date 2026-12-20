@@ -78,6 +78,10 @@ def supervise(gate, path, args):
                 child.wait(timeout=0.25)
             except subprocess.TimeoutExpired:
                 pass
+        # A revoked relay can close the socket and make the client exit
+        # before the next poll. Never report that as an ordinary completion.
+        check(relay.live(), "本次受限连接已关闭。代理或路由核验未通过。")
+        relay.supervise()
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:
         relay.close()

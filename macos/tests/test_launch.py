@@ -37,6 +37,28 @@ class LaunchGate(unittest.TestCase):
         self.gate.refresh()
         self.assertGreater(self.gate.last_verified, original)
 
+    def test_cli_exit_racing_a_revocation_must_report_refusal(self):
+        for stopped, revoked in ((True, False), (False, True), (False, False)):
+            with self.subTest(stopped=stopped, revoked=revoked), \
+                    mock.patch.object(launcher.tunnel, "Relay") as factory, \
+                    mock.patch.object(launcher.threading, "Thread"), \
+                    mock.patch.object(launcher.signal, "signal"), \
+                    mock.patch.object(launcher.subprocess, "Popen") as popen:
+                relay = factory.return_value
+                relay.port = 7890
+                relay.live.side_effect = [True, not stopped]
+                relay.supervise.side_effect = [None, Refused("locked") if revoked else None]
+                child = popen.return_value
+                child.poll.side_effect = [None, 0, 0]
+                child.returncode = 0
+                if stopped or revoked:
+                    with self.assertRaises(Refused):
+                        launcher.supervise(self.gate, "fixture", [])
+                else:
+                    self.assertEqual(launcher.supervise(self.gate, "fixture", []), 0)
+                relay.close.assert_called_once()
+                child.terminate.assert_not_called()
+
     def test_fresh_green_status_cannot_override_newer_lock(self):
         self.p.claude_ip = "192.0.2.53"
         self.s.tick()
