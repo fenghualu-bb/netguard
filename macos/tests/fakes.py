@@ -229,6 +229,9 @@ class FakeProbes:
     def bound_exit(self, url, tun, max_time=2):
         return self.egress(url, max_time=max_time)
 
+    def isolated_proxy(self):
+        return "127.0.0.1:7890" if self.cores else None
+
     def tun_interface(self):
         return self.tun
 

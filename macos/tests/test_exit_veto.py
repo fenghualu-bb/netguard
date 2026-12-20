@@ -107,6 +107,16 @@ class DualExitTests(unittest.TestCase):
         self.assertTrue(self.sample()[0]["claude_block"])
         self.p.quick_trace.assert_not_called()
 
+    def test_stale_tun_without_listener_stops_even_before_http(self):
+        self.p.isolated_proxy.return_value = None
+        with mock.patch.object(self.p, "bound_exit") as ordinary:
+            current, guard, grant = self.sample()
+            ordinary.assert_not_called()
+        self.p.quick_trace.assert_not_called()
+        self.assertTrue(current["claude_block"] and self.kills)
+        self.assertIn("proxy_down", guard["reason_codes"])
+        self.assertFalse(grant)
+
     def test_outage_while_https_waits_then_old_route_returns(self):
         def interrupted(*args, **kwargs):
             self.p.tun = None

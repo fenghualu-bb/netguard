@@ -222,12 +222,15 @@ def diagnostics():
     state, info = get('state'), get('status')
     guard = state.get('guard') or {}
     obs = guard.get('observations') or {}
-    codes = ('proxy_down', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
+    codes = ('proxy_down', 'egress', 'egress_claude', 'unverified', 'anthropic_moved', 'core', 'tun', 'killswitch')
     tags = ('快速核验', '主站', '超时', '请求全部超时', '核验超时', '出口没有有效', '路径', '配置变化', '授权变化', '过期', '复核',
             '目标路由', '没有取得唯一', '检测页', '核验出错', '连接', '发布前', '不一致', '响应不完整',
             '路由通知', '代理身份', '未按时', '未确认防护', '探测失败', '完整检查', '新授权', '运行出错',
             'TLS', '对方没有', '请求失败', '返回', '解析', '耗时过长', '断网保护')
     reason = ' '.join(guard.get('reasons', []))
+    print('OBS transport alive', not Path('client.pid').exists() or
+          d.private_run(['/bin/ps', '-p', Path('client.pid').read_text().strip()]).returncode == 0,
+          'ordinary', bool(obs.get('egress_ok')), 'tunnel', bool(obs.get('proxy_up')), flush=True)
     print('OBS reason tags', [k for k in tags if k in reason],
           'review', bool(info.get('timeout_review_until')), 'continuity', bool(info.get('continuity_pending')),
           'recheck', info.get('timeout_recovery'), 'manual', guard.get('manual_required'), flush=True)
@@ -505,6 +508,23 @@ def desktop_instance():
             if row['path'] == str(d.BUNDLE / 'Contents/MacOS/Claude')]
 
 
+def original_desktop(owners):
+    """A transient second executable is not a restart. It must also disappear."""
+    observed = desktop_instance()
+    if observed == owners:
+        return
+    d.require(len(owners) == 1 and owners[0] in observed, 'original Desktop exited or restarted')
+    # Poll throughout the extra process lifetime, not just at the end. A
+    # replacement cannot qualify even if it is the only remaining instance.
+    def alone():
+        rows = desktop_instance()
+        d.require(owners[0] in rows, 'lost original Desktop while checking additional processes')
+        return rows == owners
+
+    d.wait(alone, 2, 'second Desktop instance persisted')
+    print('PASS transient second executable gone, original PID and start time unchanged', flush=True)
+
+
 def delay_test(external, capture):
     d.mark('compare two sequential timeouts with overlapping TUN traces')
     capture.phase = 'jitter'
@@ -534,6 +554,9 @@ def delay_test(external, capture):
                 outcome = ('expected' if sample.ip == external else 'wrong') if sample.ip else (
                     'timeout' if '超时' in sample.reason else 'changed' if sample.changed else 'missing')
                 print('OBS TUN trace', outcome, 'elapsed %.2fs' % (time.monotonic() - start), flush=True)
+                if outcome == 'missing':
+                    print('OBS trace stages', [int((sample.stages or {}).get(k, -1)) for k in
+                          ('resolve_ms', 'connect_ms', 'tls_ms', 'first_byte_ms')], flush=True)
                 return sample
 
             start = time.monotonic()
@@ -743,12 +766,7 @@ def continuity_test(external, capture):
     def snapshot():
         state, info = get('state'), get('status')
         guard = state['guard']
-        observed = desktop_instance()
-        if observed != owners:
-            print('OBS original still present', set(owners).issubset(observed), 'main count', len(observed),
-                  'helpers', len(d.desktop()), 'daemon saw main', info['claude']['main_running'],
-                  'signals', sum(e.get('type') == 'kill' for e in events.read(12)), flush=True)
-        d.require(observed == owners, 'Desktop instance changed during continuity test')
+        original_desktop(owners)
         d.require(guard['triggers'] == current['guard']['triggers']
                   and guard['enabled'] and not guard['lockdown'] and not state['claude_block'],
                   'guard changed during continuity test')

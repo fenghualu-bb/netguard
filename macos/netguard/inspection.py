@@ -81,7 +81,8 @@ class Inspector:
             profile = self.probes.proxy_config(initial)
             obs.update(identity=self.identity(initial, profile), tun_binding=self.probes.tun_binding(tun))
             if policy.direct_on(state) and (profile.get("mode") == "direct" or
-                    (dual and (not any(c.get("privileged") for c in initial) or veto.exists()))):
+                    (dual and (not any(c.get("privileged") for c in initial) or veto.exists()
+                               or (profile.get("mode") == "global" and not self.probes.isolated_proxy())))):
                 proxy_up = False
                 obs["proxy_up"] = False
         direct_down = policy.direct_on(state) and not proxy_up
