@@ -460,13 +460,14 @@ class LaunchGate(unittest.TestCase):
         with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
             self.assertEqual(launcher.launch("desktop", []), 0)
             trace.assert_called_once_with(self.gate)
-            self.assertEqual(run.call_args_list[-1].args[0][-3:-1],
+            command = run.call_args_list[-1].args[0]
+            self.assertEqual(command[-2:],
                              ["--args", "--proxy-server=http://127.0.0.1:7890"])
-            rules = run.call_args_list[-1].args[0][-1]
-            self.assertTrue(rules.startswith("--host-resolver-rules="))
-            self.assertNotIn("MAP * ~NOTFOUND", rules)
-            self.assertIn("MAP claude.ai ~NOTFOUND", rules)
-            self.assertIn("MAP *.anthropic.com ~NOTFOUND", rules)
+            self.assertEqual(command[1:-3:2], ["--env"] * 8)
+            expected = {k: "http://127.0.0.1:7890" for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+            expected["NO_PROXY"] = "localhost,127.0.0.1,::1"
+            self.assertEqual(dict(item.split("=", 1) for item in command[2:-3:2]),
+                             {key: v for k, v in expected.items() for key in (k, k.lower())})
             self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign", "/usr/bin/open"])
             self.assertIn("com.anthropic.claudefordesktop", run.call_args_list[0].args[0][3])
             run.reset_mock()
