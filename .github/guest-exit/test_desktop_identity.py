@@ -1,6 +1,7 @@
 """Process identity checks on synthetic tables. No app launch or live probe."""
 import contextlib
 import io
+import subprocess
 from pathlib import Path
 import sys
 import unittest
@@ -14,6 +15,15 @@ NEW = (11, (2001, 0))
 
 
 class DesktopIdentity(unittest.TestCase):
+    def test_system_resolver_control_needs_only_tun_answers(self):
+        for rc, ips, ok in [(0, ["198.18.0.7"], True), (0, [], False),
+                            (0, ["192.0.2.1"], False), (1, ["198.18.0.7"], False),
+                            (0, ["198.18.0.7", "192.0.2.1"], False)]:
+            data = ''.join('ip_address: ' + ip + '\n' for ip in ips).encode()
+            call = subprocess.CompletedProcess([], rc, data, b'')
+            with patch.object(tun.d, "private_run", return_value=call), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tun.resolver_control('example.test'), ok)
+
     def check(self, *tables):
         def poll(predicate, _seconds, failure):
             for _ in range(3):

@@ -75,11 +75,15 @@ finally:
     reader = threading.Thread(target=observe, daemon=True)
     reader.start()
     try:
-        time.sleep(1)
+        time.sleep(2)
         d.require(p.poll() is None, 'packet observer failed to start')
-        d.online()
-        d.require(d.private_run(['/usr/bin/dig', '+short', '+tries=1', '+time=3', 'www.apple.com']).returncode == 0,
-                  'DNS control failed')
+        # A freshly spawned PKTAP can attach after the first short transfer.
+        # Generate both positive controls twice, before the TUN starts. Any
+        # failed request, missing control, or dropped packet still fails.
+        for _ in range(2):
+            d.online()
+            d.require(d.private_run(['/usr/bin/dig', '+short', '+tries=1', '+time=3', 'www.apple.com']).returncode == 0,
+                      'DNS control failed')
         d.wait(lambda: evidence.direct_control and evidence.dns_control, 4, 'physical HTTPS and DNS controls')
         print('PASS outbound packet and DNS positive controls', flush=True)
         yield evidence
@@ -1104,7 +1108,9 @@ def pending_outage(core, capture):
 
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
-    resolver_control('support.apple.com')
+    via_tun = resolver_control('support.apple.com')
+    if MODE == 'continuity':
+        d.require(via_tun, 'guest system resolver not actually using FlClash fake-IP')
     d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
               == external != baseline, 'TUN trace mismatch')
     d.require(trace(d.TRACE, port) == external, 'mixed listener mismatch')
@@ -1125,8 +1131,6 @@ def exercise(core, port, trace, baseline, external, capture):
         continuity_test(external, capture)
         ordinary_rotation_test(external, capture)
         ordinary_rotation_test(external, capture, stall_second=True)
-        offlist_test(port, external, capture)
-        launch(core, port, external)
     else:
         desktop_timeout_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
@@ -1147,6 +1151,11 @@ def exercise(core, port, trace, baseline, external, capture):
         print('PASS continuity mode still isolated Desktop on real TUN loss', flush=True)
         locked_relaunch(port, capture)
         reconnect_guest(core, external, capture)
+        # Exercise the longer manual-release scenario after a real active
+        # TUN loss, giving the runner a heartbeat window without exceptions.
+        d.require(resolver_control('developer.apple.com'), 'system resolver did not return to TUN')
+        launch(core, port, external)
+        offlist_test(port, external, capture)
         launch(core, port, external)
         pending_outage(core, capture)
         d.require(locked() and not d.desktop(), 'isolation lost at end of pending outage')
