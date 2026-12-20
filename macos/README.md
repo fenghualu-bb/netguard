@@ -136,6 +136,8 @@ sudo /Library/NetGuard/bin/netguard verify
 
 开发分支的普通 Claude 出口检查要求 TUN 提供唯一的 IPv4 fake-ip。查询绑定 TUN 源地址，HTTPS 保留原域名与证书校验。隔离时仍通过已核验的本机 SOCKS 端口检查。桌面版启动需要已确认的混合端口，只有 SOCKS 端口时会拒绝。启动参数无法提供系统扩展级别的强制拦截。
 
+从 NetGuard 启动桌面版时，会向 Chromium 传入[主机解析限制](https://www.chromium.org/developers/design-documents/network-stack/socks-proxy/)和禁用 QUIC 的参数，让外部域名交给代理解析。这些参数只作用于该次启动，可能影响局域网资源访问。直接从 Dock 启动、独立原生组件或系统服务仍可能自行解析域名。不会改动系统 DNS。
+
 ### 桌面会话优先（可选）
 
 仅在已启用断网保护、允许其他应用直连（`proxy_down=direct`）、`exit_check=claude`、要求全局模式且未强制要求 ClaudeGuard 时适用。管理员标记文件 `/Library/NetGuard/desktop-continuity.enabled` 须为 root:wheel 所有、权限 0600、单链接的普通文件，内容为 `v1` 和一个换行。移除标记恢复默认严格检查，已有锁定不变。

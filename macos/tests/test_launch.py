@@ -292,8 +292,10 @@ class LaunchGate(unittest.TestCase):
         with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
             self.assertEqual(launcher.launch("desktop", []), 0)
             trace.assert_called_once_with(self.gate)
-            self.assertEqual(run.call_args_list[-1].args[0][-2:],
-                             ["--args", "--proxy-server=http://127.0.0.1:7890"])
+            self.assertEqual(run.call_args_list[-1].args[0][-4:],
+                             ["--args", "--proxy-server=http://127.0.0.1:7890",
+                              "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+                              "--disable-quic"])
             self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign", "/usr/bin/open"])
             self.assertIn("com.anthropic.claudefordesktop", run.call_args_list[0].args[0][3])
             run.reset_mock()

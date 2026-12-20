@@ -287,6 +287,7 @@ func serve() {
 		for guest.streams.Load() < maxStreams {
 			stream, err := session.Accept()
 			if err != nil {
+				fmt.Println("OBS accepted streams", guest.streams.Load())
 				return
 			}
 			guest.streams.Add(1)
@@ -297,6 +298,7 @@ func serve() {
 				stream.Close()
 			}
 		}
+		fmt.Println("OBS stream budget exhausted")
 	}
 	server := &http.Server{Addr: "127.0.0.1:18941", Handler: http.HandlerFunc(handler),
 		ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
@@ -492,7 +494,7 @@ func connect() {
 				fmt.Println("OBS transport", kind)
 				last = kind
 			}
-			time.Sleep(3 * time.Second)
+			time.Sleep(800 * time.Millisecond)
 		}
 		check(ws != nil && err == nil, "test transport unavailable")
 

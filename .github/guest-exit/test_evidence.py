@@ -46,6 +46,14 @@ class PacketTests(unittest.TestCase):
         self.assertFalse(self.e.valid())
         self.assertFalse(self.e.valid(explicit=True))
 
+    def test_system_resolver_during_recovery_also_fails(self):
+        self.e.loopback = self.e.tun_control = 1
+        self.e.phase = 'continuity-recovery'
+        self.e.observe('(en0, proc mDNSResponder:103, out) IP 192.0.2.2.123 > 192.0.2.1.53: 1+ A? api.claude.ai.')
+        self.assertEqual(self.e.counts['continuity-recovery', 'dns', 'mDNSResponder'], 1)
+        self.assertFalse(self.e.valid())
+        self.assertFalse(self.e.valid(explicit=True))
+
     def test_unknown_interface(self):
         self.e.observe('(other0, proc Claude:103, out) IP 192.0.2.2.123 > 192.0.2.3.443: UDP')
         self.assertFalse(self.valid())

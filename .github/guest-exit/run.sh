@@ -93,12 +93,14 @@ PY
         test -s ready
         /usr/bin/python3 -IB "$src/accept.py" ;;
     cleanup)
-        if [ -f client.log ]; then grep -E "^OBS authenticated transport (interrupted|restored)$|^FAIL test channel closed$" client.log || true; fi
+        if [ -f client.log ]; then
+            grep -E '^OBS authenticated transport (interrupted|restored)$|^FAIL (test channel closed|test transport unavailable|exit identity|test session|peer confirmation)$|^OBS transport (HTTP [0-9]+|socket|lookup|timeout|certificate|deadline|refused|EOF|reset)$' client.log || true
+        fi
         if [ -f transport.log ]; then
             for tag in 'Registered tunnel connection' 'Failed to dial' 'failed to serve' 'Unable to reach' 'connection refused' 'context canceled' 'timeout' 'ERR '; do
                 if grep -q "$tag" transport.log; then echo "OBS transport $tag"; fi
             done
-            grep -E '^(PASS|FAIL) ' server.log || true
+            grep -E '^(PASS|FAIL|OBS) ' server.log || true
         fi
         for pid in transport.pid server.pid client.pid; do
             if [ -s "$pid" ]; then

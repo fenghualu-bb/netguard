@@ -112,8 +112,14 @@ def launch(target, args):
             time.sleep(min(.15, remaining))
     if target == "code":
         return supervise(gate, path, args)
-    check(util.run(["/usr/bin/open", str(path), "--args", "--proxy-server=http://127.0.0.1:%d" % gate.port],
-                   timeout=15).returncode == 0, "系统未能打开 Claude。")
+    # Ask Chromium to resolve external names only at the verified proxy.
+    # This is scoped to the newly launched app. Native helpers and direct
+    # launches are still subject to the independent pf and process checks.
+    args = ["--proxy-server=http://127.0.0.1:%d" % gate.port,
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+            "--disable-quic"]
+    check(util.run(["/usr/bin/open", str(path), "--args", *args], timeout=15).returncode == 0,
+          "系统未能打开 Claude。")
     print("启动前已通过核验，已请求打开 Claude。运行期间由原有防护继续监测。")
     return 0
 
