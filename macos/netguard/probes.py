@@ -392,7 +392,12 @@ class Probes:
             if retry:
                 result = trace_request(self.runner, args, url, max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
-        return self._exit_veto(result) or (parse_trace(result.stdout) if result.returncode == 0 else None)
+        complete = parse_trace(result.stdout) if result.returncode == 0 else None
+        if pinned and url == self.cfg["check_url"] and not complete:
+            # An off-list line in a truncated response can prompt a review.
+            # It cannot count as a complete ordinary reading for a new grant.
+            self._note("ordinary_incomplete", "普通出口响应不完整")
+        return self._exit_veto(result) or complete
 
     def _note(self, kind, reason):
         if reason:
@@ -403,6 +408,7 @@ class Probes:
     def bound_exit(self, url, tun, max_time=2):
         """A non-Claude HTTPS check bound to the same tunnel as the grant."""
         self._note("egress_path", None)
+        self._note("ordinary_incomplete", None)
         target = self.claude_target(url, continuity=True)
         if not target or target[0] != tun or not re.fullmatch(r"utun[0-9]+", tun or ""):
             self._note("egress_path", "普通出口检测的 TUN 地址或路由异常")

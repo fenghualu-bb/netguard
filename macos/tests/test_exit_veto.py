@@ -4,7 +4,7 @@ import threading
 import unittest
 from unittest import mock
 
-from netguard import config, continuity, probes, quick, service, state, veto
+from netguard import config, continuity, direct, paths, policy, probes, quick, service, state, util, veto
 from test_direct_mode import enabled
 
 GOOD = "203.0.113.10"
@@ -37,12 +37,14 @@ class DualExitTests(unittest.TestCase):
 
     def offlist(self):
         self.p.egress_ip = BAD
+        self.p.quick_trace.return_value = quick.Sample(ip=BAD)
         current, guard, grant = self.sample()
         self.assertTrue(current["claude_block"] and guard["lockdown"])
         self.assertTrue(guard["manual_required"])
         self.assertFalse(grant)
         self.assertTrue(self.kills)
-        self.p.quick_trace.assert_not_called()
+        self.p.quick_trace.assert_called_once()
+        self.assertEqual(guard["reason_codes"], ["egress_claude"])
 
     def test_distinct_whitelisted_exits(self):
         current, guard, grant = self.sample()
@@ -52,16 +54,155 @@ class DualExitTests(unittest.TestCase):
         self.assertTrue(grant)
         self.assertFalse(current["claude_block"] or self.kills)
 
-    def test_nonmember_stops_before_vendor_and_denies_unlock(self):
+    def test_vendor_refusal_stops_before_second_request_and_denies_unlock(self):
         self.offlist()
-        with mock.patch.object(self.p, "claude_egress") as vendor:
+        with mock.patch.object(self.p, "claude_egress", return_value=BAD) as vendor:
+            self.sample()
+            vendor.assert_not_called()  # No background traffic after a known bad pair.
             with self.assertRaises(service.UserError):
                 self.s.release(out=lambda *_: None)
-            vendor.assert_not_called()
+            vendor.assert_called_once()
         self.p.egress_ip = GOOD
         current, guard, grant = self.sample()
         self.assertTrue(current["claude_block"] and guard["manual_required"])
         self.assertFalse(grant)
+
+    def test_rotation_rechecks_both_directions_and_stable_offlist(self):
+        anchor = self.pf.anchor_text
+        def probe(*args, **kwargs):
+            self.assertTrue(kwargs["continuity"])
+            st, guard, grant = state.read_with_grant()
+            self.assertIsNone(grant)
+            self.assertFalse(guard["last_verified"] or guard["lockdown"] or st["claude_block"])
+            self.assertTrue(guard["observations"]["ordinary_review_active"])
+            info = util.read_json(paths.STATUS)
+            self.assertEqual(info["phase"], "unverified")
+            self.assertFalse(info["flow_authorized"])
+            self.assertEqual(info["observations"]["ordinary_review"], "pending")
+            return quick.Sample(ip=SECOND)
+        self.p.quick_trace.side_effect = probe
+        for ordinary in [BAD, BAD, GOOD, SECOND, GOOD] * 3:
+            self.p.quick_trace.reset_mock()
+            self.p.egress_ip = ordinary
+            st, guard, grant = self.sample()
+            obs = guard["observations"]
+            self.assertEqual(self.p.quick_trace.call_count, 2)
+            self.assertEqual(obs["ordinary_review"], "verified")
+            self.assertEqual(obs["claude_confirmation"], SECOND)
+            self.assertEqual(obs["egress_ok"], ordinary != BAD)
+            self.assertTrue(grant and not self.kills and not st["claude_block"])
+            self.assertEqual(self.pf.anchor_text, anchor)
+        self.p.quick_trace.side_effect = None
+        self.p.quick_trace.reset_mock()
+        self.assertTrue(self.sample()[2])
+        self.p.quick_trace.assert_called_once()
+
+    def test_one_good_then_bad_is_immediately_manual_even_in_grace(self):
+        self.p.egress_ip = BAD
+        self.p.quick_trace.side_effect = [quick.Sample(ip=SECOND), quick.Sample(ip=BAD)]
+        self.s.resume_at = self.clock()
+        st, guard, grant = self.sample()
+        self.assertTrue(self.kills and guard["manual_required"] and st["claude_block"])
+        self.assertFalse(grant)
+        self.assertEqual(guard["reason_codes"], ["egress_claude"])
+        self.assertEqual(guard["observations"]["claude_egress"], BAD)
+        self.assertEqual(guard["observations"]["ordinary_review"], "failed")
+
+    def test_timeout_or_two_different_allowed_addresses_do_not_grant_or_kill(self):
+        self.p.egress_ip = BAD
+        missing = quick.Sample(reason="超时", inconclusive=True)
+        for samples in ([missing], [quick.Sample(ip=SECOND), missing],
+                        [quick.Sample(ip=SECOND), quick.Sample(ip=GOOD)]):
+            self.p.quick_trace.side_effect = samples
+            st, guard, grant = self.sample()
+            self.assertFalse(st["claude_block"] or self.kills or grant)
+            self.assertTrue(guard["observations"]["continuity_pending"])
+            self.assertEqual(guard["observations"]["ordinary_review"], "pending")
+        self.p.quick_trace.side_effect = None
+        self.assertTrue(self.sample()[2])
+
+    def test_incomplete_ordinary_cannot_upgrade_to_a_grant(self):
+        self.p.egress_ip = BAD
+        self.p.why["ordinary_incomplete"] = "truncated"
+        st, guard, grant = self.sample()
+        self.assertFalse(st["claude_block"] or self.kills or grant)
+        self.assertTrue(guard["observations"]["ordinary_incomplete"])
+        self.p.why.clear()
+        self.assertTrue(self.sample()[2])
+
+    def test_second_request_never_starts_if_proxy_or_tun_disappears(self):
+        self.p.egress_ip = BAD
+        def interrupted(*args, **kwargs):
+            self.p.tun = None
+            return quick.Sample(ip=GOOD)
+        self.p.quick_trace.side_effect = interrupted
+        st, guard, grant = self.sample()
+        self.p.quick_trace.assert_called_once()
+        self.assertTrue(self.kills and st["claude_block"])
+        self.assertIn("proxy_down", guard["reason_codes"])
+        self.assertIsNone(grant)
+
+    def test_listener_lost_after_second_match_wins(self):
+        self.p.egress_ip = BAD
+        def trace(*args, **kwargs):
+            if self.p.quick_trace.call_count == 2:
+                self.p.isolated_proxy.return_value = None
+            return quick.Sample(ip=SECOND)
+        self.p.quick_trace.side_effect = trace
+        st, guard, grant = self.sample()
+        self.assertIn("proxy_down", guard["reason_codes"])
+        self.assertTrue(st["claude_block"] and self.kills)
+        self.assertFalse(grant)
+
+    def test_same_path_veto_during_second_probe_wins_even_if_tun_returns(self):
+        self.p.egress_ip = BAD
+        def trace(*args, **kwargs):
+            if self.p.quick_trace.call_count == 2:
+                self.p.tun = None
+                self.enforce_once()
+                self.assertTrue(self.kills and veto.exists())
+                self.p.tun = "utun5"
+            return quick.Sample(ip=SECOND)
+        self.p.quick_trace.side_effect = trace
+        st, guard, grant = self.sample()
+        self.assertTrue(st["claude_block"] and not grant)
+        self.assertIn("proxy_down", guard["reason_codes"])
+
+    def test_grant_rejects_stale_or_missing_pair_evidence(self):
+        self.p.egress_ip = BAD
+        st, guard, grant = self.sample()
+        self.assertTrue(grant)
+        for key, value in [("claude_confirmation", GOOD), ("ordinary_policy", None),
+                           ("ordinary_review", None), ("ordinary_review", "pending"),
+                           ("egress_ok", True), ("ordinary_review_active", True),
+                           ("ordinary_incomplete", True), ("egress", "not-an-address"),
+                           ("egress", None), ("global_exit_gate", False)]:
+            view = dict(guard, observations=dict(guard["observations"], **{key: value}))
+            self.assertIsNone(policy.flow_grant(st, view, self.s.cfg, self.s._cfg_stamp, self.clock()), key)
+
+    def test_release_requires_two_matching_allowed_proxy_checks_then_fresh_tun_grant(self):
+        self.offlist()
+        st, guard = state.read()
+        direct.invalidate(st)
+        state.commit(st, guard)
+        with mock.patch.object(self.p, "claude_egress", side_effect=[SECOND, BAD, SECOND, SECOND]) as probe:
+            with self.assertRaises(service.UserError):
+                self.s.release(out=lambda *_: None)
+            self.assertTrue(state.read()[0]["claude_block"])
+            self.s.release(out=lambda *_: None)
+            self.assertEqual(probe.call_count, 4)
+            self.assertTrue(all(c.kwargs["isolated"] for c in probe.call_args_list))
+        st, guard, grant = state.read_with_grant()
+        self.assertFalse(st["claude_block"] or grant)
+        self.p.quick_trace.return_value = quick.Sample(ip=SECOND)
+        self.assertTrue(self.sample()[2])
+
+    def test_bad_second_response_remains_a_veto_after_timeout(self):
+        self.p.egress_ip = BAD
+        self.p.quick_trace.return_value = quick.Sample(inconclusive=True)
+        self.assertIsNone(self.sample()[2])
+        self.p.quick_trace.side_effect = [quick.Sample(ip=SECOND), quick.Sample(ip=BAD, changed=True)]
+        self.assertIn("egress_claude", self.sample()[1]["reason_codes"])
 
     def test_timeout_does_not_end_original_session_or_grant(self):
         self.p.egress_ip = None
@@ -106,6 +247,14 @@ class DualExitTests(unittest.TestCase):
         self.p.why["egress_path"] = "unexpected address"
         self.assertTrue(self.sample()[0]["claude_block"])
         self.p.quick_trace.assert_not_called()
+
+    def test_invalid_second_target_cannot_extend_desktop_continuity(self):
+        self.p.egress_ip = BAD
+        self.p.quick_trace.side_effect = [quick.Sample(ip=SECOND), quick.Sample(reason="ambiguous target")]
+        current, guard, grant = self.sample()
+        self.assertTrue(current["claude_block"] and guard["lockdown"])
+        self.assertFalse(grant)
+        self.assertIn("unverified", guard["reason_codes"])
 
     def test_stale_tun_without_listener_stops_even_before_http(self):
         self.p.isolated_proxy.return_value = None

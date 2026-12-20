@@ -139,6 +139,22 @@ class IdentityTests(unittest.TestCase):
 
 
 class ContinuityTests(unittest.TestCase):
+    def test_short_review_preserves_only_previously_seen_cli_until_full_verdict(self):
+        w, engine = self.world([row(20, 1, NATIVE), row(21, 20, "/bin/tool")])
+        engine.cleanup_step(UID)
+        w.rows[22] = row(22, 1, NATIVE)
+        self.assertEqual(engine.continuity_step(UID, reviewing=True), 1)
+        self.assertEqual(set(w.rows), {20, 21, 99})
+        self.assertEqual(engine.isolate_now(), 2)
+        self.assertEqual(set(w.rows), {99})
+
+    def test_short_review_never_adopts_reused_cli_pid(self):
+        w, engine = self.world([row(20, 1, NATIVE)])
+        engine.cleanup_step(UID)
+        w.rows[20] = row(20, 1, NATIVE, start=(2000, 5))
+        self.assertEqual(engine.continuity_step(UID, reviewing=True), 1)
+        self.assertEqual(set(w.rows), {99})
+
     def world(self, rows=()):
         # Keep one independent process in the table. A totally empty OS
         # snapshot is an error, never evidence that Claude has gone away.

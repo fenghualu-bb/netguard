@@ -1,5 +1,6 @@
 """Guard decisions without filesystem, pf, subprocess or user interface calls."""
 import hashlib
+import ipaddress
 import json
 import math
 
@@ -22,6 +23,27 @@ def direct_on(state):
 
 def check_ordinary(cfg):
     return cfg.get("exit_check", "both") != "claude"
+
+
+def ordinary_verified(obs):
+    """Unlisted ordinary exits can only be cleared by a *pair* of fresh Claude observations."""
+    if obs.get("ordinary_review_active"):
+        return False
+    if "ordinary_policy" not in obs:
+        return ("ordinary_review" not in obs and "claude_confirmation" not in obs
+                and (obs.get("egress_checked") is False or obs.get("egress_ok") is True))
+    if (obs["ordinary_policy"] != "confirm_claude" or obs.get("global_exit_gate") is not True
+            or obs.get("egress_checked") is not True or not isinstance(obs.get("egress"), str)
+            or type(obs.get("egress_ok")) is not bool or obs.get("ordinary_incomplete")):
+        return False
+    try:
+        ipaddress.ip_address(obs["egress"])
+    except ValueError:
+        return False
+    if "ordinary_review" not in obs:
+        return obs["egress_ok"] and "claude_confirmation" not in obs
+    return bool(obs["ordinary_review"] == "verified" and obs.get("claude_egress")
+                and obs.get("claude_confirmation") == obs["claude_egress"])
 
 
 def fresh(at, now):
@@ -75,7 +97,7 @@ def verified(obs, now):
                 and obs.get("identity") and obs.get("tun_binding")
                 and obs.get("proxy_up") is True and obs.get("tun") and obs.get("tun") == obs.get("route")
                 and obs.get("claude_egress_ok") is True
-                and (obs.get("egress_checked") is False or obs.get("egress_ok") is True)
+                and ordinary_verified(obs)
                 and fresh(obs.get("checked_at"), now))
 
 
@@ -169,6 +191,12 @@ def flow_grant(state, guard, cfg, stamp, now):
     """Only a clean sampler tick may grant new flows. Heartbeats cannot renew it."""
     obs = guard["observations"]
     dual = obs.get("global_exit_gate") is True
+    reviewing = obs.get("ordinary_policy") == "confirm_claude"
+    if reviewing and (not dual or check_ordinary(cfg) or cfg["require_claudeguard"]
+                      or obs.get("egress_ok") is not config.ip_in_whitelist(obs.get("egress"), cfg["whitelist"])
+                      or (obs.get("flclash") or {}).get("mode") != "global"
+                      or obs.get("foreign_permits") != []):
+        return None
     if (dual and (not direct_on(state) or not cfg["require_global_mode"] or
                   obs.get("egress_checked") is not True or not domains.recovered(state.get("direct_check"), obs))):
         return None
@@ -177,7 +205,8 @@ def flow_grant(state, guard, cfg, stamp, now):
             or obs.get("policy_key") != config_key(cfg)
             or not config.ip_in_whitelist(obs.get("claude_egress"), cfg["whitelist"])
             or obs.get("egress_checked") is not (dual or check_ordinary(cfg))
-            or ((dual or check_ordinary(cfg)) and not config.ip_in_whitelist(obs.get("egress"), cfg["whitelist"]))
+            or ((check_ordinary(cfg) or (dual and not reviewing))
+                and not config.ip_in_whitelist(obs.get("egress"), cfg["whitelist"]))
             or obs.get("checked_at") != guard["last_verified"]
             or phase(state, guard, obs.get("integrity") or {}, now) != "protected"):
         return None

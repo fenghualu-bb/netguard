@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import claude, probes, util
-from .launch_gate import check, Refused
+from .launch_gate import check, Refused, ReviewPaused
 
 LOCAL = "127.0.0.1"
 LIMIT = 8192
@@ -102,12 +102,13 @@ def check_exit(gate):
 
 
 class Relay:
-    """Stop forwarding on revocation, including existing tunnels. Never resume a revoked session."""
+    """A review can keep the sandbox alive. Old tunnels never reopen."""
     def __init__(self, gate):
         self.gate = gate
         self.stop = threading.Event()
         self.slots = threading.BoundedSemaphore(16)
         self.client = None
+        self.authorized = None
         self.live_until = 0
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -120,9 +121,29 @@ class Relay:
             raise
 
     def renew(self):
-        self.gate.refresh()
+        generation = self.gate.generation
+        try:
+            self.gate.refresh()
+        except ReviewPaused as pause:
+            if self.client is None:
+                raise  # Never start a new CLI during a review.
+            self.gate.check_live(pause.observation)
+            self.gate.check_veto()
+        else:
+            # Only a full live refresh of the new grant can reopen forwarding.
+            self.authorized = generation
         if not self.live_until or self.live():
             self.live_until = time.monotonic() + LIVE_TTL
+
+    def supervise(self):
+        try:
+            self.gate.verify()
+        except ReviewPaused:
+            # The child is sandboxed to this relay. Keep it, without a forwarder.
+            return
+
+    def forwarding(self, generation):
+        return self.live() and self.authorized == generation == self.gate.generation
 
     def monitor(self):
         """Route and process probes may block. Never delay the main grant watchdog for them."""
@@ -153,29 +174,31 @@ class Relay:
             except OSError:
                 self.stop.set()
                 return
-            if not self.slots.acquire(False):
+            generation = self.gate.generation
+            if not self.forwarding(generation) or not self.slots.acquire(False):
                 conn.close()
                 continue
-            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+            threading.Thread(target=self.serve, args=(conn, generation), daemon=True).start()
 
-    def serve(self, conn):
+    def serve(self, conn, generation):
         try:
             with conn:
                 conn.settimeout(5)
                 confirm_peer(conn, self.client)
                 name = target(header(conn))
-                if not self.live():
+                self.gate.verify()
+                if not self.forwarding(generation):
                     return
                 with connect(self.gate, name) as upstream:
                     self.gate.verify()
-                    if not self.live():
+                    if not self.forwarding(generation):
                         return
                     conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    while self.live():
+                    while self.forwarding(generation):
                         ready, _, _ = select.select([conn, upstream], [], [], 0.2)
                         for src in ready:
                             chunk = src.recv(65536)
-                            if not chunk or not self.live():
+                            if not chunk or not self.forwarding(generation):
                                 return
                             (upstream if src is conn else conn).sendall(chunk)
         except (OSError, Refused):

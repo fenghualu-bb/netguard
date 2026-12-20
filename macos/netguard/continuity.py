@@ -54,7 +54,9 @@ def defer(state, guard, obs, findings, started, now):
     integrity = obs.get("integrity") or {}
     check = state.get("direct_check") or {}
     if (not missing(state, obs) or findings or check.get("moved")
-            or (obs.get("egress") and not obs.get("egress_ok"))
+            or (obs.get("egress") and not obs.get("egress_ok")
+                and not (obs.get("ordinary_policy") == "confirm_claude"
+                         and obs.get("ordinary_review") in ("pending", "verified")))
             or (obs.get("claude_egress") and not obs.get("claude_egress_ok"))
             or not baseline or baseline > now or guard["check_error"]
             or not policy.fresh(obs.get("checked_at"), now)

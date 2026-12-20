@@ -92,6 +92,14 @@ struct NGObs: Decodable {
     var claude_egress_why: String?
     /// The daemon reports the effective policy, including desktop continuity.
     var egress_checked: Bool?
+    var global_exit_gate: Bool?
+    var ordinary_policy: String?
+    var ordinary_review: String?
+    var ordinary_incomplete: Bool?
+    var claude_confirmation: String?
+    var continuity_pending: Bool?
+    var probe_inconclusive: Bool?
+    var foreign_permits: [String]?
     var core: NGCore?
     var tun: String?
     var route: String?
@@ -102,9 +110,21 @@ struct NGObs: Decodable {
     var proxy_up: Bool?
     var proxy_down_direct: Bool?
 
-    /// Whether the ordinary exit decides anything; false = shown for information only.
+    /// Older daemons vetoed a mismatch directly. Only an explicit new policy can request a Claude recheck.
     var ordinaryChecked: Bool { egress_checked != false }
-    var ordinaryRejected: Bool { egress_checked == true && egress?.isEmpty == false && egress_ok == false }
+    var ordinaryAddressValid: Bool {
+        guard let ip = egress, !ip.utf8.contains(0) else { return false }
+        var address = in6_addr()
+        return inet_pton(ip.contains(":") ? AF_INET6 : AF_INET, ip, &address) == 1
+    }
+    var reviewsClaude: Bool { ordinary_policy == "confirm_claude" && global_exit_gate == true && egress_checked == true }
+    var reviewingClaude: Bool { reviewsClaude && ordinary_review == "pending" }
+    var reviewPassed: Bool {
+        reviewsClaude && ordinary_review == "verified" && claude_egress_ok == true
+            && claude_egress?.isEmpty == false && claude_confirmation == claude_egress
+    }
+    var ordinaryRejected: Bool { !reviewsClaude && egress_checked == true && egress?.isEmpty == false && egress_ok == false }
+    var ordinaryVerdict: Bool? { ordinaryChecked && !reviewsClaude ? egress_ok : nil }
     var claudeRejected: Bool { claude_egress?.isEmpty == false && claude_egress_ok == false }
     var rejectedExit: String? {
         if ordinaryRejected { return claudeRejected ? "两个出口" : "普通出口" }
@@ -488,8 +508,19 @@ struct NGStatus: Decodable {
 
     var exitsVerified: Bool {
         guard let o = observations, let list = whitelist, o.egress_checked != nil,
+              o.continuity_pending != true, o.probe_inconclusive != true,
               let entry = o.claude_whitelist_entry, list.contains(entry),
               o.claude_egress?.isEmpty == false, o.claude_egress_ok == true else { return false }
+        if o.ordinary_policy != nil || o.ordinary_review != nil || o.claude_confirmation != nil {
+            guard o.reviewsClaude, desktopContinuity == true, direct == true, exit_check == "claude",
+                  requireGlobalMode == true, requireClaudeguard == false,
+                  o.foreign_permits?.isEmpty == true, o.ordinary_incomplete != true,
+                  o.ordinaryAddressValid, let matched = o.egress_ok else { return false }
+            if !matched || o.ordinary_review != nil || o.claude_confirmation != nil {
+                guard o.reviewPassed else { return false }
+            }
+            if !matched { return o.ordinary_whitelist_entry == nil }
+        }
         if !o.ordinaryChecked { return desktopContinuity != true }
         guard let ordinary = o.ordinary_whitelist_entry, list.contains(ordinary) else { return false }
         return o.egress?.isEmpty == false && o.egress_ok == true
@@ -526,9 +557,10 @@ struct NGStatus: Decodable {
 
     // Never show a previous match as the current IP while rechecking.
     var displayedExits: NGObs? {
-        guard timeoutReviewUntil != nil || continuityPending == true, let o = observations else { return observations }
+        guard let o = observations else { return nil }
+        guard timeoutReviewUntil != nil || continuityPending == true || o.reviewingClaude else { return o }
         if o.claude_egress != nil && o.claude_egress_ok == false { return o }
-        return o.ordinaryChecked && o.egress != nil && o.egress_ok == false ? o : nil
+        return o.ordinaryRejected ? o : nil
     }
 
     func checkingContinuity(at now: Double) -> Bool {
@@ -565,6 +597,7 @@ struct NGStatus: Decodable {
     var dnsBlock: Bool?
     var guardInfo: NGGuard?
     var observations: NGObs?
+    var exit_check: String?
     var whitelist: [String]?
     var requireClaudeguard: Bool?
     var requireGlobalMode: Bool?
@@ -584,7 +617,7 @@ struct NGStatus: Decodable {
     var continuityPending: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case status_version, flow_authorized
+        case status_version, flow_authorized, exit_check
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
         case timeoutRecovery = "timeout_recovery"
@@ -813,11 +846,13 @@ final class Model: ObservableObject {
 
     var reviewingTimeout: Bool { status?.reviewingTimeout(at: Date().timeIntervalSince1970) == true }
     var checkingContinuity: Bool { status?.checkingContinuity(at: Date().timeIntervalSince1970) == true }
+    var reviewingClaude: Bool { checkingContinuity && status?.observations?.reviewingClaude == true }
 
     var badge: String {
         guard overall != .stale else { return overall.word }
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
         if timeoutProgress != nil { return "隔离复核中" }
+        if reviewingClaude { return "出口复核中" }
         if checkingContinuity { return "出口未确认" }
         if reviewingTimeout { return "出口复核中" }
         if let cause = lockCause {
@@ -837,17 +872,23 @@ final class Model: ObservableObject {
 
     /// The control probe may return an allowed IP even while Claude remains isolated.
     var exitVerdict: (text: String, tone: Tone) {
+        if reviewingClaude { return ("Claude 复核中", .warn) }
         guard let s = status, overall != .stale, s.phase != "degraded", s.guardInfo?.check_error == nil,
               let o = s.displayedExits else { return ("等待核验", .neutral) }
         if let name = o.rejectedExit { return (name + "不在白名单", .bad) }
         guard o.claude_egress?.isEmpty == false, o.claude_egress_ok == true,
               s.desktopContinuity != true || s.exitsVerified else { return ("等待核验", .neutral) }
         if s.claudeBlock == true || s.guardInfo?.lockdown == true { return ("检测匹配 · 仍隔离", .neutral) }
-        return overall == .ok ? ("白名单匹配", .ok) : ("匹配 · 待完整核验", .neutral)
+        if overall == .ok { return (o.reviewPassed ? "两次核验一致" : "白名单匹配", .ok) }
+        return ("匹配 · 待完整核验", .neutral)
     }
 
     var resolution: String {
         guard let s = status, let g = s.guardInfo else { return "等待后台返回状态。" }
+        if reviewingClaude {
+            let session = sample.mainRunning == true ? "桌面会话仍可联网。" : ""
+            return "普通出口触发复核。\(session)暂不授权新启动，两次 Claude 出口核验一致且通过检查后自动恢复。"
+        }
         if checkingContinuity {
             let warning = sample.mainRunning == true ? "桌面版仍可联网，出口 IP 可能已变化。" : "出口 IP 可能已变化。"
             return warning + "启动入口暂停，独立 Claude Code 会被结束。"
@@ -867,14 +908,21 @@ final class Model: ObservableObject {
             if o.claude_egress == nil { return "普通出口不在白名单，已暂停检测 Claude 出口。请先恢复已授权的代理。" }
             return "普通出口不在白名单。请先恢复已授权的代理。"
         }
+        if s.observations?.claudeRejected == true {
+            return "请将 Claude 出口切回白名单内的 IP，再点击“核验并解锁”。"
+        }
+        if let o = s.observations, o.reviewsClaude, o.ordinary_review == "failed",
+           g.manual_required == true, g.reason_codes?.contains("egress_claude") == true {
+            return "Claude 仍在隔离。恢复已授权的代理后，点击“核验并解锁”重新检测 Claude 出口。"
+        }
         if s.directCheck?.anomaly == true || (s.direct == true && s.directCheck?.primaryVerified != true) {
             return "保持隔离，等待 Claude 主站地址核验通过。"
         }
-        if s.observations?.claude_egress_ok == false, s.observations?.claude_egress != nil {
-            return "请先恢复已加入白名单的代理出口。"
+        if s.observations?.reviewsClaude == true && !s.exitsVerified {
+            return "仍在隔离。请等普通出口有检测结果、Claude 出口复核通过后再解锁。"
         }
         if s.exitsVerified && g.last_findings?.isEmpty == true {
-            let name = s.desktopContinuity == true ? "普通和 Claude 两个出口" : "Claude 出口"
+            let name = s.desktopContinuity == true && s.observations?.reviewsClaude != true ? "普通和 Claude 两个出口" : "Claude 出口"
             return "最近检测的\(name)已匹配。仍在隔离，点击“核验并解锁”完成全部检查。"
         }
         return "保持隔离，等异常消失后点击“核验并解锁”。"
@@ -940,6 +988,9 @@ final class Model: ObservableObject {
         if status?.phase == "degraded" { return "保护未完整核验" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
+        if reviewingClaude {
+            return sample.mainRunning == true ? "复核 Claude 出口 · 保留桌面会话" : "复核 Claude 出口 · 暂停启动"
+        }
         if checkingContinuity {
             return sample.mainRunning == true ? "保留桌面会话 · 持续复测中" : "暂停启动 Claude · 持续复测中"
         }
@@ -949,6 +1000,12 @@ final class Model: ObservableObject {
         if let step = timeoutProgress { return "出口超时 · 自动复核 \(step)/2" }
         if status?.desktopContinuity == true, let name = status?.displayedExits?.rejectedExit {
             return name + "不在白名单"
+        }
+        if let s = status, s.phase == "isolated", s.guardInfo?.lockdown == true,
+           s.guardInfo?.manual_required == true, s.observations?.reviewsClaude == true,
+           s.rulesVerified, s.proxyVerified, s.exitsVerified, s.directCheck?.primaryVerified == true,
+           s.guardInfo?.last_findings?.isEmpty == true {
+            return "Claude 出口已匹配 · 仍需核验解锁"
         }
         if let cause = lockCause { return cause.title }
         if overall == .warn {
@@ -960,7 +1017,9 @@ final class Model: ObservableObject {
             if status?.directPending == true { return "部分主站地址待核验" }
         }
         switch overall {
-        case .ok: return status?.desktopContinuity == true ? "两个出口均已确认 · 桌面会话优先" : "Claude 出口已确认"
+        case .ok:
+            if status?.observations?.reviewPassed == true { return "Claude 出口复核通过 · 桌面会话优先" }
+            return status?.desktopContinuity == true ? "两个出口均已确认 · 桌面会话优先" : "Claude 出口已确认"
         case .warn: return "保护需要关注"
         case .bad: return "断网保护规则不完整"
         case .off: return "断网保护未开启"
@@ -1244,7 +1303,7 @@ func claudeGuardStatus(_ s: NGStatus?) -> (text: String, tone: Tone) {
 
 func exitIssues(_ o: NGObs?) -> [String] {
     var checks = [("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why)]
-    if o?.ordinaryChecked != false {
+    if o?.ordinaryChecked != false && o?.reviewsClaude != true {
         checks.insert(("普通流量", o?.egress, o?.egress_ok, o?.egress_why), at: 0)
     }
     return checks.compactMap { name, ip, ok, reason in
@@ -1809,7 +1868,7 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let retrying = s?.checkingContinuity(at: now) == true
     let exits = s?.displayedExits
     let exitOK = overall != .stale && s?.phase != "degraded" && exits != nil && s?.exitsVerified == true
-    let claudeOnly = o?.ordinaryChecked == false
+    let claudeOnly = o?.ordinaryChecked == false || o?.reviewsClaude == true
     let showClaude = claudeOnly || (exits?.claudeRejected == true && exits?.ordinaryRejected != true)
     let shownExit = showClaude ? exits?.claude_egress : exits?.egress
     let shownWhy = showClaude ? exits?.claude_egress_why : exits?.egress_why
@@ -1839,7 +1898,13 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     } else {
         claude = ("待确认", .warn)
     }
-    let exitDetail = retrying ? "持续复测中" : (reviewing ? "复核中" : (shownExit ?? shownWhy ?? "未取得"))
+    let reviewingClaude = retrying && o?.reviewingClaude == true
+    let exitDetail = reviewing || reviewingClaude ? "复核中" : (retrying ? "持续复测中" : (shownExit ?? shownWhy ?? "未取得"))
+    let exitTone: Tone
+    if proxyOff || overall == .stale { exitTone = .neutral }
+    else if exits?.rejectedExit != nil { exitTone = .bad }
+    else if exitMissing || !proxyOK || !exitOK { exitTone = .warn }
+    else { exitTone = overall == .ok ? .ok : .neutral }
     return [
         ChainNode(symbol: "laptopcomputer", title: "本机", detail: "所有流量", tone: .ok),
         ChainNode(symbol: "point.3.connected.trianglepath.dotted", title: proxyName,
@@ -1849,9 +1914,7 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
                   detail: rulesOK ? "\(plain(s?.integrity?.rule_count)) 条规则完整" : (s?.wantedKillswitch == true ? "规则不完整" : "未开启"),
                   tone: rulesOK ? .ok : (s?.wantedKillswitch == true ? .bad : .warn)),
         ChainNode(symbol: "globe", title: exits?.rejectedExit ?? (claudeOnly ? "Claude 出口" : "出口 IP"),
-                  detail: proxyOff ? "暂停检测" : exitDetail,
-                  tone: proxyOff ? .neutral : (exits?.rejectedExit != nil ? .bad :
-                      (exitMissing || !proxyOK ? .warn : (exitOK ? .ok : .bad)))),
+                  detail: proxyOff ? "暂停检测" : exitDetail, tone: exitTone),
     ] + (s?.requireClaudeguard == false ? [] : [
         ChainNode(symbol: "checkmark.seal", title: "ClaudeGuard",
                   detail: cgStatus.text, tone: cgStatus.tone),
@@ -2394,7 +2457,12 @@ struct OverviewView: View {
                         }
                         Line(label: "Claude 隔离", value: isolated ? (rulesOK ? "隔离规则已核验" : "已请求隔离，规则待核验") : "未隔离")
                         if s?.desktopContinuity == true {
-                            Line(label: "桌面会话优先", value: "代理断开，或普通出口、Claude 出口任一不在白名单时隔离 Claude。路径稳定但检查超时时，只保留已开的桌面会话，暂停启动并结束独立 Claude Code。")
+                            if o?.reviewsClaude == true {
+                                Line(label: "桌面会话优先", value: "普通出口变化时，复核 Claude 出口。两次结果一致且在白名单内才恢复授权。Claude 出口不在白名单、代理或 TUN 断开时立即隔离。")
+                                Line(label: "普通出口", value: o?.egress ?? "待核验")
+                            } else {
+                                Line(label: "桌面会话优先", value: "路径稳定但检查超时时，只保留已开的桌面会话，暂停启动并结束独立 Claude Code。")
+                            }
                             Line(label: "保护范围", value: "防火墙拦截已知地址，后台结束识别到的进程。出口变化到检测生效之间仍可能有流量。")
                         }
                         Line(label: "真实 IP 模式", value: s?.realip == true ? "已启用" : "未启用")
@@ -2491,7 +2559,7 @@ struct RealIpWizard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             WizardStep(number: 3, title: "核对出口并退出", done: false) {
-                Line(label: "普通出口", value: o?.egress ?? "未取得", ok: o?.ordinaryChecked == false ? nil : o?.egress_ok)
+                Line(label: "普通出口", value: o?.egress ?? "未取得", ok: o?.ordinaryVerdict)
                 Line(label: "claude.ai", value: o?.claude_egress ?? "未取得", ok: o?.claude_egress_ok)
                 HStack {
                     Spacer()
@@ -3286,7 +3354,7 @@ struct MenuHeader: View {
         } else {
             VStack(spacing: 4) {
                 if o?.ordinaryChecked != false {
-                    exitLine("普通流量", o?.egress, o?.egress_ok, o?.egress_why)
+                    exitLine("普通流量", o?.egress, o?.ordinaryVerdict, o?.egress_why)
                 }
                 exitLine("claude.ai", o?.claude_egress, o?.claude_egress_ok, o?.claude_egress_why)
             }
@@ -3314,7 +3382,7 @@ struct MenuHeader: View {
     }
 
     private func exitLine(_ title: String, _ ip: String?, _ ok: Bool?, _ why: String?) -> some View {
-        let t: Tone = ip == nil ? .warn : tone(ok)
+        let t: Tone = ip == nil ? .warn : (ok == true && model.overall != .ok ? .neutral : tone(ok))
         return HStack(spacing: 6) {
             Text(title).font(.caption).foregroundStyle(quietText)
             Spacer(minLength: 6)

@@ -305,7 +305,7 @@ struct StatusTests {
         try expect(.ok, mode)
         precondition(!model.checkingContinuity && model.canLaunchClaude && model.exitVerdict.tone == .ok)
 
-        // A known off-list ordinary exit vetoes an otherwise intact proxy.
+        // Legacy dual enforcement still treats an off-list ordinary exit as a veto.
         // No Claude request is needed and a missing Claude IP is not a mismatch.
         let denied = missing.merging(["egress": "192.0.2.25", "egress_ok": false,
                                       "ordinary_whitelist_entry": NSNull(), "claude_egress_why": "已暂停"]) { _, v in v }
@@ -330,6 +330,86 @@ struct StatusTests {
         })
         try expect(.bad, blocked.merging(["observations": both]) { _, v in v }, guardChanges: deniedLock)
         precondition(model.exitVerdict.tone == .neutral && model.resolution.contains("两个出口已匹配"))
+
+        // Rotating ordinary exits require explicit, matching Claude samples. Neither a
+        // previous authorized IP nor a pending first sample should appear as a grant.
+        let reviewMode: [String: Any] = ["desktop_continuity": true, "continuity_pending": false,
+                                        "direct": true, "direct_check": complete,
+                                        "exit_check": "claude", "require_global_mode": true]
+        let newPolicy: [String: Any] = ["ordinary_policy": "confirm_claude", "global_exit_gate": true,
+                                       "foreign_permits": [String]()]
+        let stable = both.merging(newPolicy) { _, v in v }
+        let rotated = stable.merging(["egress": "192.0.2.25", "egress_ok": false,
+                                      "ordinary_whitelist_entry": NSNull()]) { _, v in v }
+        let matched = rotated.merging(["ordinary_review": "verified", "claude_confirmation": "203.0.113.8"]) { _, v in v }
+        let awaiting = rotated.merging(["ordinary_review": "pending", "continuity_pending": true]) { _, v in v }
+        let rechecking = reviewMode.merging(["phase": "unverified", "flow_authorized": false,
+                                            "continuity_pending": true, "claude": desktop,
+                                            "observations": awaiting]) { _, v in v }
+        try expect(.warn, rechecking, guardChanges: noProof)
+        precondition(model.reviewingClaude && model.badge == "出口复核中" && model.lockCause == nil)
+        precondition(model.headline.contains("普通出口") && model.summaryTitle.contains("保留桌面会话"))
+        precondition(model.status?.displayedExits == nil && model.exitVerdict.tone == .warn)
+        precondition(OverviewView(model: model).attentionItems(model.status).isEmpty)
+        precondition(chainNodes(model.status, overall: model.overall).contains {
+            $0.title == "Claude 出口" && $0.detail == "复核中" && $0.tone == .warn
+        })
+        try expect(.warn, rechecking.merging(["observations": matched, "direct_check": dnsPending]) { _, v in v },
+                   guardChanges: noProof)
+        precondition(model.checkingContinuity && !model.reviewingClaude && model.status?.displayedExits == nil)
+        try expect(.ok, reviewMode.merging(["observations": stable]) { _, v in v })
+        let changedInList = stable.merging(["ordinary_review": "pending"]) { _, v in v }
+        try expect(.warn, reviewMode.merging(["observations": changedInList]) { _, v in v })
+        precondition(model.status?.displayedExits == nil && model.exitVerdict.tone != .ok)
+        try expect(.ok, reviewMode.merging(["observations": matched]) { _, v in v })
+        precondition(model.status?.displayedExits?.featuredExit == "203.0.113.8")
+        precondition(model.exitVerdict.tone == .ok && model.summaryTitle.contains("Claude 出口复核通过"))
+        precondition(model.status?.observations?.ordinaryVerdict == nil && model.headline.contains("当前检查通过"))
+        precondition(OverviewView(model: model).attentionItems(model.status).isEmpty)
+        precondition(chainNodes(model.status, overall: model.overall).contains {
+            $0.title == "Claude 出口" && $0.detail == "203.0.113.8" && $0.tone == .ok
+        })
+        let incomplete: [[String: Any]] = [
+            ["ordinary_review": NSNull()], ["ordinary_review": "failed"], ["ordinary_review": "pending"],
+            ["ordinary_policy": NSNull()], ["global_exit_gate": false], ["egress_checked": false],
+            ["egress": NSNull()], ["egress_ok": NSNull()], ["ordinary_whitelist_entry": "2001:db8::1"],
+            ["egress": "invalid"], ["ordinary_incomplete": true], ["foreign_permits": ["unknown"]],
+            ["claude_confirmation": NSNull()], ["claude_confirmation": "203.0.113.9"],
+            ["continuity_pending": true], ["probe_inconclusive": true], ["claude_whitelist_entry": NSNull()]
+        ]
+        for change in incomplete {
+            let invalid = matched.merging(change) { _, v in v }
+            try expect(.warn, reviewMode.merging(["observations": invalid]) { _, v in v })
+            precondition(model.exitVerdict.tone != .ok)
+        }
+        let strict = reviewMode.merging(["exit_check": "both", "observations": matched]) { _, v in v }
+        try expect(.warn, strict)
+        let unchanged = reviewMode.merging(["observations": rotated]) { _, v in v }
+        try expect(.warn, unchanged)
+        let newLock = reviewMode.merging(["observations": matched, "phase": "isolated", "claude_block": true,
+                                          "flow_authorized": false]) { _, v in v }
+        try expect(.bad, newLock, guardChanges: deniedLock)
+        precondition(model.exitVerdict.tone == .neutral && model.resolution.contains("核验并解锁"))
+        precondition(!model.resolution.contains("两个出口") && model.summaryTitle.contains("仍需核验解锁"))
+        let claudeMismatch = rotated.merging(["claude_egress": "192.0.2.73", "claude_egress_ok": false,
+                                              "ordinary_review": "failed", "claude_whitelist_entry": NSNull()]) { _, v in v }
+        try expect(.bad, newLock.merging(["observations": claudeMismatch]) { _, v in v },
+                   guardChanges: ["lockdown": true, "reason_codes": ["egress_claude"]])
+        precondition(model.summaryTitle == "Claude 出口不在白名单" && model.exitVerdict.tone == .bad)
+        precondition(model.status?.displayedExits?.featuredExit == "192.0.2.73")
+        precondition(model.resolution.contains("Claude 出口") && !model.resolution.contains("普通出口"))
+        let deferred = claudeMismatch.merging(["claude_egress": NSNull()]) { _, v in v }
+        try expect(.bad, newLock.merging(["observations": deferred]) { _, v in v },
+                   guardChanges: ["lockdown": true, "manual_required": true, "reason_codes": ["egress_claude"]])
+        precondition(model.resolution.contains("核验并解锁") && model.resolution.contains("重新检测 Claude"))
+        let down = newPolicy.merging(["egress_checked": true, "proxy_down_direct": true, "proxy_up": false]) { _, v in v }
+        try expect(.warn, newLock.merging(["observations": down]) { _, v in v },
+                   guardChanges: ["lockdown": true, "reason_codes": ["proxy_down", "tun"]])
+        precondition(model.lockCause == .proxy && model.proxyOffIsolation && model.headline.contains("Claude 已隔离"))
+        precondition(!model.reviewingClaude && !model.checkingContinuity && model.exitVerdict.tone != .ok)
+        let missingTun = awaiting.merging(["tun": NSNull(), "route": "en0"]) { _, v in v }
+        try expect(.warn, rechecking.merging(["observations": missingTun]) { _, v in v }, guardChanges: noProof)
+        precondition(!model.reviewingClaude && !model.summaryTitle.contains("保留"))
 
         var automatic = isolated
         automatic["flow_authorized"] = false

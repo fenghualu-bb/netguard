@@ -137,6 +137,16 @@ enum FilterTests {
         check(vetoWritten)
         try FileManager.default.removeItem(at: veto)
         check(permits())
+        for name in ["pending-1", "pending-2", "review-state"] {
+            try Data(contentsOf: dir.appendingPathComponent(name)).write(to: state)
+            check(!permits(1)) // Even the new grant cannot use a stale green status.
+        }
+        try Data(contentsOf: dir.appendingPathComponent("review-status")).write(to: status)
+        check(permits(1))
+        check(!permits(31))
+        try good.write(to: state)
+        check(!permits(1))
+        try green.write(to: status)
         try Data(contentsOf: dir.appendingPathComponent("locked")).write(to: state)
         check(!permits())
         func patch(_ parent: String?, _ key: String, _ value: Any) throws {
@@ -163,6 +173,85 @@ enum FilterTests {
         try patch("guard", "last_findings", ["bad"])
         try patch("guard", "check_error", "error")
         try patch("guard", "last_verified", time - 1)
+
+        // Pair both files with the same fake clock. A green heartbeat alone must
+        // not let an unresolved ordinary exit through the old strict policy.
+        let baseline = try JSONSerialization.jsonObject(with: green) as! [String: Any]
+        func review(_ changes: [String: Any] = [:], published: [String: Any] = [:],
+                    fields: [String: Any] = [:], allowed: Bool = false, line: Int = #line) throws {
+            var row = snapshot
+            var guardInfo = row["guard"] as! [String: Any]
+            var obs = guardInfo["observations"] as! [String: Any]
+            let evidence: [String: Any] = [
+                "global_exit_gate": true, "egress_checked": true, "egress_ok": false,
+                "ordinary_policy": "confirm_claude", "ordinary_review": "verified",
+                "claude_confirmation": obs["claude_egress"]!
+            ]
+            obs.merge(evidence) { _, new in new }
+            obs.merge(changes) { _, new in new }
+            guardInfo["observations"] = obs
+            row["guard"] = guardInfo
+            var view = baseline
+            view["desktop_continuity"] = true
+            var result = view["observations"] as! [String: Any]
+            result.merge(obs) { _, new in new }
+            result.merge(published) { _, new in new }
+            view["observations"] = result
+            view.merge(fields) { _, new in new }
+            try JSONSerialization.data(withJSONObject: row).write(to: state)
+            try JSONSerialization.data(withJSONObject: view).write(to: status)
+            check(permits() == allowed, line: line)
+        }
+        try review(allowed: true)
+        try review(["ordinary_policy": NSNull(), "ordinary_review": NSNull(), "claude_confirmation": NSNull()])
+        try review(["ordinary_policy": "unknown"])
+        try review(["global_exit_gate": false])
+        try review(["egress_checked": false])
+        try review(["egress": NSNull()])
+        try review(["egress": "not-an-address"])
+        try review(["ordinary_review": "pending"])
+        try review(["ordinary_review": "failed"])
+        try review(["ordinary_review": NSNull(), "claude_confirmation": NSNull()])
+        try review(["claude_confirmation": NSNull()])
+        try review(["claude_confirmation": "192.0.2.71"])
+        try review(["claude_egress": "192.0.2.71", "claude_confirmation": "192.0.2.71"])
+        try review(["claude_egress_ok": false])
+        try review(["continuity_pending": true])
+        try review(["probe_inconclusive": true])
+        try review(["ordinary_incomplete": true])
+        try review(["ordinary_review_active": true])
+        try review(["flclash": ["mode": "rule"]])
+        try review(["foreign_permits": [["other", "unexpected"]]])
+        try review(published: ["checked_at": time - 1])
+        try review(published: ["proxy_up": false])
+        try review(published: ["claude_egress": "192.0.2.71"])
+        try review(published: ["claude_whitelist_entry": NSNull()])
+        try review(fields: ["whitelist": []])
+        try review(fields: ["desktop_continuity": false])
+        try review(fields: ["direct": false])
+        try review(fields: ["flow_authorized": false])
+        try review(fields: ["exit_check": "both"])
+        for (ip, cidr, allowed) in [
+            ("203.0.113.127", "203.0.113.0/25", true),
+            ("203.0.113.128", "203.0.113.0/25", false),
+            ("2001:db8::1", "2001:db8::/64", true),
+            ("2001:db8::1", "2001:db8:0:0::1", true),
+            ("2001:db8::1", "2001:db8::/129", false),
+            ("2001:db8::1", "203.0.113.0/24", false),
+            ("203.0.113.10\0invalid", "203.0.113.10", false)
+        ] {
+            try review(["claude_egress": ip, "claude_confirmation": ip],
+                       published: ["claude_whitelist_entry": cidr], fields: ["whitelist": [cidr]],
+                       allowed: allowed)
+        }
+        let stable: [String: Any] = [
+            "egress": "203.0.113.10", "egress_ok": true,
+            "ordinary_review": NSNull(), "claude_confirmation": NSNull()
+        ]
+        let entry = ["ordinary_whitelist_entry": "203.0.113.10"]
+        try review(stable, published: entry, allowed: true)
+        try review(stable.merging(["ordinary_review": "pending"]) { _, new in new }, published: entry)
+        try review(stable.merging(["ordinary_review": "failed"]) { _, new in new }, published: entry)
         try good.write(to: state)
         var stale = try JSONSerialization.jsonObject(with: green) as! [String: Any]
         stale["phase"] = "degraded"

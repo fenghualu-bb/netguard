@@ -37,12 +37,79 @@ struct FlowSnapshot: Decodable {
         let check_error: String?
     }
     struct Observation: Decodable {
+        struct Proxy: Decodable {
+            let mode: String?
+        }
         let proxy_up, claude_egress_ok, egress_checked, egress_ok: Bool
         let tun, route: String
         let checked_at: Double
+        let global_exit_gate, continuity_pending, probe_inconclusive, ordinary_incomplete, ordinary_review_active: Bool?
+        let flclash: Proxy?
+        let foreign_permits: [[String]]?
+        let ordinary_policy, ordinary_review: String?
+        let egress, claude_egress, claude_confirmation: String?
+        let ordinary_whitelist_entry, claude_whitelist_entry: String?
+
+        // Check only the specific whitelist entry selected by the daemon. Never
+        // accept a stale entry left over from a different exit in either file.
+        private func matches(_ ip: String, _ entry: String) -> Bool {
+            let family = ip.contains(":") ? AF_INET6 : AF_INET
+            let size = family == AF_INET6 ? 16 : 4
+            let parts = entry.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 1 || parts.count == 2, !ip.utf8.contains(0), !entry.utf8.contains(0),
+                  let bits = parts.count == 1 ? size * 8 : Int(parts[1]), (0...size * 8).contains(bits)
+            else { return false }
+            var host = [UInt8](repeating: 0, count: size)
+            var network = host
+            guard inet_pton(family, ip, &host) == 1, inet_pton(family, String(parts[0]), &network) == 1
+            else { return false }
+            let bytes = bits / 8, tail = bits % 8
+            guard host.prefix(bytes) == network.prefix(bytes) else { return false }
+            return tail == 0 || (host[bytes] ^ network[bytes]) >> (8 - tail) == 0
+        }
+
+        func permitsExit(_ status: Status) -> Bool {
+            guard claude_egress_ok, continuity_pending != true, probe_inconclusive != true,
+                  ordinary_incomplete != true, ordinary_review_active != true else { return false }
+            if ordinary_policy == nil {
+                // Legacy strict grants still require the ordinary exit whenever checked.
+                return ordinary_review == nil && claude_confirmation == nil
+                    && status.observations?.ordinary_policy == nil
+                    && status.observations?.ordinary_review == nil
+                    && status.observations?.claude_confirmation == nil
+                    && (status.desktop_continuity != true || global_exit_gate == true)
+                    && (global_exit_gate != true || egress_checked) && (!egress_checked || egress_ok)
+            }
+            // Only accept the daemon's CIDR/IPv6 whitelist projection for this exact sample.
+            guard ordinary_policy == "confirm_claude", global_exit_gate == true, egress_checked,
+                  flclash?.mode == "global", foreign_permits?.isEmpty == true,
+                  status.direct == true, status.desktop_continuity == true, status.exit_check == "claude",
+                  status.require_global_mode == true, status.require_claudeguard == false,
+                  status.flow_authorized == true, let published = status.observations,
+                  published.checked_at == checked_at, published.tun == tun, published.route == route, published.proxy_up,
+                  published.continuity_pending != true, published.probe_inconclusive != true,
+                  published.ordinary_incomplete != true, published.ordinary_review_active != true,
+                  published.flclash?.mode == "global",
+                  published.foreign_permits?.isEmpty == true,
+                  published.ordinary_policy == ordinary_policy, published.ordinary_review == ordinary_review,
+                  published.global_exit_gate == true, published.egress_checked, published.egress_ok == egress_ok,
+                  let ordinary = egress, !ordinary.isEmpty, published.egress == ordinary,
+                  let ip = claude_egress, !ip.isEmpty, published.claude_egress == ip, published.claude_egress_ok,
+                  let list = status.whitelist, let entry = published.claude_whitelist_entry,
+                  list.contains(entry), matches(ip, entry),
+                  published.claude_confirmation == claude_confirmation else { return false }
+            if egress_ok {
+                guard let ordinaryEntry = published.ordinary_whitelist_entry,
+                      list.contains(ordinaryEntry), matches(ordinary, ordinaryEntry)
+                else { return false }
+            } else if published.ordinary_whitelist_entry != nil || !matches(ordinary, ordinary) { return false }
+            if ordinary_review == nil { return egress_ok && claude_confirmation == nil }
+            return ordinary_review == "verified" && claude_confirmation == ip
+        }
     }
     let flow_grant: Grant?
     let killswitch, claude_block: Bool
+    let direct: Bool?
     let `guard`: Guard
     // Non-null pending transactions are objects and fail decoding.
     let pending: NeverPending?
@@ -55,6 +122,10 @@ struct FlowSnapshot: Decodable {
         let phase: String
         let updated_at: Double
         let killswitch_complete, wanted_killswitch, claude_block: Bool
+        let flow_authorized, direct, desktop_continuity, require_global_mode, require_claudeguard: Bool?
+        let exit_check: String?
+        let observations: Observation?
+        let whitelist: [String]?
     }
 
     func permits(_ status: Status, config: String, now: Double, uptime: Double,
@@ -66,7 +137,7 @@ struct FlowSnapshot: Decodable {
               !g.manual_required, g.check_error == nil, g.last_findings.isEmpty,
               status.status_version == 2, status.phase == "protected",
               status.killswitch_complete, status.wanted_killswitch, !status.claude_block,
-              obs.proxy_up, obs.claude_egress_ok, !obs.egress_checked || obs.egress_ok,
+              obs.proxy_up, obs.permitsExit(status), obs.ordinary_policy == nil || direct == true,
               obs.checked_at == proof.verified, g.last_verified == proof.verified,
               proof.verified <= g.last_check, obs.tun == obs.route,
               obs.tun.range(of: #"^utun[0-9]+$"#, options: .regularExpression) != nil

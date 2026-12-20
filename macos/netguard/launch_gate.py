@@ -18,6 +18,13 @@ class Rechecking(Refused):
     """Still denied. Only an explicit desktop start can wait for a new grant."""
 
 
+class ReviewPaused(Refused):
+    """Only a running sandboxed CLI may wait. No socket may use this decision."""
+    def __init__(self, obs):
+        super().__init__("普通出口变化，暂停转发并复核 Claude 出口。")
+        self.observation = obs
+
+
 def check(ok, reason):
     if not ok:
         raise Refused(reason)
@@ -67,6 +74,9 @@ class Gate:
         self.binding = None
         self.port = None
         self.last_verified = 0
+        self.review = None
+        self.generation = 0
+        self.triggers = None
         directory = root.lstat()
         check(stat.S_ISDIR(directory.st_mode) and directory.st_uid == owner and
               not directory.st_mode & 0o022, "NetGuard 目录不可信。")
@@ -94,6 +104,74 @@ class Gate:
         # A broken symlink or unreadable marker is still a veto.
         raise Refused("出口保护已阻止 Claude 联网，等待后台重新核验。")
 
+    def _review_transition(self, snapshot, status, now):
+        """Keep a single CLI alive through the two atomic state/status handoffs.
+
+        Only the state file can begin a pause or supply the new grant. A lagging
+        status can delay forwarding, never extend a pause or authorize traffic.
+        """
+        displayed = (status or {}).get("observations") or {}
+        waiting = ((snapshot.get("guard") or {}).get("observations") or {}).get("ordinary_review_active") is True
+        stale_view = displayed.get("ordinary_review_active") is True
+        if not (waiting or stale_view or self.review):
+            return
+        check(status and "guard" in snapshot and (waiting or snapshot.get("flow_grant")), "复核未通过。")
+        current, guard = state.decode(dict(snapshot))
+        obs = guard["observations"]
+        at = obs.get("checked_at")
+        info = (self.root / "config.json").lstat()
+        check(status.get("status_version") == 2 and status.get("pending") is None
+              and status.get("killswitch_complete") and not status.get("claude_block")
+              and policy.fresh(status.get("updated_at"), now)
+              and status["guard"]["triggers"] == guard["triggers"] == self.triggers
+              and status["guard"]["enabled"] and not status["guard"].get("manual_required")
+              and not status["guard"].get("bad_streak") and not status["guard"].get("last_findings")
+              and not status["guard"].get("check_error") and not status["guard"].get("lockdown")
+              and stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022 and info.st_uid == self.owner
+              and stamp(info) == self.stamp and obs.get("policy_key") == policy.config_key(self.cfg)
+              and current["killswitch"] and current["direct"] and not current["claude_block"]
+              and snapshot["pending"] is None and "timeout_review_until" not in current
+              and guard["enabled"] and not guard["lockdown"] and not guard["manual_required"]
+              and not guard["last_findings"] and not guard["check_error"] and not guard["strikes"]
+              and not guard["bad_streak"] and not guard.get("session_restricted")
+              and obs.get("ordinary_policy") == "confirm_claude" and obs.get("global_exit_gate") is True
+              and obs.get("egress_checked") is True and obs.get("egress")
+              and obs.get("proxy_up") and obs["flclash"]["mode"] == "global" and obs["route"] == obs["tun"]
+              and obs["integrity"]["complete"] and obs["integrity"]["token_live"]
+              and (obs["identity"], obs["tun"], obs["tun_binding"]) == self.binding[:2] + self.binding[3:]
+              and direct.recovered(current["direct_check"], obs)
+              and policy.fresh(self.last_verified, now) and policy.fresh(at, now)
+              and self.last_verified <= at <= now < at + 10,
+              "复核期间原授权、代理路径或防护已失效。")
+        if stale_view:
+            check(status["phase"] == "unverified" and not status["flow_authorized"]
+                  and displayed.get("ordinary_review") == "pending" and displayed.get("checked_at") == at,
+                  "复核状态不一致。")
+        else:
+            check(status["phase"] == "protected", "复核未完成。")
+        if waiting:
+            check(snapshot["flow_grant"] is None and guard["last_verified"] == 0
+                  and self.last_verified <= guard["watchdog_verified"] <= guard["last_check"] <= now
+                  and obs.get("continuity_pending") is True and obs.get("ordinary_review") == "pending",
+                  "原会话已失效。")
+        else:
+            grant = snapshot.get("flow_grant")
+            check(grant and grant == policy.flow_grant(current, guard, self.cfg, self.stamp, now)
+                  and obs.get("ordinary_review") == "verified"
+                  and obs.get("claude_confirmation") == obs.get("claude_egress") == self.binding[2],
+                  "复核未通过或原出口已变化。")
+        if not self.review:
+            self.generation += 1  # No previously opened connection may resume.
+            self.review = (at, obs["egress"], time.monotonic() + (at + 10 - now))
+        check(self.review[:2] == (at, obs["egress"]) and time.monotonic() < self.review[2],
+              "出口复核已过期。")
+        self.check_veto()
+        if waiting or stale_view:
+            raise ReviewPaused(obs)
+        check(all(displayed.get(k) == obs[k] for k in ("checked_at", "ordinary_review", "egress",
+                  "claude_confirmation", "claude_egress", "identity", "tun", "tun_binding")),
+              "等待同一轮复核结果。")
+
     def _verify(self):
         """Read status before state. A newer restrictive commit wins over a green display."""
         self.check_veto()
@@ -101,6 +179,8 @@ class Gate:
         snapshot, _ = read(self.root, "state.json", self.owner)
         now = self.clock()
         status = policy.status_view(status, now)
+        if self.code and self.binding:
+            self._review_transition(snapshot, status, now)
         check(status and status.get("status_version") == 2 and status.get("phase") == "protected"
               and status.get("pending") is None and status.get("claude_block") is False,
               "保护未就绪或检查已过期。请查看 NetGuard 概览，等待核验通过。")
@@ -146,10 +226,16 @@ class Gate:
         self.check_veto()
         self.binding = binding
         self.last_verified = verified
+        self.triggers = guard["triggers"]
+        self.review = None
         return obs
 
     def refresh(self):
         obs = self.verify()
+        self.check_live(obs)
+        self.verify()
+
+    def check_live(self, obs):
         p = self.probe
         cores = p.find_core()
         claim = obs["core"]
@@ -167,4 +253,3 @@ class Gate:
         port = port_for(p, profile)
         check(self.port in (None, port), "代理端口已变化，请重新启动。")
         self.port = port
-        self.verify()

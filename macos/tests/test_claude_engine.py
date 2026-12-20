@@ -326,9 +326,11 @@ class RealProcessTests(unittest.TestCase):
         # The kernel reports resolved paths (/var -> /private/var).
         self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.app = os.path.join(self.tmp, "Claude.app")
+        # Use an explicit test root. An installed guard must not mistake this
+        # short-lived process fixture for a real app launched during isolation.
+        self.app = os.path.join(self.tmp, "NetGuardFixture.app")
         os.makedirs(os.path.join(self.app, "Contents", "MacOS"))
-        self.main_path = os.path.join(self.app, "Contents", "MacOS", "Claude")
+        self.main_path = os.path.join(self.app, "Contents", "MacOS", "NetGuardFixture")
         # macOS kills copies of its own platform binaries, so build a tiny stand-in that, like
         # Claude, starts child processes (two `sleep`s) and keeps running.
         source = os.path.join(self.tmp, "mock.c")

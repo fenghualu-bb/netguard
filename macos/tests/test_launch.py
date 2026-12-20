@@ -8,8 +8,8 @@ import unittest
 from unittest import mock
 
 from test_direct_mode import enabled
-from netguard import cli, config, launcher, paths, policy, state, tunnel, util
-from netguard.launch_gate import Gate, Rechecking, Refused, port_for, started
+from netguard import cli, config, continuity, launcher, paths, policy, quick, state, tunnel, util
+from netguard.launch_gate import Gate, Rechecking, Refused, ReviewPaused, port_for, started
 from netguard.probes import Probes
 
 
@@ -118,6 +118,126 @@ class LaunchGate(unittest.TestCase):
         with self.assertRaises(Refused) as exc:
             self.make(False)
         self.assertNotIsInstance(exc.exception, Rechecking)
+
+    def reviewed_relay(self):
+        marker = mock.patch.object(continuity, "enabled", return_value=True)
+        marker.start()
+        self.addCleanup(marker.stop)
+        self.p.quick_trace = mock.Mock(return_value=quick.Sample(ip=self.p.claude_ip))
+        self.now.advance(2)
+        self.s.tick()
+        self.s.write_status()
+        with mock.patch.object(tunnel.socket, "socket"):
+            relay = tunnel.Relay(self.gate)
+            self.addCleanup(relay.close)
+            relay.renew()
+            relay.client = 12345
+        self.now.advance(3)
+        self.p.egress_ip = "192.0.2.2"
+        return relay
+
+    def test_cli_waits_without_relay_for_new_matching_grant(self):
+        relay = self.reviewed_relay()
+        original = self.gate.generation
+        green = Path(paths.STATUS).read_bytes()
+
+        def observed(*args, **kwargs):
+            # The committed denial leads its pending status by a short interval.
+            pending = Path(paths.STATUS).read_bytes()
+            Path(paths.STATUS).write_bytes(green)
+            relay.supervise()
+            Path(paths.STATUS).write_bytes(pending)
+            with self.assertRaises(ReviewPaused):
+                self.gate.verify()
+            with self.assertRaises(Refused):
+                self.make()
+            with self.assertRaises(Refused):
+                self.make(False)
+            relay.renew()
+            self.assertTrue(relay.live())
+            self.assertFalse(relay.forwarding(original))
+            self.assertFalse(relay.forwarding(self.gate.generation))
+            return quick.Sample(ip=self.p.claude_ip)
+
+        self.p.quick_trace.side_effect = observed
+        self.s.tick()
+        # Completed state arrived but status still advertises the ongoing review.
+        self.assertTrue(state.read_with_grant()[2])
+        relay.supervise()
+        self.assertFalse(relay.forwarding(original))
+        self.s.write_status()
+        relay.supervise()
+        self.assertFalse(relay.forwarding(self.gate.generation))
+        relay.renew()
+        self.assertFalse(relay.forwarding(original))
+        self.assertTrue(relay.forwarding(self.gate.generation))
+
+    def test_cli_existing_tunnel_never_reused_after_successful_review(self):
+        relay = self.reviewed_relay()
+        conn = mock.MagicMock()
+        conn.recv.return_value = b"pending payload"
+        self.p.quick_trace.side_effect = lambda *a, **kw: relay.supervise() or quick.Sample(ip=self.p.claude_ip)
+
+        def ready(*_):
+            self.s.tick()
+            self.s.write_status()
+            relay.renew()
+            self.assertTrue(relay.forwarding(self.gate.generation))
+            return [conn], [], []
+
+        with mock.patch.object(tunnel, "confirm_peer"), mock.patch.object(tunnel, "connect") as connect, \
+                mock.patch.object(tunnel, "header", return_value=b"CONNECT claude.ai:443 HTTP/1.1"), \
+                mock.patch.object(tunnel.select, "select", side_effect=ready):
+            relay.slots.acquire()
+            relay.serve(conn, self.gate.generation)
+            conn.recv.assert_called_once()
+            connect.return_value.__enter__.return_value.sendall.assert_not_called()
+            self.assertFalse(relay.stop.is_set())
+
+    def test_cli_requires_both_matching_results_after_review(self):
+        relay = self.reviewed_relay()
+        self.p.quick_trace.side_effect = lambda *a, **kw: relay.supervise() or quick.Sample(ip=self.p.claude_ip)
+        self.s.tick()
+        published = self.s.write_status()
+        for field in ("claude_egress", "claude_confirmation", "egress", "tun_binding"):
+            bad = dict(published, observations=dict(published["observations"], **{field: "192.0.2.99"}))
+            util.write_json(paths.STATUS, bad)
+            with self.assertRaises(Refused):
+                relay.supervise()
+            self.assertFalse(relay.forwarding(self.gate.generation))
+
+    def test_cli_rejects_uncertain_or_confirmed_bad_exit_without_extending_pause(self):
+        relay = self.reviewed_relay()
+        self.p.quick_trace.side_effect = lambda *a, **kw: relay.supervise() or quick.Sample(inconclusive=True)
+        self.s.tick()
+        for _ in range(2):
+            with self.assertRaises(Refused) as exc:
+                relay.supervise()
+            self.assertNotIsInstance(exc.exception, ReviewPaused)
+            self.s.write_status()
+        self.p.quick_trace.side_effect = None
+        self.p.quick_trace.return_value = quick.Sample(ip="192.0.2.9")
+        self.s.tick()
+        with self.assertRaises(Refused):
+            relay.supervise()
+
+    def test_pause_is_bounded_and_veto_wins(self):
+        relay = self.reviewed_relay()
+        def during(*args, **kwargs):
+            relay.supervise()
+            marker = self.root / "exit-veto"
+            marker.touch()
+            with self.assertRaises(Refused):
+                relay.supervise()
+            marker.unlink()
+            with mock.patch.object(self.p, "route", "en0"), self.assertRaises(Refused):
+                relay.renew()
+            self.now.advance(10)
+            with self.assertRaises(Refused):
+                relay.supervise()
+            return quick.Sample(inconclusive=True)
+        self.p.quick_trace.side_effect = during
+        self.s.tick()
 
     def test_route_resampling_never_authorizes_a_connection(self):
         self.s._path_changed = True

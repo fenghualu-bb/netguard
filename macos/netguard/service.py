@@ -289,10 +289,10 @@ class Service:
             # Unreadable local data is not affirmative proof of a disconnect.
             return self._loss.active()
 
-    def _enforce_session(self):
+    def _enforce_session(self, reviewing=False):
         try:
             user = self.probes.console_user()
-            killed = self.engine.continuity_step(user[1] if user else None)
+            killed = self.engine.continuity_step(user[1] if user else None, reviewing=reviewing)
             self._session_error = ("复查期间仍有新进程，正在重试" if self.engine.isolation_failures else None)
             if killed and self.clock() - self._last_kill_event > 60:
                 self._last_kill_event = self.clock()
@@ -311,6 +311,7 @@ class Service:
         blocked = False
         reported_stall = False
         session = False
+        reviewing = False
         while not stop.is_set():
             try:
                 try:
@@ -320,6 +321,11 @@ class Service:
                     session = (not blocked and veto.watching(state, guard)
                                and bool(guard["observations"].get("continuity_pending")
                                         or guard.get("session_restricted")))
+                    obs = guard["observations"]
+                    reviewing = (session and obs.get("ordinary_review_active") is True
+                                 and obs.get("ordinary_review") == "pending"
+                                 and policy.fresh(guard.get("watchdog_verified"), self.clock())
+                                 and 0 <= self.clock() - obs.get("checked_at", 0) < 10)
                     if stalled and not reported_stall:
                         message = "后台检查和出口验证均已过期，暂时限制 Claude 进程，等待重新核验"
                         events.add("guard_stalled", message, [events.finding("unverified", message)])
@@ -334,7 +340,7 @@ class Service:
                     self._last_path = None
                     self._enforce_block()
                 elif session:
-                    self._enforce_session()
+                    self._enforce_session(reviewing)
                 else:
                     self._session_error = None
                     self.cleanup_claude()
@@ -641,6 +647,19 @@ class Service:
             self.notify("NetGuard：发现其他程序直连", "、".join(sorted(new)) + " 以 root 身份联网，可能使用真实 IP。",
                         key="exempt-" + ",".join(sorted(new)), every=3600)
 
+    def _pause_ordinary_review(self, state, guard, obs, integ, issued):
+        """Withdraw the grant before either vendor request, retaining local outage evidence."""
+        active = bool(issued and integ["complete"] and integ.get("token_live")
+                      and not policy.path_replaced(guard["observations"], obs)
+                      and self._cfg_stamp == self._config_stamp()
+                      and issued == policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, self.clock()))
+        waiting = dict(obs, integrity=integ, claude_egress=None, claude_egress_ok=False,
+                       ordinary_review_active=active, continuity_pending=True)
+        view = dict(guard, observations=waiting, last_verified=0,
+                    watchdog_verified=guard["last_verified"] or guard.get("watchdog_verified", 0))
+        snapshots.commit(state, view)
+        self._publish()
+
     def tick(self):
         started = self.clock()
         with util.StateLock():
@@ -709,12 +728,24 @@ class Service:
             if self._timeout_recovery:
                 findings, obs = self.observe(state, integ, require=True)
             elif prefer_session:
-                findings, obs = self.inspector().observe(state, integ, continuity=True)
+                findings, obs = self.inspector().observe(
+                    state, integ, continuity=True, previous=guard["observations"],
+                    pause=lambda sample: self._pause_ordinary_review(state, guard, sample, integ, issued))
+            elif state["claude_block"] and "egress_claude" in guard["reason_codes"] and continuity.dual(state, self.cfg):
+                findings, obs = self.inspector().observe(state, integ, vendor_locked=True)
             else:
                 findings, obs = self.observe(state, integ)
             self._confirm_outage(state, obs, findings)
             if veto.watching(state, guard):
                 self._loss.append(findings)
+            if obs.get("ordinary_review") == "verified" and not findings:
+                # Either request may span an interface, firewall or policy change.
+                integ = self.integrity(state)
+                integ["token_live"] = self.token_live()
+                obs["integrity"] = integ
+                if (not integ["complete"] or not integ["token_live"]
+                        or self._config_stamp() != self._cfg_stamp or not continuity.dual(state, self.cfg)):
+                    findings.append(events.finding("unverified", "复核期间防火墙或保护设置变化"))
             self._watch_error = None
             guard["check_error"] = self._config_error
             # Do not wait for background DNS or extra I/O to act on a bad exit.
@@ -1122,6 +1153,23 @@ class Service:
         if not state["claude_block"] or not state["core_gid"]:
             raise UserError("未能核对当前隔离策略，拒绝解锁")
         findings, obs = self.observe(state, integ, require=True)
+        # A confirmed Claude veto suppresses further background requests on
+        # an unlisted ordinary exit. A manual pair may now be the first clean
+        # observation since an outage. Refresh DNS while the deny is still up.
+        if (kind != "auto" and not findings and obs.get("ordinary_review") == "verified"
+                and not self._direct.pending and not domains.recovered(state.get("direct_check"), obs)
+                and not (state.get("direct_check") or {}).get("moved")):
+            result = self.resolve_direct_hosts("doh")
+            findings.extend(self.inspector().confirm_path(obs))
+            if result and not findings and self._cfg_stamp == self._config_stamp():
+                result["path_key"] = domains.path_key(obs)
+                if self.merge_direct(state, result):
+                    state["rules_fp"] = None
+                self._check_direct(state, guard, findings)
+                snapshots.commit(state, guard)
+                refreshed = self.ensure_rules(state)
+                if not refreshed["complete"] or not refreshed.get("token_live"):
+                    findings.append(events.finding("killswitch", "解析后防火墙核验未通过，保持隔离"))
         if self.direct_on(state) and not self._isolation_dns_current(state, obs):
             findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
         if not findings and not policy.verified(obs, self.clock()):
@@ -1504,18 +1552,33 @@ class Service:
               else self.probes.egress(self.cfg["check_url"]))
         if not ip:
             raise UserError("当前无法通过代理联网，拒绝开启，以免整机断网。")
-        if (dual or self.checks_ordinary_exit()) and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
+        if self.checks_ordinary_exit() and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
             raise UserError("当前出口 %s 不在白名单，请先让代理回到正常线路再开启。" % ip)
         isolated = self.read_state()["claude_block"]
-        problem = self.claude_exit_problem(isolated)
+        problem = self.claude_exit_problem(isolated, confirm=dual)
         if problem:
             raise UserError("当前%s，拒绝开启。请确认代理里 Claude 的线路可用。" % problem)
         return gids[0], tun, binding, self.inspector().identity(cores, current), isolated
 
-    def claude_exit_problem(self, isolated):
+    def claude_exit_problem(self, isolated, *, confirm=False):
         tun = self.probes.tun_interface()
         if not tun or self.probes.route_interface() != tun:
             return "无法确认 TUN 公网路由"
+        if confirm:
+            if self.probes.why.get("ordinary_incomplete") or self.probes.why.get("egress_path"):
+                return "普通出口未完整核验"
+            inspector = self.inspector()
+            obs = dict(tun=tun, route=tun, tun_binding=self.probes.tun_binding(tun),
+                       identity=inspector.identity(), policy_key=policy.config_key(self.cfg),
+                       checked_at=int(self.clock()))
+            findings = []
+            ip, why = inspector.confirm_claude(obs, findings, isolated, False)
+            if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
+                return "claude.ai 出口 %s 不在白名单" % ip
+            if (findings or not ip or obs.get("claude_confirmation") != ip or veto.exists()
+                    or inspector.confirm_path(obs) or not self.probes.isolated_proxy()):
+                return why or "无法连续两次核实 Claude 出口"
+            return None
         ip = self.probes.claude_egress(self.cfg["claude_check_url"], isolated=isolated)
         if not ip:
             return "取不到claude.ai 出口"
@@ -1559,10 +1622,10 @@ class Service:
               if dual else self.probes.egress(self.cfg["check_url"]))
         if not ip:
             problems.append("开启后无法通过代理联网")
-        elif (dual or self.checks_ordinary_exit()) and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
+        elif self.checks_ordinary_exit() and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
             problems.append("开启后出口 %s 不在白名单" % ip)
         else:
-            problem = self.claude_exit_problem(isolated)
+            problem = self.claude_exit_problem(isolated, confirm=dual)
             if problem:
                 problems.append("开启后" + problem)
         if direct:
@@ -1848,7 +1911,7 @@ class Service:
                     snapshots.commit(state, guard)
                     obs = guard["observations"]
                     keys = [("claude_egress", "egress_claude")]
-                    if self.checks_ordinary_exit() or continuity.dual(state, self.cfg):
+                    if self.checks_ordinary_exit():
                         keys.append(("egress", "egress"))
                     denied = [events.finding(code, "白名单已移除当前出口，隔离 Claude")
                               for key, code in keys if obs.get(key) and
@@ -1994,8 +2057,10 @@ class Service:
             out("%s %s%s" % ("✅" if ok else "❌", label, ("：" + detail) if detail else ""))
 
         row(bool(self.cfg["whitelist"]), "白名单", "%d 项" % len(self.cfg["whitelist"]))
-        if self.checks_ordinary_exit() or continuity.dual(state, self.cfg):
+        if self.checks_ordinary_exit():
             row(obs["egress_ok"], "普通出口在白名单", str(obs["egress"]))
+        elif continuity.dual(state, self.cfg):
+            row(policy.ordinary_verified(obs), "普通出口已取得且 Claude 出口两次核验一致", str(obs["egress"]))
         else:
             row(bool(obs["egress"]), "普通流量能经代理联网（出口只显示，不核对）", str(obs["egress"]))
         row(obs["claude_egress_ok"], "claude.ai 出口在白名单", str(obs["claude_egress"]))

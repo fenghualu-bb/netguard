@@ -189,6 +189,7 @@ class Engine:
         self.isolation_failures = 0
         self._last_desktops = None
         self._frozen_desktops = None
+        self._last_cli = set()
         self.last = {"main_running": False, "entries": [], "at": 0}
         # Which processes Claude started is known only while their parent lives. Persisting the
         # tracked identities lets a restarted daemon (an upgrade) still recognise children that
@@ -322,6 +323,7 @@ class Engine:
         with self.lock:
             self._frozen_desktops = None
             self._last_desktops = None
+            self._last_cli.clear()
 
     @staticmethod
     def _desktops(entries, uid):
@@ -329,7 +331,7 @@ class Engine:
                 if e["role"] == "main" and e["row"]["uid"] == uid
                 and procs_mod.valid_start(e["row"].get("start"))}
 
-    def _continuity_targets(self, console_uid):
+    def _continuity_targets(self, console_uid, reviewing=False):
         rows = self.snapshot()
         if not rows:
             raise OSError("empty process table")
@@ -340,6 +342,13 @@ class Engine:
             self._frozen_desktops = current if self._last_desktops is None else self._last_desktops
         self._frozen_desktops.intersection_update(current)
         allowed = set(self._frozen_desktops)
+        # Only a short, in-flight cross-check may preserve a CLI already
+        # observed on the healthy path. Do not adopt a new or recycled PID.
+        if reviewing:
+            self._last_cli.intersection_update(self._cli_roots(entries, console_uid))
+            allowed.update(self._last_cli)
+        else:
+            self._last_cli.clear()
         children = {}
         for entry in entries:
             row = entry["row"]
@@ -357,13 +366,18 @@ class Engine:
                     pending.append(child)
         return [e for e in entries if identity(e["row"]) not in allowed]
 
-    def continuity_step(self, console_uid):
+    @staticmethod
+    def _cli_roots(entries, uid):
+        return {identity(e["row"]) for e in entries if e["role"] == "cli"
+                and e["row"]["uid"] == uid and procs_mod.valid_start(e["row"].get("start"))}
+
+    def continuity_step(self, console_uid, *, reviewing=False):
         """Keep only the original live desktop trees while exit checks are pending."""
         with self.lock:
             try:
                 if type(console_uid) is not int or console_uid <= 0:
                     raise OSError("console user unavailable")
-                return self._end_targets(lambda: self._continuity_targets(console_uid))
+                return self._end_targets(lambda: self._continuity_targets(console_uid, reviewing))
             except Exception:
                 self.isolation_failures = 1
                 self.last["at"] = 0
@@ -416,6 +430,7 @@ class Engine:
             self.reset_continuity()
             view = self.classify()
             self._last_desktops = self._desktops(view["entries"], console_uid)
+            self._last_cli = self._cli_roots(view["entries"], console_uid)
             if policy == "off" or view["main_running"] or console_uid is None:
                 self.attempts.clear()
                 self.residual_since = None

@@ -170,6 +170,8 @@ def checked(args, label, timeout=105, data=None):
                 '无法', '锁定', '过期', '未就绪', '拦截表', '保护状态', '拒绝放行', '主站', '签名', '未授权新连接', '重新核验',
                 '探测返回码 7', '探测返回码 28', '包计数增加', '未观察到包', '自检地址未观察到', '无法读取规则计数', '活动的物理网卡', '无法判定')
         print('OBS', label, 'rc', r.returncode, 'tags', [key for key in keys if key in output], flush=True)
+        if label.startswith('ordinary rotation with '):
+            print('OBS guest assertion lines', re.findall(r'File "<string>", line (\d+)', output)[-3:], flush=True)
         if label == 'protected Desktop launch':
             diagnostics()
     d.require(r.returncode == 0, label)
@@ -400,6 +402,113 @@ with util.StateLock():
             'guest single-address allowlist transition', data=external.encode())
 
 
+def ordinary_rotation_test(external, capture, *, stall_second=False):
+    """Inject only the ordinary observation. Keep the signed app, pf, DNS, TUN and Claude HTTPS live."""
+    label = 'ordinary rotation with ' + ('a stalled second Claude trace' if stall_second else 'two matching traces')
+    d.mark('simulate ' + label)
+    capture.phase = 'ordinary-rotation-stall' if stall_second else 'ordinary-rotation'
+    owners = desktop_instance()
+    d.require(MODE == 'continuity' and len(owners) == 1 and owners[0][1], 'no Desktop before rotation')
+    before, key = review_baseline(external, owners)
+    d.require(before['guard']['observations']['egress'] == external, 'missing ordinary baseline')
+    # The paired Linux VM has one public exit. Replace the result of exactly
+    # one successful ordinary trace in a single serialized tick. Do not edit
+    # the installed daemon, its files, the proxy profile or the allowlist.
+    rotation = r"""
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, '/Library/NetGuard/lib')
+from netguard import config, continuity, direct, paths, policy, probes, service, state
+stall = sys.argv[1] == 'stall'
+expected = sys.stdin.read().strip()
+rotated = '192.0.2.17'
+cfg = config.load()
+assert cfg['whitelist'] == [expected] and continuity.enabled(cfg)
+assert not config.ip_in_whitelist(rotated, cfg['whitelist'])
+
+class Rotation(probes.Probes):
+    def bound_exit(self, url, tun, **kwargs):
+        assert not self.calls and url == cfg['check_url']
+        ordinary = super().bound_exit(url, tun, **kwargs)
+        assert ordinary == expected
+        self.calls.append('ordinary')
+        return rotated
+
+    def quick_trace(self, url, tun, deadline, stop, **kwargs):
+        assert url == cfg['claude_check_url'] and kwargs.get('continuity') is True
+        assert state.read_with_grant()[2] is None
+        info = json.loads(Path(paths.STATUS).read_text())
+        assert info['observations']['ordinary_review'] == 'pending' and not info['flow_authorized']
+        assert info['phase'] == 'unverified' and info['active_killswitch']
+        inject = stall and self.calls == ['ordinary', 'claude']
+        if inject:
+            # Use the paired guest relay's timing barrier. TLS and the
+            # resulting timeout both come from the real second request.
+            for name in ('hold-review', 'await-stall', 'stall'):
+                Path(name).touch(exist_ok=False)
+        try:
+            sample = super().quick_trace(url, tun, deadline, stop, **kwargs)
+            if inject:
+                assert Path('stall-entered').exists() and not sample.ip and sample.inconclusive
+                assert sample.reason == '超时'
+            else:
+                assert sample.ip == expected
+        finally:
+            if inject:
+                for name in ('stall', 'hold-review', 'await-stall', 'stall-entered'):
+                    Path(name).unlink(missing_ok=True)
+        assert state.read_with_grant()[2] is None
+        self.calls.append('claude')
+        return sample
+
+# Read back the real atomic writes in this process while tick holds StateLock.
+# The daemon may start its next sample as soon as tick returns.
+commit, records = state.commit, []
+def observe_commit(*args, **kwargs):
+    result = commit(*args, **kwargs)
+    records.append(state.read_with_grant())
+    return result
+state.commit = observe_commit
+probe = Rotation(cfg)
+probe.calls = []
+svc = service.Service(cfg=cfg, probes=probe)
+svc.tick()
+assert probe.calls == ['ordinary', 'claude', 'claude']
+assert all(not issued for _, _, issued in records[:-1])
+st, guard, grant = records[-1]
+obs = guard['observations']
+assert obs['egress'] == rotated and not obs['egress_ok'] and obs['egress_checked']
+assert obs['ordinary_policy'] == 'confirm_claude' and not guard['lockdown'] and not st['claude_block']
+assert direct.recovered(st['direct_check'], obs) and svc.integrity(st)['complete'] and svc.token_live()
+assert grant == policy.flow_grant(st, guard, cfg, svc._cfg_stamp, time.time())
+if stall:
+    assert not grant and guard['last_verified'] == 0
+    assert obs['ordinary_review'] == 'pending' and obs['continuity_pending']
+else:
+    assert obs['ordinary_review'] == 'verified' and obs['claude_egress'] == obs['claude_confirmation'] == expected
+    assert grant and grant['verified'] == obs['checked_at']
+"""
+    checked(ADMIN + [rotation, 'stall' if stall_second else 'match'], label, data=external.encode())
+
+    def restored():
+        original_desktop(owners)
+        state = get('state')
+        guard = state['guard']
+        d.require(guard['triggers'] == before['guard']['triggers'] and not guard['lockdown']
+                  and not state['claude_block'] and state['rules_fp'] == before['rules_fp'],
+                  'unexpected lock or changed rules on ordinary rotation')
+        obs = guard['observations']
+        grant = state.get('flow_grant')
+        return (grant and obs.get('egress') == external and direct.path_key(obs) == key
+                and grant['verified'] > before['flow_grant']['verified']
+                and get('status')['guard']['last_verified'] == grant['verified'] and protected(external))
+
+    d.wait(restored, 35, 'daemon did not renew a normal grant after rotation')
+    d.online()
+    print('PASS simulated', label, 'grant withheld during review, same Desktop PID and start time, '
+          'renewed grant and unchanged rules', flush=True)
+
+
 def offlist_test(port, external, capture):
     d.mark('revoke guest permission for the current real independent exit')
     capture.phase = 'off-list'
@@ -411,8 +520,8 @@ def offlist_test(port, external, capture):
     state = get('state')
     guard = state['guard']
     d.require(guard['manual_required'] and guard['triggers'] == before['guard']['triggers'] + 1
-              and set(guard['reason_codes']).intersection({'egress', 'egress_claude'}) and tunnel_up(),
-              'missing manual off-list lock on a live TUN')
+              and 'egress_claude' in guard['reason_codes'] and 'egress' not in guard['reason_codes']
+              and tunnel_up(), 'missing manual Claude-exit lock on a live TUN')
 
     def enforced():
         info = get('status')
@@ -997,6 +1106,8 @@ def exercise(core, port, trace, baseline, external, capture):
     launch(core, port, external)
     if MODE == 'continuity':
         continuity_test(external, capture)
+        ordinary_rotation_test(external, capture)
+        ordinary_rotation_test(external, capture, stall_second=True)
         offlist_test(port, external, capture)
         launch(core, port, external)
     else:

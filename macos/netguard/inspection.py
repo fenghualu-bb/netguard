@@ -1,4 +1,4 @@
-"""Read-only collection of guard evidence. Never loads rules, saves state or ends a process."""
+"""Collect guard evidence. Only the service may withdraw a grant or enforce a decision."""
 import hashlib
 import json
 import time
@@ -54,7 +54,48 @@ class Inspector:
     def because(why):
         return "（%s）" % why if why else ""
 
-    def observe(self, state, integ=None, require=False, *, review=None, continuity=False):
+    def confirm_claude(self, obs, findings, isolated, routine):
+        """Two independent HTTPS connections on one path. A veto always wins."""
+        url = self.cfg["claude_check_url"]
+        deadline = time.monotonic() + (7 if routine else 14)
+        first = None
+        for _ in range(2):
+            if veto.exists() or not self.probes.isolated_proxy():
+                findings.append(events.finding("proxy_down", "复核期间代理已断开"))
+                break
+            changes = self.confirm_path(obs)
+            if changes:
+                findings.extend(changes)
+                findings.append(events.finding("unverified", "复核期间代理路径改变"))
+                break
+            left = deadline - time.monotonic()
+            if left < .5:
+                return None, "Claude 出口复核超时"
+            if isolated:
+                # The isolated TUN is blocked. Use only the authorized local listener.
+                ip = self.probes.claude_egress(url, isolated=True, max_time=min(5, left))
+                sample = quick.Sample(ip=ip or "", inconclusive=not ip, reason=self.probes.why.get("claude"))
+            else:
+                sample = self.probes.quick_trace(url, obs["tun"], min(deadline, time.monotonic() + 5.5),
+                                                 quick.Round(), continuity=True)
+            if sample.ip and not config.ip_in_whitelist(sample.ip, self.cfg["whitelist"]):
+                return sample.ip, None  # Do not retry or obscure a definitive wrong exit.
+            if sample.changed or (not sample.ip and not sample.inconclusive):
+                findings.append(events.finding("unverified", "Claude 出口复核时路径或响应异常"))
+                break
+            if (sample.inconclusive or not sample.ip or time.monotonic() >= deadline
+                    or not policy.fresh(obs["checked_at"], self.clock())):
+                return None, sample.reason or "Claude 出口复核未完成"
+            if first is not None:
+                if first != sample.ip:
+                    return None, "两次 Claude 出口均在白名单内但不一致，等待重新核验"
+                obs["claude_confirmation"] = sample.ip
+                return first, None
+            first = sample.ip
+        return None, "代理或隧道变化，已中止复核"
+
+    def observe(self, state, integ=None, require=False, *, review=None, continuity=False,
+                previous=None, pause=None, vendor_locked=False):
         f = []
         obs = {"checked_at": int(self.clock())}
         cfg = self.cfg
@@ -75,7 +116,7 @@ class Inspector:
         obs.update(tun=tun, route=route, proxy_up=proxy_up, policy_key=policy.config_key(cfg))
         dual = sessions.dual(state, cfg)
         if dual:
-            obs.update(global_exit_gate=True, egress_checked=True)
+            obs.update(global_exit_gate=True, egress_checked=True, ordinary_policy="confirm_claude")
         if proxy_up:
             initial = self.probes.find_core()
             profile = self.probes.proxy_config(initial)
@@ -95,8 +136,8 @@ class Inspector:
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
         else:
             if dual:
-                # In global session mode verify the non-vendor endpoint
-                # first. Do not contact Claude from a known wrong exit.
+                # The ordinary site may use a different pool of addresses.
+                # A change requires fresh Claude evidence, never a cached answer.
                 ip = self.probes.bound_exit(cfg["check_url"], tun, max_time=2 if continuity else 5)
                 if self.probes.why.get("egress_path"):
                     f.append(events.finding("unverified", self.probes.why["egress_path"]))
@@ -118,13 +159,27 @@ class Inspector:
             # Split routing without the global session option remains Claude-only.
             if require and not ip and review is None:
                 f.append(events.finding("unverified", "普通出口未取得%s，保持锁定" % self.because(why)))
-            if ordinary and ip and wl and not obs["egress_ok"]:
+            if policy.check_ordinary(cfg) and ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
             isolated = bool(state.get("claude_block"))
-            if dual and (not obs["egress_ok"] or veto.exists()):
-                cip, cwhy = None, "普通出口尚未通过白名单检查，暂停 Claude 检测"
+            pair = dual and ip and (not obs["egress_ok"] or require or
+                                    (previous is not None and (previous.get("egress") != ip
+                                     or previous.get("ordinary_review") in ("pending", "failed"))))
+            if pair:
+                obs["ordinary_review"] = "pending"
+                if pause:
+                    core = next((c for c in initial if c.get("privileged")), {})
+                    obs["core"] = {k: core.get(k) for k in ("uid", "gid", "pid", "start", "privileged")}
+                    obs["core"].update(running=bool(core), client=profile.get("client"))
+                    obs["flclash"] = profile
+                    pause(obs)
+            if dual and (not ip or not wl or veto.exists() or f):
+                cip, cwhy = None, "无法确认普通出口或本机路径，暂停 Claude 检测"
                 if not ip and continuity:
                     obs["probe_inconclusive"] = True
+            elif dual and isolated and vendor_locked and not obs["egress_ok"] and not require:
+                cip, cwhy = None, "Claude 出口已被拒绝，保持隔离"
+                obs["ordinary_review"] = "failed"
             elif dual and (profile.get("mode") != "global" or self.identity() != obs["identity"]):
                 cip, cwhy = None, "代理模式或身份已变化，暂停 Claude 检测"
                 self._invalidate(obs, cwhy)
@@ -143,6 +198,18 @@ class Inspector:
             elif review is not None:
                 cip = review.sample.ip or None
                 cwhy = review.sample.reason if not cip else None
+            elif pair:
+                cip, cwhy = self.confirm_claude(obs, f, isolated, continuity)
+                if self.probes.why.get("ordinary_incomplete"):
+                    obs["ordinary_incomplete"] = True
+                    if not cip or config.ip_in_whitelist(cip, wl):
+                        cip, cwhy = None, "普通出口响应不完整，等待重新核验"
+                if f or (cip and not config.ip_in_whitelist(cip, wl)):
+                    obs["ordinary_review"] = "failed"
+                elif cip and obs.get("claude_confirmation") == cip:
+                    obs["ordinary_review"] = "verified"
+                else:
+                    obs["probe_inconclusive"] = True
             elif continuity:
                 # A single certificate-checked, interface-bound request. No
                 # overlapping retries, saved answers or local proxy fallback.
@@ -278,9 +345,11 @@ class Inspector:
                     f.append(events.finding("claude_path", "；".join(broken)))
         if proxy_up and not obs.get("path_changed"):
             f.extend(self.confirm_path(obs, identity=identity))
-        if continuity and obs.get("probe_inconclusive") and not f:
-            if not self.probes.isolated_proxy():
-                f.append(events.finding("proxy_down", "无法确认已授权代理内核的本机监听端口"))
+        if dual and proxy_up and (veto.exists() or not privileged or not self.probes.isolated_proxy()):
+            if not any(item["key"] == "proxy_down" for item in f):
+                f.append(events.finding("proxy_down", "核验期间代理内核或本机监听端口已断开"))
+        if dual and proxy_up and obs.get("path_changed") and not any(item["key"] in policy.IMMEDIATE for item in f):
+            f.append(events.finding("unverified", "复核期间隧道或代理身份已变化"))
         if len(cores) > 1 and not fl.get("ambiguous"):
             f.append(events.finding("core", "未确认唯一运行的代理内核"))
         return f, obs
