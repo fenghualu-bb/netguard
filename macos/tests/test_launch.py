@@ -44,6 +44,74 @@ class LaunchGate(unittest.TestCase):
         with self.assertRaises(Refused):
             self.gate.verify()
 
+    def test_exit_veto_overrides_green_status_and_pending_resample(self):
+        marker = self.root / "exit-veto"
+        marker.write_bytes(b"")
+        for code in (True, False):
+            with self.assertRaises(Refused) as error:
+                self.make(code)
+            self.assertNotIsInstance(error.exception, Rechecking)
+        marker.unlink()
+        marker.symlink_to(self.root / "missing")
+        with self.assertRaises(Refused):
+            self.gate.verify()
+        state.commit(*state.read(), resampling=True)
+        with self.assertRaises(Refused) as error:
+            self.make(False)
+        self.assertNotIsInstance(error.exception, Rechecking)
+
+    def test_veto_arriving_during_verification(self):
+        original = policy.flow_grant
+
+        def interrupt(*args):
+            (self.root / "exit-veto").touch()
+            return original(*args)
+
+        with mock.patch.object(policy, "flow_grant", side_effect=interrupt), self.assertRaises(Refused):
+            self.gate.verify()
+
+    def test_dns_proof_for_another_instance_cannot_authorize(self):
+        snapshot, guard, grant = state.read_with_grant()
+        snapshot["direct_check"]["path_key"] = "prior"
+        state.commit(snapshot, guard, flow_grant=grant)
+        with self.assertRaises(Refused):
+            self.gate.verify()
+
+    def test_no_connect_if_route_changes_during_peer_lookup(self):
+        def change_route(*_):
+            self.p.route = "en0"
+
+        with mock.patch.object(tunnel.socket, "socket") as client, \
+                mock.patch.object(tunnel, "confirm_peer", side_effect=change_route):
+            with self.assertRaises(Refused):
+                tunnel.connect(self.gate, "api.anthropic.com")
+            client.return_value.sendall.assert_not_called()
+            client.return_value.close.assert_called_once()
+
+    def test_no_forward_after_veto_while_waiting_for_connect_response(self):
+        def block(*_):
+            (self.root / "exit-veto").touch()
+            return b"HTTP/1.1 200 OK"
+
+        with mock.patch.object(tunnel.socket, "socket") as client, \
+                mock.patch.object(tunnel, "confirm_peer"), mock.patch.object(tunnel, "header", side_effect=block):
+            with self.assertRaises(Refused):
+                tunnel.connect(self.gate, "api.anthropic.com")
+            client.return_value.sendall.assert_called_once()
+            client.return_value.close.assert_called_once()
+
+    def test_early_veto_stops_existing_relay_without_grant_poll(self):
+        with mock.patch.object(tunnel.socket, "socket"):
+            relay = tunnel.Relay(self.gate)
+            self.addCleanup(relay.close)
+            relay.renew()
+            self.assertTrue(relay.live())
+            marker = self.root / "exit-veto"
+            marker.touch()
+            self.assertFalse(relay.live())
+            marker.unlink()
+            self.assertFalse(relay.live())
+
     def test_new_state_requires_new_grant(self):
         snapshot, guard = state.read()
         state.commit(snapshot, guard)

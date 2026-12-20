@@ -164,12 +164,16 @@ def phase(state, guard, integrity, now):
 def flow_grant(state, guard, cfg, stamp, now):
     """Only a clean sampler tick may grant new flows. Heartbeats cannot renew it."""
     obs = guard["observations"]
+    dual = obs.get("global_exit_gate") is True
+    if (dual and (not direct_on(state) or not cfg["require_global_mode"] or
+                  obs.get("egress_checked") is not True or not domains.recovered(state.get("direct_check"), obs))):
+        return None
     if (stamp is None or state.get("pending") is not None or guard["manual_required"]
             or guard["bad_streak"] or guard["strikes"] or guard["check_error"] is not None
             or obs.get("policy_key") != config_key(cfg)
             or not config.ip_in_whitelist(obs.get("claude_egress"), cfg["whitelist"])
-            or obs.get("egress_checked") is not check_ordinary(cfg)
-            or (check_ordinary(cfg) and not config.ip_in_whitelist(obs.get("egress"), cfg["whitelist"]))
+            or obs.get("egress_checked") is not (dual or check_ordinary(cfg))
+            or ((dual or check_ordinary(cfg)) and not config.ip_in_whitelist(obs.get("egress"), cfg["whitelist"]))
             or obs.get("checked_at") != guard["last_verified"]
             or phase(state, guard, obs.get("integrity") or {}, now) != "protected"):
         return None

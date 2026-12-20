@@ -50,6 +50,7 @@ class IsolatedProbeTests(unittest.TestCase):
 
     def test_unisolated_egress_still_uses_direct_tun_probe(self):
         self.probe.tun_interface = lambda: 'utun3'
+        self.probe.tun_binding = lambda _: 'instance'
         self.probe.route_interface = lambda *args: 'utun3'
         self.probe.tun_addresses = mock.Mock(return_value=['198.18.0.9'])
         self.assertEqual(self.probe.claude_egress('https://claude.ai/cdn-cgi/trace'), '203.0.113.10')
@@ -58,6 +59,40 @@ class IsolatedProbeTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn('--socks5-hostname', self.calls[0])
         self.assertEqual(self.calls[0][self.calls[0].index('--noproxy') + 1], '*')
+        self.assertEqual(self.calls[0][self.calls[0].index('--interface') + 1], 'if!utun3')
+
+    def test_full_check_retries_only_the_same_pinned_target(self):
+        url = 'https://claude.ai/cdn-cgi/trace'
+        self.probe.tun_interface = lambda: 'utun3'
+        self.probe.route_interface = lambda *args: 'utun3'
+        for binding, addr, attempts in [('original', '198.18.0.9', 2), ('changed', '198.18.0.9', 1),
+                                        ('original', '198.18.0.8', 1)]:
+            self.calls.clear()
+            self.probe.tun_binding = mock.Mock(side_effect=['original', binding])
+            self.probe.tun_addresses = mock.Mock(side_effect=[['198.18.0.9'], [addr]])
+            self.curl_rc = 35
+            self.curl_body = ''
+            self.assertIsNone(self.probe.claude_egress(url))
+            self.assertEqual(len(self.calls), attempts)
+            for args in self.calls:
+                self.assertEqual(args[args.index('--interface') + 1], 'if!utun3')
+                self.assertEqual(args[args.index('--resolve') + 1], 'claude.ai:443:198.18.0.9')
+        self.calls.clear()
+        self.probe.tun_addresses = mock.Mock(return_value=['198.18.0.9'])
+        self.probe.tun_binding = lambda _: None
+        self.assertIsNone(self.probe.claude_egress(url))
+        self.assertFalse(self.calls)
+
+    def test_physical_and_short_checks_never_retry(self):
+        self.curl_rc = 35
+        self.curl_body = ''
+        self.probe.tun_binding = lambda _: 'original'
+        for iface, timeout, resolve in [('en0', 8, None), ('if!utun3', 8, None),
+                                        ('if!utun3', 2, 'claude.ai:443:198.18.0.9')]:
+            self.calls.clear()
+            self.assertIsNone(self.probe.egress('https://claude.ai/', interface=iface,
+                                               max_time=timeout, resolve=resolve))
+            self.assertEqual(len(self.calls), 1)
 
     def test_no_system_fallback_for_missing_or_ambiguous_tun_answer(self):
         self.probe.tun_interface = lambda: 'utun3'

@@ -73,10 +73,13 @@ def connect(gate, name):
         sock.settimeout(5)
         sock.connect((LOCAL, gate.port))
         confirm_peer(sock, gate.pid)
-        gate.verify()
+        # Peer ownership can be slow. Re-read the live route, core and
+        # grant before disclosing the destination to this connection.
+        gate.refresh()
         request = "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\n\r\n".format(name)
         sock.sendall(request.encode("ascii"))
         check(re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header(sock)), "代理拒绝连接。")
+        gate.verify()
         return sock
     except BaseException:
         sock.close()
@@ -88,6 +91,7 @@ def check_exit(gate):
     with connect(gate, "claude.ai") as raw:
         context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
         with context.wrap_socket(raw, server_hostname="claude.ai") as tls:
+            gate.verify()
             tls.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: claude.ai\r\nConnection: close\r\n\r\n")
             with http.client.HTTPResponse(tls) as response:
                 response.begin()
@@ -131,6 +135,11 @@ class Relay:
     def live(self):
         if time.monotonic() >= self.live_until:
             self.stop.set()
+        if not self.stop.is_set():
+            try:
+                self.gate.check_veto()
+            except Refused:
+                self.stop.set()
         return not self.stop.is_set()
 
     def run(self, pid):

@@ -9,6 +9,7 @@ Rows are dicts compatible with the old `ps` parser: pid, uid (effective), gid (r
 group), comm (= path), plus ppid, path, start.
 """
 import ctypes
+import errno
 import os
 import sys
 
@@ -109,8 +110,8 @@ def _list_pids():
     while True:
         buf = (ctypes.c_int * capacity)()
         count = lib.proc_listallpids(buf, ctypes.sizeof(buf))
-        if count < 0:
-            raise OSError(ctypes.get_errno(), "proc_listallpids failed")
+        if count <= 0:
+            raise OSError(ctypes.get_errno() or errno.EIO, "proc_listallpids failed")
         if count < capacity:
             return [buf[i] for i in range(count) if buf[i] > 0]
         capacity *= 2
@@ -122,6 +123,8 @@ def snapshot():
         row = current(pid)
         if row is not None:
             rows.append(row)
+    if not rows:
+        raise OSError(errno.EIO, "empty process table")
     return rows
 
 
@@ -154,7 +157,10 @@ def arguments(pid):
 
 def ps_snapshot(runner=util.run):
     """Fallback for hosts without libproc: same rows from `ps` (no start time)."""
-    out = runner([paths.PS, "-axww", "-o", "pid=,ppid=,uid=,rgid=,comm="]).stdout
+    result = runner([paths.PS, "-axww", "-o", "pid=,ppid=,uid=,rgid=,comm="])
+    if result.returncode:
+        raise OSError(errno.EIO, "process table unavailable")
+    out = result.stdout
     rows = []
     for line in (out or "").splitlines():
         parts = line.strip().split(None, 4)
@@ -166,7 +172,15 @@ def ps_snapshot(runner=util.run):
             continue
         rows.append({"pid": pid, "ppid": ppid, "uid": uid, "ruid": uid, "gid": gid, "start": None,
                      "path": parts[4].strip(), "comm": parts[4].strip()})
+    if not rows:
+        raise OSError(errno.EIO, "empty process table")
     return rows
+
+
+def valid_start(start):
+    return (isinstance(start, tuple) and len(start) == 2
+            and all(type(n) is int for n in start)
+            and start[0] > 0 and 0 <= start[1] < 1_000_000)
 
 
 def signal_if_same(row, sig):
@@ -174,13 +188,15 @@ def signal_if_same(row, sig):
 
     Returns 0 on success, or an errno (ESRCH when the process is gone or was replaced).
     """
-    import errno
     if row["pid"] <= 1 or row["pid"] == os.getpid():
         return errno.EINVAL
-    if row.get("start") is not None:
-        fresh = current(row["pid"])
-        if fresh is None or fresh["start"] != row["start"] or fresh["path"] != row["path"]:
-            return errno.ESRCH
+    # Never signal by PID alone. A short libproc record or ps fallback may
+    # identify a candidate, but cannot establish it is still the same task.
+    if not valid_start(row.get("start")) or not os.path.isabs(row.get("path") or ""):
+        return errno.EAGAIN
+    fresh = current(row["pid"])
+    if fresh is None or any(fresh[k] != row[k] for k in ("pid", "start", "path", "uid", "ruid")):
+        return errno.ESRCH
     try:
         os.kill(row["pid"], sig)
         return 0

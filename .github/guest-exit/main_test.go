@@ -4,12 +4,20 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 )
 
 func TestTimingControlPreservesConnect(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("GUEST_MODE", "continuity")
 	for _, target := range []string{"claude.ai", "example.invalid", "claude.ai.example.invalid"} {
+		for _, name := range []string{"watch-connect", "await-stall"} {
+			if err := os.WriteFile(name, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		a, b := net.Pipe()
 		request := "CONNECT " + target + ":443 HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
 		reply := "HTTP/1.1 200 Connection established\r\n\r\n"
@@ -26,6 +34,12 @@ func TestTimingControlPreservesConnect(t *testing.T) {
 		if _, err := io.ReadFull(stream, buf); err != nil || string(buf) != request || calls != 0 {
 			t.Fatal("changed CONNECT request or premature hold")
 		}
+		if _, err := os.Stat("connect-seen"); (err == nil) != (target == "claude.ai") {
+			t.Fatal("wrong CONNECT observation")
+		}
+		if _, err := os.Stat("stall-entered"); !os.IsNotExist(err) {
+			t.Fatal("early stall barrier")
+		}
 		start := time.Now()
 		io.WriteString(stream, reply)
 		want := 0
@@ -37,6 +51,14 @@ func TestTimingControlPreservesConnect(t *testing.T) {
 		}
 		if calls != want {
 			t.Fatal("wrong target or response not held")
+		}
+		if _, err := os.Stat("stall-entered"); (err == nil) != (target == "claude.ai") {
+			t.Fatal("wrong stall observation")
+		}
+		for _, name := range []string{"connect-seen", "stall-entered"} {
+			if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
 		}
 		io.WriteString(stream, "test")
 		stream.Close()

@@ -275,6 +275,30 @@ class Probes:
     def interfaces(self):
         return parse_ifconfig(self.runner([paths.IFCONFIG, "-a"]).stdout)
 
+    def local_path_lost(self, tun, core):
+        # Cheap independent checks for the enforcer. Missing/unreadable
+        # command output alone is never taken as evidence of a route change.
+        if not re.fullmatch(r"utun[0-9]+", tun or ""):
+            return False
+        try:
+            socket.if_nametoindex(tun)
+        except OSError:
+            if tun not in {name for _, name in socket.if_nameindex()}:
+                return True
+        pid = core.get("pid")
+        if type(pid) is int and pid > 1:
+            try:
+                os.kill(pid, 0)  # existence check, never signals the proxy
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+        result = self.runner([paths.ROUTE, "-n", "get", "1.1.1.1"], timeout=.4)
+        if result.returncode or not isinstance(result.stdout, str):
+            return False
+        routes = re.findall(r"(?m)^\s*interface:\s*(\S+)\s*$", result.stdout)
+        return len(routes) == 1 and routes[0] != tun
+
     def tun_interface(self):
         net = ipaddress.ip_network(self.cfg["tun_v4"])
         for name, info in sorted(self.interfaces().items()):
@@ -330,14 +354,34 @@ class Probes:
             args += ["--interface", interface, "--proxy", "", "--fail"]
         if resolve:
             args += ["--resolve", resolve]
+        pinned = bool(resolve and re.fullmatch(r"if!utun[0-9]+", interface or ""))
+        binding = self.tun_binding(interface[3:]) if pinned else None
+        if pinned and not binding:
+            self._note("claude", "无法确认 TUN 身份")
+            return None
         result = trace_request(self.runner, args, url, max_time + 4)
         # A slow node now and then fails one TLS handshake or drops one connection. Try once
         # more so a single hiccup is not reported as "exit not obtained" (and does not refuse
         # enable or release). Not for timeouts (bounded check time), quick re-reads between full
         # checks, or interface-pinned bypass tests.
-        if result.returncode in QUICK_TRANSIENT and not interface and max_time >= 5:
-            result = trace_request(self.runner, args, url, max_time + 4)
+        if result.returncode in QUICK_TRANSIENT and max_time >= 5:
+            retry = not interface and not resolve
+            if binding:
+                # A pinned Claude retry requires a new, matching fake-IP
+                # answer on the very same interface instance and route.
+                target = self.claude_target(url)
+                retry = (target and "if!" + target[0] == interface and
+                         target[1] + ":443:" + target[2] == resolve and self.tun_binding(target[0]) == binding)
+            if retry:
+                result = trace_request(self.runner, args, url, max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
+        if pinned and isinstance(result.stdout, str):
+            # A completed off-list line is sufficient to refuse service even
+            # when the remaining body times out. Never authorize partial data.
+            for line in re.findall(r"(?m)^ip=\S+(?=\r?\n)", result.stdout[:8192]):
+                ip = parse_trace(line)
+                if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
+                    return ip
         return parse_trace(result.stdout) if result.returncode == 0 else None
 
     def _note(self, kind, reason):
@@ -345,6 +389,15 @@ class Probes:
             self.why[kind] = reason
         else:
             self.why.pop(kind, None)
+
+    def bound_exit(self, url, tun, max_time=2):
+        """A non-Claude HTTPS check bound to the same tunnel as the grant."""
+        target = self.claude_target(url, continuity=True)
+        if not target or target[0] != tun or not target[2] or not re.fullmatch(r"utun[0-9]+", tun or ""):
+            self._note("egress", "未取得唯一的隧道检测地址")
+            return None
+        _, host, addr = target
+        return self.egress(url, max_time=max_time, interface="if!" + tun, resolve=host + ":443:" + addr)
 
     def isolated_proxy(self):
         proxies = self.isolated_proxies()
@@ -577,8 +630,11 @@ class Probes:
             target = self.claude_target(url)
             if target is None:
                 return None
-            _, name, addr = target
-            return self.egress(url, max_time=max_time, resolve=name + ":443:" + addr)
+            tun, name, addr = target
+            if not re.fullmatch(r"utun[0-9]+", tun or ""):
+                self._note("claude", "无法绑定 TUN")
+                return None
+            return self.egress(url, max_time=max_time, interface="if!" + tun, resolve=name + ":443:" + addr)
         proxies = self.isolated_proxies()[:4]
         reasons = []
         retry = None
@@ -687,20 +743,43 @@ class Probes:
         from concurrent.futures import ThreadPoolExecutor
         from .direct import Answers
         result = Answers(domains)
-        if via != "doh":
+        if via != "doh" or not result:
             return result
-        tun = [ipaddress.ip_network(self.cfg[k], strict=False) for k in ("tun_v4", "tun_v6")]
+        # An interface binding on the HTTPS socket alone does not constrain
+        # the system resolver. Pin the resolver's hostname to a single fake
+        # address queried through the TUN; retain its TLS name. Use separate
+        # probe diagnostics so a refresh cannot change the exit check reason.
+        probe = Probes(self.cfg, runner=self.runner)
+        iface = probe.tun_interface()
+        if not re.fullmatch(r"utun[0-9]+", iface or "") or probe.route_interface() != iface:
+            return result
+        binding = probe.tun_binding(iface)
+        if not binding:
+            return result
+        target = probe.claude_target(self.DOH_URL, continuity=True)
+        if not target or target[0] != iface or not target[2]:
+            return result
+        _, host, addr = target
+        networks = [ipaddress.ip_network(self.cfg[k], strict=False) for k in ("tun_v4", "tun_v6")]
+        args = [paths.CURL, "-q", "-fsS", "--max-time", "6", "--noproxy", "*", "--proxy", "",
+                "--ipv4", "--interface", "if!" + iface, "--resolve", host + ":443:" + addr,
+                "--max-filesize", "65536", "-H", "accept: application/dns-json", "--write-out", "\\n%{http_code}"]
+
+        def current():
+            return (probe.tun_interface() == iface and probe.tun_binding(iface) == binding
+                    and probe.route_interface() == iface and probe.route_interface(addr) == iface)
 
         def one(job):
             name, version = job
             code, qtype = (1, "A") if version == 4 else (28, "AAAA")
-            response = self.runner([paths.CURL, "-q", "-fsS", "--max-time", "6", "--noproxy", "*",
-                                    "--max-filesize", "65536", "-H", "accept: application/dns-json",
-                                    self.DOH_URL % (name, qtype)], timeout=10)
-            if response.returncode:
+            response = self.runner(args + [self.DOH_URL % (name, qtype)], timeout=10)
+            if response.returncode or not isinstance(response.stdout, str):
+                return None
+            body, _, status = response.stdout.rpartition("\n")
+            if status != "200":
                 return None
             try:
-                data = json.loads(response.stdout)
+                data = json.loads(body)
                 question, = data["Question"]
                 if (data["Status"] != 0 or data.get("TC") is not False or
                         question["name"].rstrip(".").lower() != name or question["type"] != code):
@@ -714,7 +793,7 @@ class Probes:
                         continue
                     addr = ipaddress.ip_address(entry["data"])
                     if (addr.version != version or not addr.is_global or addr.is_multicast
-                            or any(addr in net for net in tun) or "%" in str(addr)):
+                            or any(addr in net for net in networks) or "%" in str(addr)):
                         return None
                     found.add(str(addr))
                 return found
@@ -722,11 +801,21 @@ class Probes:
                 return None
 
         jobs = [(name, v) for name in result for v in (4, 6)]
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            for (name, version), records in zip(jobs, pool.map(one, jobs)):
-                if records is not None:
-                    result.confirmed.add((name, version))
-                    result[name].extend(sorted(records))
+        if not current():
+            return result
+        # Do not queue the next batch until the preceding path is rechecked.
+        # A late response may add deny addresses, but cannot refresh proof.
+        width = 16
+        with ThreadPoolExecutor(max_workers=width) as pool:
+            for i in range(0, len(jobs), width):
+                batch = jobs[i:i + width]
+                for (name, version), records in zip(batch, pool.map(one, batch)):
+                    if records is not None:
+                        result.confirmed.add((name, version))
+                        result[name].extend(sorted(records))
+                if not current():
+                    result.confirmed.clear()
+                    break
         return result
 
     def dns_ok(self, name="www.apple.com"):

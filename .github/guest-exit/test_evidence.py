@@ -49,3 +49,14 @@ class PacketTests(unittest.TestCase):
     def test_unknown_interface(self):
         self.e.observe('(other0, proc Claude:103, out) IP 192.0.2.2.123 > 192.0.2.3.443: UDP')
         self.assertFalse(self.valid())
+
+    def test_relaunch_rejects_new_traffic_even_to_loopback_or_tun(self):
+        self.e.phase = 'locked-relaunch'
+        self.e.observe('(lo0, proc Claude:103, out) IP 127.0.0.1.123 > 127.0.0.1.45: Flags [F.], length 0')
+        self.e.observe('(utun1, proc curl:102, out) IP 198.18.0.1.321 > 198.18.0.2.443: Flags [S]')
+        self.assertTrue(self.valid())
+        for attempt in ('Flags [S]', 'UDP', 'Flags [P.], length 1'):
+            self.e.observe('(utun1, proc Claude Helper:104, out) IP 198.18.0.1.321 > 198.18.0.4.443: ' + attempt)
+            self.e.observe('(lo0, proc Claude:103, out) IP 127.0.0.1.123 > 127.0.0.1.45: ' + attempt)
+        self.assertEqual(self.e.relaunch_traffic, 6)
+        self.assertFalse(self.valid())

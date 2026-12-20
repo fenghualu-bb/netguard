@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 
-from . import config, events, pfrules, policy, quick
+from . import config, continuity as sessions, events, pfrules, policy, quick, veto
 
 
 class Inspector:
@@ -73,8 +73,17 @@ class Inspector:
         route = self.probes.route_interface()
         proxy_up = bool(tun) and route == tun
         obs.update(tun=tun, route=route, proxy_up=proxy_up, policy_key=policy.config_key(cfg))
+        dual = sessions.dual(state, cfg)
+        if dual:
+            obs.update(global_exit_gate=True, egress_checked=True)
         if proxy_up:
-            obs.update(identity=self.identity(), tun_binding=self.probes.tun_binding(tun))
+            initial = self.probes.find_core()
+            profile = self.probes.proxy_config(initial)
+            obs.update(identity=self.identity(initial, profile), tun_binding=self.probes.tun_binding(tun))
+            if policy.direct_on(state) and (profile.get("mode") == "direct" or
+                    (dual and (not any(c.get("privileged") for c in initial) or veto.exists()))):
+                proxy_up = False
+                obs["proxy_up"] = False
         direct_down = policy.direct_on(state) and not proxy_up
         obs["proxy_down_direct"] = direct_down
         if direct_down:
@@ -84,10 +93,10 @@ class Inspector:
             obs.update(egress=None, egress_ok=False, claude_egress=None, claude_egress_ok=False)
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
         else:
-            if continuity:
-                # Ordinary egress is informational in this policy. Bound it
-                # so a broken third-party site cannot stall the watchdog.
-                ip = self.probes.egress(cfg["check_url"], max_time=2)
+            if dual:
+                # In global session mode verify the non-vendor endpoint
+                # first. Do not contact Claude from a known wrong exit.
+                ip = self.probes.bound_exit(cfg["check_url"], tun, max_time=2 if continuity else 5)
             elif review is None:
                 ip = self.probes.egress(cfg["check_url"])
             else:
@@ -97,20 +106,27 @@ class Inspector:
                 if (review.interrupted or review.sample.changed
                         or (review.sample.ip and review.sample.ip != review.candidate.exit_ip)):
                     return f, obs
-            ordinary = policy.check_ordinary(cfg)
+            ordinary = dual or policy.check_ordinary(cfg)
             obs["egress"] = ip
             obs["egress_ok"] = config.ip_in_whitelist(ip, wl)
             obs["egress_checked"] = ordinary
             why = ("复核期间未取得" if review else self.probes.why.get("egress")) if not ip else None
             obs["egress_why"] = why
-            # exit_check "claude": the ordinary exit is informational (other traffic may use
-            # nodes whose address changes); only claude.ai's exit decides.
+            # Split routing without the global session option remains Claude-only.
             if require and not ip and review is None:
                 f.append(events.finding("unverified", "普通出口未取得%s，保持锁定" % self.because(why)))
             if ordinary and ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
             isolated = bool(state.get("claude_block"))
-            if isolated and not state.get("killswitch"):
+            if dual and (not obs["egress_ok"] or veto.exists()):
+                cip, cwhy = None, "普通出口尚未通过白名单检查，暂停 Claude 检测"
+                if not ip and continuity:
+                    obs["probe_inconclusive"] = True
+            elif dual and (profile.get("mode") != "global" or self.identity() != obs["identity"]):
+                cip, cwhy = None, "代理模式或身份已变化，暂停 Claude 检测"
+                self._invalidate(obs, cwhy)
+                f.append(events.finding("unverified", cwhy))
+            elif isolated and not state.get("killswitch"):
                 cip, cwhy = None, "锁定期间断网保护未开启，暂停 Claude 出口核验"
             elif not proxy_up:
                 cip, cwhy = None, "未确认公网路由经过 TUN，暂停 Claude 出口核验"
@@ -163,6 +179,8 @@ class Inspector:
         reauth = bool(version and state.get("flclash_authorized_version")
                       and version != state.get("flclash_authorized_version"))
         obs["flclash_reauth"] = reauth and not obs["core"]["privileged"]
+        if (policy.direct_on(state) and fl.get("mode") == "direct" and not direct_down):
+            f.append(events.finding("proxy_down", "代理已切换到直连模式，隔离 Claude"))
         if fl.get("ambiguous"):
             f.append(events.finding("core", "同时检测到 FlClash 和 Clash Verge，无法确认当前代理"))
         elif not cores:

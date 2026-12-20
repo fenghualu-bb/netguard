@@ -131,9 +131,18 @@ func delayClaude(conn net.Conn, delay time.Duration, afterConnect func()) net.Co
 	head, err := c.reader.Peek(len(prefix))
 	c.SetReadDeadline(time.Time{})
 	if err == nil && strings.EqualFold(string(head), prefix) {
+		if os.Getenv("GUEST_MODE") == "continuity" {
+			// Guest-only negative control. Record an attempt before forwarding
+			// any bytes, even if CONNECT is subsequently rejected.
+			_ = os.Rename("watch-connect", "connect-seen")
+		}
 		// Let the local proxy finish CONNECT. Stalling before its
 		// acknowledgement can cause a proxy reset instead of a TLS stall.
 		c.afterConnect = func() {
+			// One-shot VM timing barrier. No metadata or bytes are saved.
+			if delay > 0 && os.Getenv("GUEST_MODE") == "continuity" {
+				_ = os.Rename("await-stall", "stall-entered")
+			}
 			time.Sleep(delay)
 			afterConnect()
 		}
@@ -454,7 +463,8 @@ func connect() {
 				delay = 2050 * time.Millisecond
 			}
 			var peer net.Conn = c
-			if delay > 0 {
+			_, watchErr := os.Stat("watch-connect")
+			if delay > 0 || watchErr == nil {
 				peer = delayClaude(c, delay, func() {
 					// A full sample may start before the first quick round.
 					// Only extend the fault after the guest observes revocation.

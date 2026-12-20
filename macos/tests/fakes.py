@@ -223,6 +223,12 @@ class FakeProbes:
     def find_core(self):
         return [dict(c) for c in self.cores]
 
+    def local_path_lost(self, tun, core):
+        return not self.tun or self.route_interface() != tun or not self.cores
+
+    def bound_exit(self, url, tun, max_time=2):
+        return self.egress(url, max_time=max_time)
+
     def tun_interface(self):
         return self.tun
 
@@ -318,4 +324,7 @@ def make_service(testcase, whitelist=("203.0.113.10",), **cfg_overrides):
     svc = Service(cfg=cfg, probes=probes, pf=pfrules.PF(runner=pf_runner), clock=clock,
                   notifier=lambda title, msg, key=None: notes.append((title, msg)),
                   killer=lambda: kills.append(clock()) or 3, sleeper=lambda s: clock.advance(s))
+    # Virtual signal collector has no live process table. Process tests
+    # use the real engine with a separate synthetic snapshot provider.
+    svc.engine.isolation_clear = lambda: True
     return svc, pf_runner, probes, clock, kills, notes

@@ -104,6 +104,14 @@ struct FlowStore {
         defer { close(dir) }
         guard trusted(dir, type: S_IFDIR) != nil else { return false }
 
+        // A local veto can predate the state commit while an exit check is
+        // in flight. Only a missing entry allows evaluation to continue.
+        func noVeto() -> Bool {
+            var info = stat()
+            return fstatat(dir, "exit-veto", &info, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT
+        }
+        guard noVeto() else { return false }
+
         func decode<T: Decodable>(_ name: String) -> T? {
             let fd = openat(dir, name, flags)
             guard fd >= 0 else { return nil }
@@ -126,6 +134,7 @@ struct FlowStore {
         guard let cfg = trusted(fd, type: S_IFREG), cfg.st_size > 0 else { return false }
         let ns = String(format: "%lld%09ld", Int64(cfg.st_mtimespec.tv_sec), cfg.st_mtimespec.tv_nsec)
         let stamp = "\(ns):\(cfg.st_size):\(cfg.st_ino)"
-        return snapshot.permits(status, config: stamp, now: now, uptime: uptime, interfaceExists: interfaceExists)
+        return snapshot.permits(status, config: stamp, now: now, uptime: uptime,
+                                interfaceExists: interfaceExists) && noVeto()
     }
 }

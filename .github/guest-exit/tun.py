@@ -28,6 +28,10 @@ OUTAGE = Path('outage')
 JITTER = Path('jitter')
 STALL = Path('stall')
 HOLD_REVIEW = Path('hold-review')
+AWAIT_STALL = Path('await-stall')
+STALL_ENTERED = Path('stall-entered')
+WATCH_CONNECT = Path('watch-connect')
+CONNECT_SEEN = Path('connect-seen')
 MODE = os.environ.get('GUEST_MODE')
 
 
@@ -40,7 +44,8 @@ def isolated():
             and os.environ.get('GITHUB_RUN_ID') and MODE in ('strict', 'continuity') and os.uname().machine == 'x86_64'
             and Path.cwd() == Path(os.environ['RUNNER_TEMP']).resolve() / 'pair'
             and not d.ROOT.exists() and not HOME.exists() and not d.desktop() and not PROBE.find_core()
-            and not PROBE.tun_interface() and not any(p.exists() for p in (OUTAGE, JITTER, STALL, HOLD_REVIEW)))
+            and not PROBE.tun_interface() and not any(p.exists() for p in
+                (OUTAGE, JITTER, STALL, HOLD_REVIEW, AWAIT_STALL, STALL_ENTERED, WATCH_CONNECT, CONNECT_SEEN)))
 
 
 def fingerprints():
@@ -296,9 +301,9 @@ def launch(core, port, external):
     print('PASS verified launch and app-owned bidirectional Claude TLS flow on guest chain', flush=True)
 
 
-def counter():
+def counter(label=b'ng_anthropic'):
     result = d.private_run(SUDO + ['/sbin/pfctl', '-a', paths.ANCHOR, '-s', 'labels'])
-    counts = [int(line.split()[2]) for line in result.stdout.splitlines() if line.startswith(b'ng_anthropic ')]
+    counts = [int(line.split()[2]) for line in result.stdout.splitlines() if line.startswith(label + b' ')]
     d.require(result.returncode == 0 and counts, 'pf counters')
     return sum(counts)
 
@@ -326,6 +331,12 @@ def assert_isolation(start, seconds):
     d.mark('confirm locked launch refusal')
     rejected = d.private_run([d.NG, 'launch', 'desktop'])
     d.require(rejected.returncode == 2 and '拒绝放行'.encode() in rejected.stderr and not d.desktop(), 'launch allowed')
+    try:
+        d.launcher.Gate(True)
+    except d.launcher.Refused:
+        pass
+    else:
+        d.require(False, 'CLI launch authorized while isolated')
     d.mark('confirm explicit refusal to unlock during outage')
     response = d.private_run(SUDO + [d.NG, 'release'], 125)
     message = (response.stdout + response.stderr).decode('utf8', 'replace')
@@ -334,6 +345,110 @@ def assert_isolation(start, seconds):
           (response.returncode, refusal, locked(), '等待状态锁超时' in message), flush=True)
     d.require(response.returncode == 1 and refusal and locked(), 'no confirmed refusal of unsafe unlock')
     print('PASS relaunch and unsafe release both refused', flush=True)
+
+
+def locked_relaunch(port, capture):
+    """Directly run the signed executable outside the launcher, without login or credentials."""
+    d.require(locked() and not d.desktop(), 'relaunch requires isolation')
+    d.launcher.verify_signature(d.BUNDLE, False)
+    env = {k: os.environ[k] for k in ('USER', 'HOME', 'LOGNAME', 'SHELL', 'TMPDIR', 'PATH', 'LANG')
+           if k in os.environ}
+    capture.phase = 'locked-relaunch'
+    start = time.monotonic()
+    retry = subprocess.Popen([str(d.BUNDLE / 'Contents/MacOS/Claude'), '--proxy-server=http://127.0.0.1:%d' % port],
+                             cwd='/tmp', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env)
+    try:
+        d.require(retry.wait(timeout=3) == -9, 'direct relaunch was not terminated by SIGKILL')
+        d.wait(lambda: not d.desktop(), 3, 'direct relaunch left Desktop helpers')
+        elapsed = time.monotonic() - start
+        d.require(elapsed <= 3, 'delayed enforcement on direct relaunch')
+        for _ in range(12):
+            d.require(locked() and not d.desktop(), 'relaunch left a process or grant')
+            time.sleep(.1)
+        d.require(not capture.relaunch_traffic, 'network attempt on locked relaunch')
+        print('PASS direct signed Desktop relaunch SIGKILL, no helpers, no grant in %.2fs' % elapsed, flush=True)
+    finally:
+        if retry.poll() is None:
+            retry.kill()
+            retry.wait(timeout=5)
+        capture.phase = 'locked'
+
+
+def guest_allowlist(external, *, restore=False):
+    # Keep the one independent proxy and its real HTTPS answers. Change
+    # only which single address this disposable machine accepts. Never send
+    # the address as an argument, publish it, or allow the physical exit.
+    swap = r"""
+import ipaddress, sys
+sys.path.insert(0, sys.argv[1])
+from netguard import config, util
+ip = ipaddress.ip_address(sys.stdin.read().strip())
+assert ip.version == 4 and ip.is_global
+old, new = str(ip), '203.0.113.10'
+if sys.argv[2] == 'restore':
+    old, new = new, old
+with util.StateLock():
+    cfg = config.load()
+    assert cfg['whitelist'] == [old] and cfg['exit_check'] == 'claude'
+    config.save(dict(cfg, whitelist=[new]))
+"""
+    checked(ADMIN + [swap, str(MAC), 'restore' if restore else 'mismatch'],
+            'guest single-address allowlist transition', data=external.encode())
+
+
+def offlist_test(port, external, capture):
+    d.mark('revoke guest permission for the current real independent exit')
+    capture.phase = 'off-list'
+    before, _ = baseline_path()
+    d.require(len(desktop_instance()) == 1 and protected(external), 'no protected app before mismatch')
+    start = time.monotonic()
+    guest_allowlist(external)
+    assert_isolation(start, 20)
+    state = get('state')
+    guard = state['guard']
+    d.require(guard['manual_required'] and guard['triggers'] == before['guard']['triggers'] + 1
+              and set(guard['reason_codes']).intersection({'egress', 'egress_claude'}) and tunnel_up(),
+              'missing manual off-list lock on a live TUN')
+
+    def enforced():
+        info = get('status')
+        d.require(locked() and not d.desktop(), 'lost off-list lock')
+        return (info['phase'] == 'isolated' and info['active_killswitch'] and info['desktop_continuity']
+                and not info['flow_authorized'] and info['whitelist'] == ['203.0.113.10']
+                and info['claude']['count'] == 0 and info['claude']['checked_at'] >= guard['since']
+                and info['observations'].get('egress') == external
+                and info['observations'].get('egress_ok') is False)
+
+    d.wait(enforced, 40, 'no live off-list exit proof or process inventory')
+    # Monitor a full later daemon round in addition to the negative controls.
+    WATCH_CONNECT.touch(exist_ok=False)
+    after = int(time.time())
+    try:
+        d.online()
+        target = PROBE.claude_target(config.DEFAULTS['claude_check_url'])
+        d.require(target and target[2] in get('state')['iso_addresses'], 'missing isolated TUN target')
+        count = counter(b'ng_claude')
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2)
+            d.require(sock.connect_ex((target[2], 443)) != 0, 'off-list TUN connection succeeded')
+        d.require(counter(b'ng_claude') > count, 'missing TUN deny counter')
+        locked_relaunch(port, capture)
+        d.wait(lambda: enforced() and get('status')['observations']['checked_at'] > after,
+               35, 'no fresh off-list daemon round')
+        d.require(WATCH_CONNECT.exists() and not CONNECT_SEEN.exists(), 'claude.ai CONNECT after off-list exit')
+        print('PASS no new claude.ai CONNECT during a full off-list check and direct relaunch', flush=True)
+    finally:
+        WATCH_CONNECT.unlink(missing_ok=True)
+        CONNECT_SEEN.unlink(missing_ok=True)
+    d.require(locked() and tunnel_up(), 'lost off-list lock or proxy')
+    print('PASS real independent exit off the guest allowlist, TUN denied by pf, ordinary HTTPS up', flush=True)
+    capture.phase = 'off-list-recovery'
+    guest_allowlist(external, restore=True)
+    d.require(locked() and get('state')['guard']['manual_required'], 'automatic off-list unlock')
+    recover(external)
+    d.require(not d.desktop(), 'recovery unexpectedly opened Desktop')
+    print('PASS original guest allowlist restored and full manual release gate passed', flush=True)
 
 
 def recover(external, *, auto=False):
@@ -796,6 +911,47 @@ def idle_outage(core, external, capture):
     reconnect_guest(core, external, capture)
 
 
+def pending_outage(core, capture):
+    d.mark('interrupt the TUN during an active TLS stall after launch authorization has been revoked')
+    capture.phase = 'pending-outage'
+    owners = desktop_instance()
+    state, key = baseline_path()
+    d.require(len(owners) == 1, 'no verified session before pending outage')
+
+    def waiting():
+        now, info = get('state'), get('status')
+        d.require(not now['claude_block'] and not now['guard']['lockdown'] and desktop_instance() == owners
+                  and now['guard']['triggers'] == state['guard']['triggers'], 'premature outage')
+        return (info.get('continuity_pending') and not info['flow_authorized']
+                and info['observations'].get('claude_egress_why') == '超时'
+                and not now.get('flow_grant') and direct.path_key(now['guard']['observations']) == key)
+
+    STALL.touch(exist_ok=False)
+    try:
+        HOLD_REVIEW.touch(exist_ok=False)
+        d.wait(waiting, 30, 'no timeout before pending TUN loss')
+        require_launch_refused()
+        WATCH_CONNECT.touch(exist_ok=False)
+        AWAIT_STALL.touch(exist_ok=False)
+        d.wait(lambda: waiting() and STALL_ENTERED.exists(), 25, 'no stalled TLS response before TUN loss')
+        d.require(CONNECT_SEEN.exists() and not WATCH_CONNECT.exists(), 'no positive claude.ai CONNECT control')
+        d.require(tunnel_up() and waiting(), 'premature outage before relay barrier')
+        start = time.monotonic()
+        core.call('listener.stop')
+        d.wait(lambda: not PROBE.tun_interface(), 8, 'TUN still present during pending outage')
+        down = time.monotonic()
+        d.wait(lambda: not d.desktop() and not get('state').get('flow_grant'), 3, 'delayed process stop during stall')
+        elapsed = time.monotonic() - down
+        d.require(elapsed <= 3, 'delayed pending TUN response')
+        print('PASS stalled relay, process tree gone %.2fs after observed TUN loss, no grant' % elapsed, flush=True)
+        assert_isolation(start, 15)
+        d.require('proxy_down' in get('state')['guard']['reason_codes'], 'wrong lock during stalled TUN loss')
+        d.online()
+    finally:
+        for marker in (AWAIT_STALL, STALL_ENTERED, HOLD_REVIEW, STALL, WATCH_CONNECT, CONNECT_SEEN):
+            marker.unlink(missing_ok=True)
+
+
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
     d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
@@ -816,6 +972,8 @@ def exercise(core, port, trace, baseline, external, capture):
     launch(core, port, external)
     if MODE == 'continuity':
         continuity_test(external, capture)
+        offlist_test(port, external, capture)
+        launch(core, port, external)
     else:
         desktop_timeout_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
@@ -834,6 +992,11 @@ def exercise(core, port, trace, baseline, external, capture):
     d.require(locked(), 'lost isolation during negative controls')
     if MODE == 'continuity':
         print('PASS continuity mode still isolated Desktop on real TUN loss', flush=True)
+        locked_relaunch(port, capture)
+        reconnect_guest(core, external, capture)
+        launch(core, port, external)
+        pending_outage(core, capture)
+        d.require(locked() and not d.desktop(), 'isolation lost at end of pending outage')
         return
     reconnect_guest(core, external, capture)
     launch(core, port, external)

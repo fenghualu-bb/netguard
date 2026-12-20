@@ -119,6 +119,24 @@ enum FilterTests {
         check(!permits(4, uptime: 3))
         check(!permits(tun: "utun6"))
         check(!FlowStore(testRoot: root, owner: 0).permits(now: time, interfaceExists: { _ in true }))
+        let veto = dir.appendingPathComponent("exit-veto")
+        try Data().write(to: veto)
+        check(chmod(veto.path, 0) == 0)
+        check(!store.permits(now: time, uptime: 100, interfaceExists: { _ in
+            preconditionFailure("Existing veto must reject before evaluating the interface")
+        }))
+        try FileManager.default.removeItem(at: veto)
+        try FileManager.default.createSymbolicLink(at: veto, withDestinationURL: dir.appendingPathComponent("missing"))
+        check(!permits())
+        try FileManager.default.removeItem(at: veto)
+        var vetoWritten = false
+        check(!store.permits(now: time, uptime: 100, interfaceExists: { _ in
+            vetoWritten = FileManager.default.createFile(atPath: veto.path, contents: Data())
+            return true
+        }))
+        check(vetoWritten)
+        try FileManager.default.removeItem(at: veto)
+        check(permits())
         try Data(contentsOf: dir.appendingPathComponent("locked")).write(to: state)
         check(!permits())
         func patch(_ parent: String?, _ key: String, _ value: Any) throws {

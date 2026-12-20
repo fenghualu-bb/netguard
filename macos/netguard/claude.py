@@ -75,6 +75,25 @@ ROLE_NAMES = {"main": "Claude 桌面版", "helper": "Claude 辅助进程", "upda
 
 
 INLINE_FLAGS = ("-c", "-e", "-m", "-p", "--eval", "--print")
+NODE_OPTIONS_WITH_VALUE = ("-r", "--require", "--loader", "--experimental-loader", "--import",
+                           "--conditions", "-C", "--env-file", "--env-file-if-exists")
+
+
+def _claude_script(argv):
+    """Match the JS entry point only. Script arguments and inline source are user data."""
+    args = iter(argv[1:])
+    for arg in args:
+        if arg in INLINE_FLAGS or arg == "-" or arg.startswith(("--eval=", "--print=", "-e", "-p")):
+            return False
+        if arg in NODE_OPTIONS_WITH_VALUE:
+            next(args, None)
+            continue
+        if arg == "--":
+            arg = next(args, "")
+        elif arg.startswith("-"):
+            continue
+        return "/node_modules/@anthropic-ai/claude-code/" in "/" + os.path.normpath(arg)
+    return False
 
 
 def _program(path, argv):
@@ -113,12 +132,21 @@ def role(path, argv, roots):
             return "main" if os.path.dirname(path) == root + "/Contents/MacOS" else "helper"
     if USER_APP.match(path):
         return "helper"
+    # A downloaded copy or an App Translocation mount need not live in
+    # /Applications. Match its main and embedded helpers even after reparenting.
+    if path.endswith("/Claude.app/Contents/MacOS/Claude"):
+        return "main"
+    if "/Claude.app/Contents/Frameworks/" in path:
+        name = os.path.basename(path)
+        if name == "ShipIt":
+            return "updater"
+        if name.startswith("Claude Helper") and path.endswith("/%s.app/Contents/MacOS/%s" % (name, name)):
+            return "helper"
     if path.startswith("/Users/") and "/Library/Application Support/Claude/" in path:
         return "helper"  # Desktop-managed binaries, e.g. its built-in Claude Code
     if any(f in path for f in CLI_FRAGMENTS) or os.path.basename(path) == "claude":
         return "cli"
-    if os.path.basename(path).lower() in SCRIPT_RUNTIMES and any(
-            "/node_modules/@anthropic-ai/claude-code/" in a for a in argv[1:4]):
+    if os.path.basename(path).lower() in SCRIPT_RUNTIMES and _claude_script(argv):
         return "cli"
     return None
 
@@ -159,6 +187,8 @@ class Engine:
         self.batch = {"cleaned": [], "failed": []}
         self.last_cleanup = None
         self.isolation_failures = 0
+        self._last_desktops = set()
+        self._frozen_desktops = None
         self.last = {"main_running": False, "entries": [], "at": 0}
         # Which processes Claude started is known only while their parent lives. Persisting the
         # tracked identities lets a restarted daemon (an upgrade) still recognise children that
@@ -203,9 +233,13 @@ class Engine:
     # ---------------------------------------------------------------- classify
     def _argv(self, row):
         key = identity(row)
-        if key not in self.args_cache:
-            self.args_cache[key] = self.args_of(row["pid"])
-        return self.args_cache[key]
+        if key in self.args_cache:
+            return self.args_cache[key]
+        args = self.args_of(row["pid"])
+        # KERN_PROCARGS2 can fail transiently at exec. Retry next scan.
+        if args and procs_mod.valid_start(row.get("start")):
+            self.args_cache[key] = args
+        return args
 
     def roots(self):
         now = self.clock()
@@ -232,7 +266,7 @@ class Engine:
             kind = role(row["path"], argv, roots)
             if kind:
                 found[key] = {"row": row, "role": kind, "origin": "cli" if kind == "cli" else "desktop"}
-            elif key in self.tracked:
+            elif key in self.tracked and procs_mod.valid_start(row.get("start")):
                 found[key] = {"row": row, "role": "descendant", "origin": self.tracked[key]}
             elif row["ppid"] > 1:
                 children.setdefault(row["ppid"], []).append((key, row))
@@ -240,7 +274,8 @@ class Engine:
         self.args_cache = {k: v for k, v in self.args_cache.items() if k in live}
         self._follow_children(found, children)
         for key, entry in found.items():
-            self.tracked[key] = entry["origin"]
+            if procs_mod.valid_start(key[1]):
+                self.tracked[key] = entry["origin"]
         self._persist()
         entries = sorted(found.values(), key=lambda e: e["row"]["pid"])
         self.last = {"main_running": any(e["role"] == "main" for e in entries), "entries": entries,
@@ -255,6 +290,12 @@ class Engine:
             for key, row in children.pop(parent["row"]["pid"], ()):
                 if row["uid"] != parent["row"]["uid"] or key in found:
                     continue
+                # The kernel table is not atomic. A former parent PID can
+                # have been recycled by the time we read the parent's row.
+                parent_start, child_start = parent["row"].get("start"), row.get("start")
+                if (not procs_mod.valid_start(parent_start) or not procs_mod.valid_start(child_start)
+                        or parent_start > child_start):
+                    continue
                 argv = self._argv(row) if os.path.basename(row["path"]).lower().startswith(INTERPRETERS) else ()
                 if excluded(row["path"], argv):
                     continue
@@ -263,24 +304,105 @@ class Engine:
                 pending.append(entry)
 
     # ---------------------------------------------------------------- isolation
-    def isolate_now(self):
-        """SIGKILL every Claude process at once (like Windows Stop-Process -Force)."""
+    def isolation_clear(self):
+        """Recheck the live table before release. Never signal or trust cached counts."""
         with self.lock:
-            entries = self.classify()["entries"]
-            self.attempts.clear()
-            self.residual_since = None
-            killed = 0
-            self.isolation_failures = 0
+            try:
+                rows = self.snapshot()
+                if not rows:
+                    raise OSError("empty process table")
+                return not self.classify(rows)["entries"]
+            except Exception:
+                # Keep prior entries for diagnostics but invalidate the timestamp.
+                self.last["at"] = 0
+                return False
+
+    def reset_continuity(self):
+        """Clear the in-memory session boundary when normal operation resumes."""
+        with self.lock:
+            self._frozen_desktops = None
+            self._last_desktops.clear()
+
+    @staticmethod
+    def _desktops(entries, uid):
+        return {identity(e["row"]) for e in entries
+                if e["role"] == "main" and e["row"]["uid"] == uid
+                and procs_mod.valid_start(e["row"].get("start"))}
+
+    def _continuity_targets(self, console_uid):
+        rows = self.snapshot()
+        if not rows:
+            raise OSError("empty process table")
+        entries = self.classify(rows)["entries"]
+        current = self._desktops(entries, console_uid)
+        if self._frozen_desktops is None:
+            # A legitimate launch may have just missed the last normal scan.
+            # Once frozen, even an empty set stays frozen until recovery.
+            self._frozen_desktops = self._last_desktops or current
+        self._frozen_desktops.intersection_update(current)
+        allowed = set(self._frozen_desktops)
+        children = {}
+        for entry in entries:
+            row = entry["row"]
+            if (entry["role"] not in ("main", "updater") and row["uid"] == console_uid
+                    and procs_mod.valid_start(row.get("start"))):
+                children.setdefault(row["ppid"], []).append(identity(row))
+        # Only live links count. A helper or CLI with a desktop-looking path
+        # cannot claim the existing session without being part of its tree.
+        pending = deque(allowed)
+        while pending:
+            pid, start, _ = pending.popleft()
+            for child in children.pop(pid, ()):
+                if child[1] >= start and child not in allowed:
+                    allowed.add(child)
+                    pending.append(child)
+        return [e for e in entries if identity(e["row"]) not in allowed]
+
+    def continuity_step(self, console_uid):
+        """Keep only the original live desktop trees while exit checks are pending."""
+        with self.lock:
+            try:
+                if type(console_uid) is not int or console_uid <= 0:
+                    raise OSError("console user unavailable")
+                return self._end_targets(lambda: self._continuity_targets(console_uid))
+            except Exception:
+                self.isolation_failures = 1
+                self.last["at"] = 0
+                raise
+
+    def isolate_now(self):
+        """End known targets, catch immediate relaunches, then publish observed survivors."""
+        with self.lock:
+            self.reset_continuity()
+            return self._end_targets(lambda: self.classify()["entries"])
+
+    def _end_targets(self, targets):
+        entries = targets()
+        self.attempts.clear()
+        self.residual_since = None
+        killed = 0
+        attempted = set()
+        # Bound work even when a launcher continuously respawns Claude.
+        # A successful signal is not proof of exit. Only a fresh snapshot
+        # can clear a survivor; later enforcer ticks retry any remaining PID.
+        for _ in range(2):
+            if not entries:
+                break
             for entry in entries:
+                row = entry["row"]
+                key = identity(row)
+                if key in attempted or not procs_mod.valid_start(row.get("start")):
+                    continue
+                attempted.add(key)
                 try:
-                    result = self.sender(entry["row"], signal.SIGKILL)
-                except OSError as exc:
-                    result = exc.errno or errno.EIO
+                    result = self.sender(row, signal.SIGKILL)
+                except OSError:
+                    continue
                 if result == 0:
                     killed += 1
-                elif result != errno.ESRCH:
-                    self.isolation_failures += 1
-            return killed
+            entries = targets()
+        self.isolation_failures = len(entries)
+        return killed
 
     # ---------------------------------------------------------------- cleanup after quit
     def cleanup_step(self, console_uid):
@@ -292,7 +414,9 @@ class Engine:
         with self.lock:
             now = self.clock()
             policy = self.cfg.get("claude_cleanup", "full")
+            self.reset_continuity()
             view = self.classify()
+            self._last_desktops = self._desktops(view["entries"], console_uid)
             if policy == "off" or view["main_running"] or console_uid is None:
                 self.attempts.clear()
                 self.residual_since = None

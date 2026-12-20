@@ -83,8 +83,20 @@ class Gate:
         with self.lock:
             return self._verify()
 
+    def check_veto(self):
+        """The watch thread can still be blocked in HTTPS when a local veto lands."""
+        try:
+            (self.root / "exit-veto").lstat()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise Refused("无法确认出口限制状态，拒绝放行。") from exc
+        # A broken symlink or unreadable marker is still a veto.
+        raise Refused("出口保护已阻止 Claude 联网，等待后台重新核验。")
+
     def _verify(self):
         """Read status before state. A newer restrictive commit wins over a green display."""
+        self.check_veto()
         status, _ = read(self.root, "status.json", self.owner)
         snapshot, _ = read(self.root, "state.json", self.owner)
         now = self.clock()
@@ -114,6 +126,7 @@ class Gate:
         obs = guard["observations"]
         verified = guard["last_verified"]
         check(stamp_now == self.stamp and grant == policy.flow_grant(current, guard, self.cfg, self.stamp, now)
+              and (not current["direct"] or direct.recovered(current["direct_check"], obs))
               and self.boot < verified <= guard["last_check"] and status["updated_at"] > self.boot
               and verified >= self.last_verified and re.fullmatch(r"utun[0-9]+", obs["tun"])
               and obs["integrity"]["complete"] is True and obs["integrity"]["token_live"] is True
@@ -130,6 +143,7 @@ class Gate:
         check(bool(obs.get("tun_binding")), "等待后台核实当前 TUN 网卡身份。")
         binding = (obs["identity"], obs["tun"], obs["claude_egress"], obs["tun_binding"])
         check(self.binding is None or binding == self.binding, "代理、隧道或出口已变化，请重新核验后启动。")
+        self.check_veto()
         self.binding = binding
         self.last_verified = verified
         return obs

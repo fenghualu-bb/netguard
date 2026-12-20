@@ -338,9 +338,13 @@ class Resolver(unittest.TestCase):
                 data["Answer"] = [{"type": 1, "data": GOOD}]
             else:
                 data.update(errors or {})
-            return subprocess.CompletedProcess(args, 0, json.dumps(data))
+            return subprocess.CompletedProcess(args, 0, json.dumps(data) + "\n200")
         cfg = config.validate({})
-        answers = probes.Probes(cfg, runner=run).resolve_public([HOST])
+        with patch.object(probes.Probes, "tun_interface", return_value="utun5"), \
+                patch.object(probes.Probes, "tun_binding", return_value="instance"), \
+                patch.object(probes.Probes, "route_interface", return_value="utun5"), \
+                patch.object(probes.Probes, "claude_target", return_value=("utun5", "cloudflare-dns.com", "198.18.0.8")):
+            answers = probes.Probes(cfg, runner=run).resolve_public([HOST])
         return direct.assess(answers, cfg, 1, 'doh')
 
     def test_clean_empty_aaaa_is_valid_but_not_a_timeout_or_unrelated_reply(self):

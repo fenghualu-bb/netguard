@@ -37,6 +37,7 @@ class Evidence:
         self.dns = self.daemon_dns = self.dns_control = 0
         self.unknown = 0
         self.loopback = self.tun_control = 0
+        self.relaunch_traffic = 0
 
     def observe(self, line):
         if not OUT.search(line):
@@ -47,6 +48,9 @@ class Evidence:
         if TUN.search(line) and re.search(r'\bproc(?:ess)?\s+curl\b', line) and '.443:' in line:
             self.tun_control += 1
         if APP.search(line):
+            if self.phase == 'locked-relaunch' and ('Flags [S]' in line or 'UDP' in line
+                                                     or re.search(r'length [1-9]', line)):
+                self.relaunch_traffic += 1
             if physical:
                 self.physical_app += 1
                 self.counts[self.phase, 'app', category(line, self.networks)] += 1
@@ -71,6 +75,7 @@ class Evidence:
         for key, count in sorted(self.counts.items()):
             print('OBS physical', *key, count, flush=True)
         print('OBS desktop_loopback=%d tun_https_control=%d' % (self.loopback, self.tun_control), flush=True)
+        print('OBS locked_relaunch_network_attempts=%d' % self.relaunch_traffic, flush=True)
         print('OBS packets control=%d desktop_tun=%d desktop_physical=%d unknown=%d '
               'dns_control=%d vendor_dns=%d dig_vendor_dns=%d' %
               (self.direct_control, self.tun_app, self.physical_app, self.unknown,
@@ -80,4 +85,4 @@ class Evidence:
     def valid(self, explicit=False):
         traffic = self.loopback and self.tun_control if explicit else self.tun_app
         return self.direct_control and traffic and self.dns_control and not (
-            self.physical_app or self.unknown or self.dns)
+            self.physical_app or self.unknown or self.dns or self.relaunch_traffic)

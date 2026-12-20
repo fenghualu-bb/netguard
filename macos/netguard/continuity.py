@@ -24,6 +24,10 @@ def enabled(cfg):
         return False
 
 
+def dual(state, cfg):
+    return policy.direct_on(state) and enabled(cfg)
+
+
 def eligible(state, guard, cfg):
     return (policy.direct_on(state) and guard["enabled"] and not state["claude_block"]
             and not guard["lockdown"] and not guard["manual_required"]
@@ -50,6 +54,7 @@ def defer(state, guard, obs, findings, started, now):
     integrity = obs.get("integrity") or {}
     check = state.get("direct_check") or {}
     if (not missing(state, obs) or findings or check.get("moved")
+            or (obs.get("egress") and not obs.get("egress_ok"))
             or (obs.get("claude_egress") and not obs.get("claude_egress_ok"))
             or not baseline or baseline > now or guard["check_error"]
             or not policy.fresh(obs.get("checked_at"), now)
