@@ -66,7 +66,6 @@ class Inspector:
             changes = self.confirm_path(obs)
             if changes:
                 findings.extend(changes)
-                findings.append(events.finding("unverified", "复核期间代理路径改变"))
                 break
             left = deadline - time.monotonic()
             if left < .5:
@@ -162,18 +161,22 @@ class Inspector:
             if policy.check_ordinary(cfg) and ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
             isolated = bool(state.get("claude_block"))
+            veto_only = dual and continuity and not ip and not f and not isolated
             pair = dual and ip and (not obs["egress_ok"] or require or
                                     (previous is not None and (previous.get("egress") != ip
+                                     or (previous.get("continuity_pending") and previous.get("ordinary_review"))
                                      or previous.get("ordinary_review") in ("pending", "failed"))))
-            if pair:
+            if pair or veto_only:
                 obs["ordinary_review"] = "pending"
+                if veto_only:
+                    obs["probe_inconclusive"] = True
                 if pause:
                     core = next((c for c in initial if c.get("privileged")), {})
                     obs["core"] = {k: core.get(k) for k in ("uid", "gid", "pid", "start", "privileged")}
                     obs["core"].update(running=bool(core), client=profile.get("client"))
                     obs["flclash"] = profile
                     pause(obs)
-            if dual and (not ip or not wl or veto.exists() or f):
+            if dual and ((not ip and not veto_only) or not wl or veto.exists() or f):
                 cip, cwhy = None, "无法确认普通出口或本机路径，暂停 Claude 检测"
                 if not ip and continuity:
                     obs["probe_inconclusive"] = True
@@ -221,6 +224,10 @@ class Inspector:
                     obs["probe_inconclusive"] = True
                 elif sample.changed or not cip:
                     f.append(events.finding("unverified", "出口核验异常%s" % self.because(cwhy)))
+                if veto_only and cip and config.ip_in_whitelist(cip, wl):
+                    # Still catch a real Claude veto during a prolonged outage of the ordinary site.
+                    # One good answer alone can never authorize, even during recovery.
+                    cip, cwhy = None, "普通出口未取得，等待完整复核"
             else:
                 cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=isolated)
                 cwhy = self.probes.why.get("claude") if not cip else None
@@ -348,7 +355,9 @@ class Inspector:
         if dual and proxy_up and (veto.exists() or not privileged or not self.probes.isolated_proxy()):
             if not any(item["key"] == "proxy_down" for item in f):
                 f.append(events.finding("proxy_down", "核验期间代理内核或本机监听端口已断开"))
-        if dual and proxy_up and obs.get("path_changed") and not any(item["key"] in policy.IMMEDIATE for item in f):
+        if (dual and proxy_up and obs.get("path_changed")
+                and not any(item["key"] in policy.IMMEDIATE for item in f)
+                and not any(item["key"] == "tun" for item in f)):
             f.append(events.finding("unverified", "复核期间隧道或代理身份已变化"))
         if len(cores) > 1 and not fl.get("ambiguous"):
             f.append(events.finding("core", "未确认唯一运行的代理内核"))

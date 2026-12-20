@@ -75,6 +75,9 @@ class Gate:
         self.port = None
         self.last_verified = 0
         self.review = None
+        self.review_id = None
+        self.past_reviews = {}
+        self.state_stamp = None
         self.generation = 0
         self.triggers = None
         directory = root.lstat()
@@ -104,7 +107,7 @@ class Gate:
         # A broken symlink or unreadable marker is still a veto.
         raise Refused("出口保护已阻止 Claude 联网，等待后台重新核验。")
 
-    def _review_transition(self, snapshot, status, now):
+    def _review_transition(self, snapshot, status, now, review_id):
         """Keep a single CLI alive through the two atomic state/status handoffs.
 
         Only the state file can begin a pause or supply the new grant. A lagging
@@ -113,8 +116,14 @@ class Gate:
         displayed = (status or {}).get("observations") or {}
         waiting = ((snapshot.get("guard") or {}).get("observations") or {}).get("ordinary_review_active") is True
         stale_view = displayed.get("ordinary_review_active") is True
-        if not (waiting or stale_view or self.review):
+        displayed_id = ((status or {}).get("guard") or {}).get("ordinary_review_id")
+        if not (waiting or stale_view or self.review or review_id != self.review_id):
+            check(displayed_id == self.review_id, "复核编号不一致。")
             return
+        # A whole pause can pass between two polls. Its persistent id must
+        # invalidate the prior generation even if both reads were green.
+        check(review_id and review_id != self.review_id and review_id not in self.past_reviews
+              and displayed_id in (self.review_id, review_id), "复核编号缺失或已失效。")
         check(status and "guard" in snapshot and (waiting or snapshot.get("flow_grant")), "复核未通过。")
         current, guard = state.decode(dict(snapshot))
         obs = guard["observations"]
@@ -144,7 +153,7 @@ class Gate:
               and self.last_verified <= at <= now < at + 10,
               "复核期间原授权、代理路径或防护已失效。")
         if stale_view:
-            check(status["phase"] == "unverified" and not status["flow_authorized"]
+            check(displayed_id == review_id and status["phase"] == "unverified" and not status["flow_authorized"]
                   and displayed.get("ordinary_review") == "pending" and displayed.get("checked_at") == at,
                   "复核状态不一致。")
         else:
@@ -162,11 +171,11 @@ class Gate:
                   "复核未通过或原出口已变化。")
         if not self.review:
             self.generation += 1  # No previously opened connection may resume.
-            self.review = (at, obs["egress"], time.monotonic() + (at + 10 - now))
-        check(self.review[:2] == (at, obs["egress"]) and time.monotonic() < self.review[2],
+            self.review = (at, obs["egress"], review_id, time.monotonic() + (at + 10 - now))
+        check(self.review[:3] == (at, obs["egress"], review_id) and time.monotonic() < self.review[3],
               "出口复核已过期。")
         self.check_veto()
-        if waiting or stale_view:
+        if waiting or stale_view or displayed_id != review_id:
             raise ReviewPaused(obs)
         check(all(displayed.get(k) == obs[k] for k in ("checked_at", "ordinary_review", "egress",
                   "claude_confirmation", "claude_egress", "identity", "tun", "tun_binding")),
@@ -176,11 +185,18 @@ class Gate:
         """Read status before state. A newer restrictive commit wins over a green display."""
         self.check_veto()
         status, _ = read(self.root, "status.json", self.owner)
-        snapshot, _ = read(self.root, "state.json", self.owner)
+        snapshot, state_stamp = read(self.root, "state.json", self.owner)
         now = self.clock()
         status = policy.status_view(status, now)
-        if self.code and self.binding:
-            self._review_transition(snapshot, status, now)
+        review_id = (snapshot.get("guard") or {}).get("ordinary_review_id")
+        if self.code:
+            check(review_id is None or (isinstance(review_id, str) and re.fullmatch("[0-9a-f]{32}", review_id)),
+                  "复核编号无效。")
+            if self.binding:
+                self._review_transition(snapshot, status, now, review_id)
+            else:
+                check(((status or {}).get("guard") or {}).get("ordinary_review_id") == review_id,
+                      "复核交接未完成。")
         check(status and status.get("status_version") == 2 and status.get("phase") == "protected"
               and status.get("pending") is None and status.get("claude_block") is False,
               "保护未就绪或检查已过期。请查看 NetGuard 概览，等待核验通过。")
@@ -224,16 +240,29 @@ class Gate:
         binding = (obs["identity"], obs["tun"], obs["claude_egress"], obs["tun_binding"])
         check(self.binding is None or binding == self.binding, "代理、隧道或出口已变化，请重新核验后启动。")
         self.check_veto()
+        if self.code and self.review_id and self.review_id != review_id:
+            # Older grants also fail the monotonic verification time check below.
+            self.past_reviews = {k: t for k, t in self.past_reviews.items() if policy.fresh(t, now)}
+            self.past_reviews[self.review_id] = self.last_verified
+        self.review_id = review_id
         self.binding = binding
         self.last_verified = verified
         self.triggers = guard["triggers"]
         self.review = None
+        self.state_stamp = state_stamp
         return obs
 
+    def verify_if_changed(self):
+        if self.state_stamp != stamp((self.root / "state.json").lstat()):
+            self.verify()
+
     def refresh(self):
-        obs = self.verify()
+        with self.lock:
+            obs = self._verify()
+            generation = self.generation
         self.check_live(obs)
         self.verify()
+        return generation
 
     def check_live(self, obs):
         p = self.probe

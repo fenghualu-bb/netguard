@@ -14,6 +14,7 @@ macOS-specific safety (the reason a previous attempt left the Mac offline):
 """
 import ipaddress
 import os
+import secrets
 import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util, veto
@@ -98,7 +99,7 @@ class Service:
                        [events.finding("anthropic_moved", "主站地址不在官方网段")])
         return changed
 
-    def _consume_direct(self, state, guard):
+    def _consume_direct(self, state, guard, *, reviewing=False):
         """Persist evidence before any slow action. A failed pf write cannot revive a grant."""
         def same_path(origin):
             return (not self._config_error and self._cfg_stamp == self._config_stamp()
@@ -114,7 +115,17 @@ class Service:
             guard["last_verified"] = 0
             if guard["lockdown"]:
                 guard["manual_required"] = True
-        snapshots.commit(state, guard, resampling=not self._fast_finding and domains.confirmed(state["direct_check"]))
+        resampling = not self._fast_finding and domains.confirmed(state["direct_check"])
+        view = guard
+        if reviewing and resampling and not changed:
+            # Do not replace an in-flight denial by an older green view when
+            # asynchronous DNS merely refreshed the same policy and path.
+            _, waiting, issued = snapshots.read_with_grant()
+            if (not issued and waiting.get("ordinary_review_id") == guard.get("ordinary_review_id")
+                    and waiting["observations"].get("ordinary_review_active")
+                    and domains.recovered(state["direct_check"], waiting["observations"])):
+                view = waiting
+        snapshots.commit(state, view, resampling=resampling)
         return True
 
     def direct_housekeeping(self, state, obs):
@@ -649,6 +660,8 @@ class Service:
 
     def _pause_ordinary_review(self, state, guard, obs, integ, issued):
         """Withdraw the grant before either vendor request, retaining local outage evidence."""
+        # Even a client that sleeps through the entire review must retire old tunnels.
+        guard["ordinary_review_id"] = secrets.token_hex(16)
         active = bool(issued and integ["complete"] and integ.get("token_live")
                       and not policy.path_replaced(guard["observations"], obs)
                       and self._cfg_stamp == self._config_stamp()
@@ -735,7 +748,9 @@ class Service:
                 findings, obs = self.inspector().observe(state, integ, vendor_locked=True)
             else:
                 findings, obs = self.observe(state, integ)
-            self._confirm_outage(state, obs, findings)
+            if (not self._confirm_outage(state, obs, findings) and prefer_session and obs.get("path_changed")
+                    and not any(f["key"] in policy.IMMEDIATE for f in findings)):
+                findings.append(events.finding("unverified", "核验期间路径变化"))
             if veto.watching(state, guard):
                 self._loss.append(findings)
             if obs.get("ordinary_review") == "verified" and not findings:
@@ -770,7 +785,8 @@ class Service:
             elif self.direct_on(state):
                 self._direct.paused = True
             obs["dns_block"] = bool(state.get("dns_block"))
-            if self._consume_direct(state, guard):
+            if self._consume_direct(state, guard, reviewing=prefer_session and not findings
+                                     and obs.get("ordinary_review") == "verified"):
                 self._check_direct(state, guard, findings)
                 if not any(f["key"] in policy.IMMEDIATE for f in findings):
                     integ = self.ensure_rules(state)
@@ -807,6 +823,7 @@ class Service:
                              observations=obs, duration=round(self.clock() - started, 1))
                 self._lock(state, guard, findings)
                 return guard
+            baseline = guard["last_verified"] or guard.get("watchdog_verified", 0)
             policy.record_sample(state, guard, self.cfg, obs, findings, started, self.clock())
             # Never let settling, grace or a later good probe hide a new risk.
             retry = self._timeout_recovery
@@ -863,23 +880,30 @@ class Service:
             else:
                 if guard["bad_streak"] == 1 and not state["claude_block"]:
                     events.add("suspect", "发现异常，等待同类异常再次确认", findings)
-                if self._publish_decision(state, guard) and was_waiting:
+                if self._publish_decision(state, guard, baseline=baseline) and was_waiting:
                     events.add("recovered", "Claude 出口和防护已重新核验，可通过 NetGuard 启动")
             return guard
 
-    def _publish_decision(self, state, guard, *, review=None):
+    def _publish_decision(self, state, guard, *, review=None, baseline=0):
         """Recheck the live path after bookkeeping, at the single grant writer."""
         now = self.clock()
         obs = guard["observations"]
         grant = policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, now)
         if grant:
+            dual = obs.get("ordinary_policy") == "confirm_claude"
+            listening = not dual or self.probes.isolated_proxy()
             changed = self.inspector().confirm_path(obs)
+            if not listening:
+                changed.append(events.finding("proxy_down", "授权前代理监听端口已断开"))
+            if dual and not continuity.dual(state, self.cfg):
+                changed.append(events.finding("unverified", "授权前保护策略发生变化"))
             if self._config_stamp() != self._cfg_stamp or not policy.fresh(obs["checked_at"], self.clock()):
                 changed.append(events.finding("unverified", "设置变化或出口核验过期"))
             if review and (changed or not review.valid() or review.remaining() <= 0):
                 return False
             if changed:
-                if not self._confirm_outage(state, obs, changed):
+                if (not self._confirm_outage(state, obs, changed)
+                        and not any(f["key"] in policy.IMMEDIATE for f in changed)):
                     changed.append(events.finding("unverified", "发布前核验失效"))
                 guard.update(last_verified=0, last_findings=[x["text"] for x in changed])
                 self._lock(state, guard, changed)
@@ -898,6 +922,17 @@ class Service:
             urgent = []
             self._loss.append(urgent)
             self._lock(state, guard, urgent)
+            return False
+        if (grant and obs.get("ordinary_review") == "verified"
+                and self._route_events and self._route_events.wait(.001)):
+            # A notification alone need not mean an outage. Discard the pair
+            # and immediately resample instead of promoting either result.
+            self._path_changed = self._resample = True
+            obs.pop("claude_confirmation", None)
+            obs.update(ordinary_review="pending", continuity_pending=True, claude_egress=None,
+                       claude_egress_ok=False, claude_egress_why="路由通知，重新核验 Claude 出口")
+            guard.update(last_verified=0, watchdog_verified=baseline)
+            snapshots.commit(state, guard)
             return False
         snapshots.commit(state, guard, flow_grant=grant)
         return bool(grant)
@@ -1179,6 +1214,9 @@ class Service:
             findings.append(events.finding("unverified", "复核已失效或出口发生变化，保持隔离"))
         if not findings and (self._config_stamp() != self._cfg_stamp or self.inspector().identity() != obs["identity"]):
             findings.append(events.finding("core", "代理或设置发生变化，保持锁定"))
+        dual = obs.get("ordinary_policy") == "confirm_claude"
+        if not findings and dual and (not self.probes.isolated_proxy() or not continuity.dual(state, self.cfg)):
+            findings.append(events.finding("proxy_down", "解除前代理或保护设置变化，保持隔离"))
         if not findings and (state.get("iso_tun") != obs.get("tun") or
                              state.get("iso_identity") != obs.get("identity") or
                              state.get("iso_binding") != obs.get("tun_binding") or
@@ -1205,7 +1243,10 @@ class Service:
                     or (self.probes.tun_interface(), self.probes.route_interface()) != (obs["tun"], obs["route"])
                     or self.inspector().confirm_path(obs)
                     or (retry and not self._recheck_current(retry))
-                    or self._loss.active() or not self._clear_for_release()
+                    or not self._clear_for_release()
+                    or (dual and (not self.probes.isolated_proxy() or not continuity.dual(state, self.cfg)
+                                  or (self._route_events and self._route_events.wait(.001))))
+                    or self._loss.active()
                     or not policy.verified(obs, self.clock()) or self._config_stamp() != self._cfg_stamp):
                 raise UserError("核验期间网络、进程或设置发生变化，保持隔离")
             snapshots.commit(target, released)

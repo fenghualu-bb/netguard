@@ -121,9 +121,8 @@ class Relay:
             raise
 
     def renew(self):
-        generation = self.gate.generation
         try:
-            self.gate.refresh()
+            generation = self.gate.refresh()
         except ReviewPaused as pause:
             if self.client is None:
                 raise  # Never start a new CLI during a review.
@@ -143,7 +142,18 @@ class Relay:
             return
 
     def forwarding(self, generation):
-        return self.live() and self.authorized == generation == self.gate.generation
+        if not self.live() or self.authorized != generation or generation != self.gate.generation:
+            return False
+        # Check atomic replacements before each payload, independently of
+        # the supervisor's polling cadence. Never forward on a lagging view.
+        try:
+            self.gate.verify_if_changed()
+        except ReviewPaused:
+            return False
+        except Exception:
+            self.stop.set()
+            return False
+        return self.authorized == generation == self.gate.generation and self.live()
 
     def monitor(self):
         """Route and process probes may block. Never delay the main grant watchdog for them."""

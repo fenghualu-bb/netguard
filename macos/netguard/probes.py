@@ -563,7 +563,7 @@ class Probes:
             if probe.tun_interface() != tun or probe.route_interface() != tun:
                 return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True)
             return quick.Sample(stages=stages, reason="TUN 解析超时",
-                                inconclusive=not stop.is_set() and time.monotonic() < deadline)
+                                inconclusive=not stop.is_set() and started < deadline)
         # The overlapping retry has a longer budget. Reserve time for curl
         # startup, the final route lookup and dispatch even on a busy host.
         reserve = stop.reserve(resolved) if isinstance(stop, quick.Round) else .200
@@ -571,7 +571,8 @@ class Probes:
             reserve += .135
         left = deadline - time.monotonic() - reserve
         if stop.is_set() or left < 0.05:
-            return quick.Sample(stages=stages, reason="解析耗时过长")
+            return quick.Sample(stages=stages, reason="解析耗时过长",
+                                inconclusive=continuity and not stop.is_set() and started < deadline)
         # Use the same unique TUN answer and certificate-verified hostname as
         # full verification. Do not let curl follow redirects or reuse a proxy.
         if not re.fullmatch(r"utun[0-9]+", tun or ""):

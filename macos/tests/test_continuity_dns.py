@@ -2,6 +2,7 @@
 import subprocess
 import time
 import unittest
+from unittest import mock
 
 from netguard import config, paths, probes, quick
 
@@ -83,3 +84,14 @@ class ContinuityDNS(unittest.TestCase):
         self.assertEqual(called, [paths.DIG, paths.CURL])
         self.assertEqual(sample.ip, GOOD)
         self.assertFalse(sample.inconclusive or sample.changed)
+
+    def test_second_lookup_overruns_remaining_budget_without_new_authority(self):
+        for addr in (None, ANSWER):
+            probe = probes.Probes(config.validate({"whitelist": [GOOD]}), mock.Mock())
+            with mock.patch.object(probes.Probes, "claude_target", return_value=("utun5", "claude.ai", addr)), \
+                    mock.patch.object(probes.Probes, "tun_interface", return_value="utun5"), \
+                    mock.patch.object(probes.Probes, "route_interface", return_value="utun5"), \
+                    mock.patch.object(probes.time, "monotonic", side_effect=[0, 1.7, 1.8]):
+                sample = probe.quick_trace("https://claude.ai", "utun5", 1.5, quick.Round(), continuity=True)
+            self.assertTrue(sample.inconclusive and not sample.ip and not sample.changed)
+            probe.runner.assert_not_called()

@@ -1,7 +1,9 @@
 """Evaluate only the disposable Mac's outbound packet metadata. Never print packet data."""
 from collections import Counter
 import ipaddress
+import os
 import re
+import time
 
 PHYSICAL = re.compile(r'\b(?:en|bridge)\d+\b')
 TUN = re.compile(r'\butun\d+\b')
@@ -9,6 +11,21 @@ APP = re.compile(r'\bproc(?:ess)?\s+Claude\b', re.I)
 OUT = re.compile(r'\bout(?:bound)?\b', re.I)
 DNS = re.compile(r'\.53:.*\b(?:claude(?:\.usercontent)?|anthropic)\.(?:ai|com)\.', re.I)
 TARGET = re.compile(r' > ([\da-f:.]+)(?:%\w+)?\.(\d+):', re.I)
+QUESTION = re.compile(r'\b(A|AAAA|HTTPS|SVCB|TYPE65)\?\s+(\S+)', re.I)
+
+
+def dns_detail(line, first_app):
+    # Fixed labels only. The capture proves a sender, not the initiating client.
+    match = QUESTION.search(line)
+    kind, host = (match[1].upper(), match[2].lower().rstrip('.')) if match else ('unknown', '')
+    group = {'claude.ai': 'primary', 'api.claude.ai': 'api', 'api.anthropic.com': 'api',
+             'desktop-app-updates.anthropic.com': 'updater', 'events.anthropic.com': 'events',
+             'statsig.anthropic.com': 'metrics'}.get(host, 'other')
+    fault = ('stall-entered' if os.path.exists('stall-entered') else
+             'stall-armed' if os.path.exists('stall') else 'no-stall')
+    age = ('before-app-traffic' if first_app is None else
+           'app+%ds' % (int(max(0, time.monotonic() - first_app)) // 5 * 5))
+    return group, kind, fault, age
 
 
 def category(line, networks):
@@ -38,6 +55,8 @@ class Evidence:
         self.unknown = 0
         self.loopback = self.tun_control = 0
         self.relaunch_traffic = 0
+        self.first_app = None
+        self.questions = Counter()
 
     def observe(self, line):
         if not OUT.search(line):
@@ -48,6 +67,8 @@ class Evidence:
         if TUN.search(line) and re.search(r'\bproc(?:ess)?\s+curl\b', line) and '.443:' in line:
             self.tun_control += 1
         if APP.search(line):
+            if self.first_app is None:
+                self.first_app = time.monotonic()
             if self.phase == 'locked-relaunch' and ('Flags [S]' in line or 'UDP' in line
                                                      or re.search(r'length [1-9]', line)):
                 self.relaunch_traffic += 1
@@ -70,10 +91,13 @@ class Evidence:
                 self.counts[self.phase, 'dns', origin] += 1
                 if origin == 'dig':
                     self.daemon_dns += 1
+                self.questions[(self.phase, origin, *dns_detail(line, self.first_app))] += 1
 
     def report(self):
         for key, count in sorted(self.counts.items()):
             print('OBS physical', *key, count, flush=True)
+        for key, count in sorted(self.questions.items()):
+            print('OBS physical DNS detail', *key, count, flush=True)
         print('OBS desktop_loopback=%d tun_https_control=%d' % (self.loopback, self.tun_control), flush=True)
         print('OBS locked_relaunch_network_attempts=%d' % self.relaunch_traffic, flush=True)
         print('OBS packets control=%d desktop_tun=%d desktop_physical=%d unknown=%d '

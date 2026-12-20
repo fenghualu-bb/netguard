@@ -136,6 +136,23 @@ class LaunchGate(unittest.TestCase):
         self.p.egress_ip = "192.0.2.2"
         return relay
 
+    def test_cli_keeps_pending_view_across_benign_dns_refresh(self):
+        relay = self.reviewed_relay()
+        self.s._direct.paused = True
+        commit = state.commit
+        views = []
+        def watch(*args, **kwargs):
+            commit(*args, **kwargs)
+            if kwargs.get("resampling"):
+                views.append(state.read()[1]["observations"].get("ordinary_review_active"))
+            relay.supervise()
+        with mock.patch.object(state, "commit", side_effect=watch):
+            self.s.tick()
+        self.assertEqual(views, [True])
+        self.s.write_status()
+        relay.renew()
+        self.assertTrue(relay.forwarding(self.gate.generation))
+
     def test_cli_waits_without_relay_for_new_matching_grant(self):
         relay = self.reviewed_relay()
         original = self.gate.generation
@@ -176,13 +193,11 @@ class LaunchGate(unittest.TestCase):
         relay = self.reviewed_relay()
         conn = mock.MagicMock()
         conn.recv.return_value = b"pending payload"
-        self.p.quick_trace.side_effect = lambda *a, **kw: relay.supervise() or quick.Sample(ip=self.p.claude_ip)
 
         def ready(*_):
+            # Neither the live monitor nor the supervisor ran during the review.
             self.s.tick()
             self.s.write_status()
-            relay.renew()
-            self.assertTrue(relay.forwarding(self.gate.generation))
             return [conn], [], []
 
         with mock.patch.object(tunnel, "confirm_peer"), mock.patch.object(tunnel, "connect") as connect, \
@@ -193,6 +208,39 @@ class LaunchGate(unittest.TestCase):
             conn.recv.assert_called_once()
             connect.return_value.__enter__.return_value.sendall.assert_not_called()
             self.assertFalse(relay.stop.is_set())
+            self.assertFalse(relay.forwarding(self.gate.generation))
+            relay.renew()
+            self.assertTrue(relay.forwarding(self.gate.generation))
+
+    def test_cli_complete_review_between_polls_revokes_old_generation(self):
+        relay = self.reviewed_relay()
+        for supervise in (True, False):
+            old = self.gate.generation
+            self.s.tick()
+            self.s.write_status()
+            if supervise:
+                relay.supervise()
+                self.assertFalse(relay.forwarding(self.gate.generation))
+            relay.renew()
+            self.assertFalse(relay.forwarding(old))
+            self.assertTrue(relay.forwarding(self.gate.generation))
+
+    def test_cli_missing_or_replayed_review_id_fails_closed(self):
+        relay = self.reviewed_relay()
+        self.s.tick()
+        first = self.s.write_status()["guard"]["ordinary_review_id"]
+        relay.renew()
+        self.s.tick()
+        self.s.write_status()
+        relay.renew()
+        self.assertNotEqual(first, self.gate.review_id)
+        snapshot, guard, grant = state.read_with_grant()
+        for invalid in (None, "not-an-id", first):
+            state.commit(snapshot, dict(guard, ordinary_review_id=invalid), flow_grant=grant)
+            self.s.write_status()
+            with self.assertRaises(Refused):
+                relay.supervise()
+        self.assertFalse(relay.forwarding(self.gate.generation))
 
     def test_cli_requires_both_matching_results_after_review(self):
         relay = self.reviewed_relay()
@@ -412,8 +460,13 @@ class LaunchGate(unittest.TestCase):
         with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
             self.assertEqual(launcher.launch("desktop", []), 0)
             trace.assert_called_once_with(self.gate)
-            self.assertEqual(run.call_args_list[-1].args[0][-2:],
+            self.assertEqual(run.call_args_list[-1].args[0][-3:-1],
                              ["--args", "--proxy-server=http://127.0.0.1:7890"])
+            rules = run.call_args_list[-1].args[0][-1]
+            self.assertTrue(rules.startswith("--host-resolver-rules="))
+            self.assertNotIn("MAP * ~NOTFOUND", rules)
+            self.assertIn("MAP claude.ai ~NOTFOUND", rules)
+            self.assertIn("MAP *.anthropic.com ~NOTFOUND", rules)
             self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign", "/usr/bin/open"])
             self.assertIn("com.anthropic.claudefordesktop", run.call_args_list[0].args[0][3])
             run.reset_mock()

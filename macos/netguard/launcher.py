@@ -113,7 +113,12 @@ def launch(target, args):
             time.sleep(min(.15, remaining))
     if target == "code":
         return supervise(gate, path, args)
-    check(util.run(["/usr/bin/open", str(path), "--args", "--proxy-server=http://127.0.0.1:%d" % gate.port],
+    # Suppress speculative vendor lookups in Chromium. HTTP CONNECT carries
+    # the original host to the authorized proxy. Leave system DNS untouched.
+    hosts = ("claude.ai", "anthropic.com", "claude.com", "claude.usercontent.com")
+    rules = ", ".join("MAP " + prefix + host + " ~NOTFOUND" for host in hosts for prefix in ("", "*."))
+    check(util.run(["/usr/bin/open", str(path), "--args", "--proxy-server=http://127.0.0.1:%d" % gate.port,
+                    "--host-resolver-rules=" + rules],
                    timeout=15).returncode == 0, "系统未能打开 Claude。")
     print("启动前已通过核验，已请求打开 Claude。运行期间由原有防护继续监测。")
     return 0

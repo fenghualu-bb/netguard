@@ -2,6 +2,7 @@
 import contextlib
 import io
 import unittest
+from unittest.mock import patch
 
 from evidence import Evidence
 
@@ -57,6 +58,23 @@ class PacketTests(unittest.TestCase):
     def test_unknown_interface(self):
         self.e.observe('(other0, proc Claude:103, out) IP 192.0.2.2.123 > 192.0.2.3.443: UDP')
         self.assertFalse(self.valid())
+
+    def test_resolver_details_cannot_disclose_questions_or_exempt_traffic(self):
+        self.e.phase = 'ordinary-rotation-stall'
+        self.e.first_app = 100
+        output = io.StringIO()
+        with patch('evidence.os.path.exists', side_effect=lambda p: p == 'stall-entered'), \
+                patch('evidence.time.monotonic', return_value=162):
+            for question in ('AAAA? desktop-app-updates.anthropic.com.', 'HTTPS? api.claude.ai.',
+                             'A? PRIVATE.claude.ai.', 'UNSUPPORTED? PRIVATE.claude.ai.'):
+                self.e.observe('(en0, proc mDNSResponder:71236, out) IP 192.0.2.2.123 > 192.0.2.1.53: 1+ ' + question)
+        with contextlib.redirect_stdout(output):
+            self.assertFalse(self.e.report())
+        self.assertEqual(self.e.dns, 4)
+        for group in ('updater AAAA', 'api HTTPS', 'other A', 'other unknown'):
+            self.assertIn(group + ' stall-entered app+60s 1', output.getvalue())
+        for secret in ('PRIVATE', 'claude.ai', 'anthropic.com', '192.0.2', '71236', 'UNSUPPORTED'):
+            self.assertNotIn(secret, output.getvalue())
 
     def test_relaunch_rejects_new_traffic_even_to_loopback_or_tun(self):
         self.e.phase = 'locked-relaunch'

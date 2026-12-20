@@ -210,7 +210,7 @@ class DualExitTests(unittest.TestCase):
             current, guard, grant = self.sample()
             self.assertFalse(current["claude_block"] or grant or self.kills)
             self.assertTrue(guard["observations"]["continuity_pending"])
-        self.p.quick_trace.assert_not_called()
+        self.assertEqual(self.p.quick_trace.call_count, 5)
         with mock.patch.object(self.s.engine, "continuity_step", return_value=0) as enforce:
             self.enforce_once()
             enforce.assert_called_once()
@@ -247,6 +247,74 @@ class DualExitTests(unittest.TestCase):
         self.p.why["egress_path"] = "unexpected address"
         self.assertTrue(self.sample()[0]["claude_block"])
         self.p.quick_trace.assert_not_called()
+
+    def test_ordinary_timeout_does_not_hide_a_bad_claude_exit(self):
+        self.p.egress_ip = None
+        self.p.quick_trace.return_value = quick.Sample(ip=BAD)
+        st, guard, grant = self.sample()
+        self.p.quick_trace.assert_called_once()
+        self.assertTrue(st["claude_block"] and guard["manual_required"] and self.kills)
+        self.assertIn("egress_claude", guard["reason_codes"])
+        self.assertFalse(grant)
+
+    def test_late_listener_loss_cannot_publish_a_new_grant(self):
+        self.p.egress_ip = BAD
+        grace = self.s.grace_info
+        def disconnect():
+            self.p.isolated_proxy.return_value = None
+            return grace()
+        with mock.patch.object(self.s, "grace_info", side_effect=disconnect):
+            st, guard, grant = self.sample()
+        self.assertTrue(st["claude_block"] and self.kills)
+        self.assertTrue(self.s.proxy_down_artifact(st, guard))
+        self.assertFalse(grant)
+
+    def test_route_event_discards_pair_and_rechecks_without_killing(self):
+        self.p.egress_ip = BAD
+        self.s._route_events = mock.Mock()
+        self.s._route_events.wait.side_effect = [True, False]
+        baseline = state.read()[1]["last_verified"]
+        st, guard, grant = self.sample()
+        self.assertFalse(grant or st["claude_block"] or self.kills or guard["last_verified"])
+        self.assertEqual(guard["watchdog_verified"], baseline)
+        self.assertTrue(self.s._resample and self.s._path_changed)
+        self.assertTrue(self.sample()[2])
+        self.assertEqual(self.p.quick_trace.call_count, 4)
+
+    def test_dns_deferral_requires_another_full_pair_on_recovery(self):
+        jobs = []
+        self.s._spawn = jobs.append
+        self.p.egress_ip = BAD
+        self.p.quick_trace.return_value = quick.Sample(inconclusive=True)
+        self.assertFalse(self.sample()[2])
+        self.p.egress_ip = SECOND
+        self.p.quick_trace.return_value = quick.Sample(ip=SECOND)
+        self.assertFalse(self.sample()[2])
+        jobs.pop()()
+        self.p.quick_trace.reset_mock()
+        self.p.quick_trace.side_effect = [quick.Sample(ip=GOOD), quick.Sample(ip=BAD)]
+        st, guard, grant = self.sample()
+        self.assertEqual(self.p.quick_trace.call_count, 2)
+        self.assertIn("egress_claude", guard["reason_codes"])
+        self.assertTrue(st["claude_block"] and not grant)
+
+    def test_listener_disappears_during_release_restores_isolation(self):
+        self.offlist()
+        self.p.egress_ip = GOOD
+        self.sample()
+        anchor = self.pf.anchor_text
+        apply = self.s.apply_rules
+        def disconnect(*args, **kwargs):
+            result = apply(*args, **kwargs)
+            self.p.isolated_proxy.return_value = None
+            return result
+        with mock.patch.object(self.s, "apply_rules", side_effect=disconnect) as change:
+            with self.assertRaises(service.UserError):
+                self.s.release(out=lambda *_: None)
+            self.assertTrue(change.called)
+        st, guard, grant = state.read_with_grant()
+        self.assertTrue(st["claude_block"] and guard["lockdown"] and not grant)
+        self.assertEqual(anchor, self.pf.anchor_text)
 
     def test_invalid_second_target_cannot_extend_desktop_continuity(self):
         self.p.egress_ip = BAD
@@ -298,7 +366,7 @@ class DualExitTests(unittest.TestCase):
         self.assertTrue(self.s._loss.active() and self.kills)
 
     def test_active_process_accelerates_only_when_verified(self):
-        with mock.patch.object(self.s.engine, "status", return_value={"count": 1}):
+        with mock.patch.object(self.s.engine, "status", return_value=dict(self.s.engine.status(), count=1)):
             self.clock.advance(4)
             self.assertTrue(self.s.fast_egress_due())
             self.p.egress_ip = None
