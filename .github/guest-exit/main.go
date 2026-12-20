@@ -1,4 +1,4 @@
-// One authenticated connection between the two disposable jobs. No credentials,
+// One authenticated guest on a single fixed exit. Only one active session. No credentials,
 // real destinations, response bodies or endpoint details are written to the log.
 package main
 
@@ -219,21 +219,45 @@ func muxConfig() *yamux.Config {
 	return c
 }
 
+// A temporary tunnel can reset even when both VMs are still alive. Permit
+// only the same authenticated guest to reconnect, serially, within a short
+// window. Never increase the total stream budget or the VM lifetime.
+const maxSessions = 3
+const maxStreams = 1600
+
+type allocation struct {
+	active   atomic.Bool
+	sessions atomic.Int32
+	streams  atomic.Int32
+}
+
+func (a *allocation) enter() bool {
+	if !a.active.CompareAndSwap(false, true) {
+		return false
+	}
+	if a.sessions.Add(1) > maxSessions || a.streams.Load() >= maxStreams {
+		a.active.Store(false)
+		return false
+	}
+	return true
+}
+
 func serve() {
 	cfg, _, _ := identity()
 	allowed := map[string]bool{}
 	for _, s := range strings.Fields(string(read("hosts"))) {
 		allowed[s] = true
 	}
-	var active atomic.Bool
-	done := make(chan struct{})
+	var guest allocation
+	done := make(chan struct{}, maxSessions)
+	slots := make(chan struct{}, 64)
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" && r.Method == http.MethodGet {
 			w.Header().Set("Cache-Control", "no-store")
 			fmt.Fprintf(w, "%x", sha256.Sum256(cfg.Certificates[0].Certificate[0]))
 			return
 		}
-		if r.URL.Path != "/ci" || active.Load() {
+		if r.URL.Path != "/ci" || guest.active.Load() {
 			http.NotFound(w, r)
 			return
 		}
@@ -247,22 +271,25 @@ func serve() {
 		secure := tls.Server(conn, cfg)
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
-		if secure.HandshakeContext(ctx) != nil || !active.CompareAndSwap(false, true) {
+		if secure.HandshakeContext(ctx) != nil || !guest.enter() {
 			return
 		}
-		defer close(done)
+		defer func() {
+			guest.active.Store(false)
+			done <- struct{}{}
+		}()
 		session, err := yamux.Server(secure, muxConfig())
 		if err != nil {
 			return
 		}
 		defer session.Close()
 		fmt.Println("PASS one authenticated guest connected")
-		slots := make(chan struct{}, 64)
-		for count := 0; count < 1600; count++ {
+		for guest.streams.Load() < maxStreams {
 			stream, err := session.Accept()
 			if err != nil {
 				return
 			}
+			guest.streams.Add(1)
 			select {
 			case slots <- struct{}{}:
 				go func() { defer func() { <-slots }(); forward(stream, allowed) }()
@@ -274,11 +301,21 @@ func serve() {
 	server := &http.Server{Addr: "127.0.0.1:18941", Handler: http.HandlerFunc(handler),
 		ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
 	go func() { server.ListenAndServe() }()
-	select {
-	case <-done:
-		fmt.Println("PASS authenticated session ended")
-	case <-time.After(23 * time.Minute):
-		log.Fatal("FAIL peer timed out")
+	deadline := time.After(23 * time.Minute)
+	var grace <-chan time.Time
+	for {
+		select {
+		case <-done:
+			grace = time.After(20 * time.Second)
+		case <-grace:
+			if !guest.active.Load() {
+				fmt.Println("PASS authenticated session ended")
+				return
+			}
+			grace = nil
+		case <-deadline:
+			log.Fatal("FAIL peer timed out")
+		}
 	}
 }
 
@@ -376,52 +413,102 @@ func peerAddress(host string) string {
 	return ""
 }
 
+type streamOpener interface{ Open() (net.Conn, error) }
+
+type transportRoute struct {
+	mu      sync.Mutex
+	current streamOpener
+	ready   chan struct{}
+}
+
+func newRoute(session streamOpener) *transportRoute {
+	r := &transportRoute{ready: make(chan struct{})}
+	r.publish(session)
+	return r
+}
+
+func (r *transportRoute) disconnect() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.current = nil
+	r.ready = make(chan struct{})
+}
+
+func (r *transportRoute) publish(session streamOpener) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.current = session
+	close(r.ready)
+}
+
+func (r *transportRoute) open(timeout time.Duration) (net.Conn, error) {
+	r.mu.Lock()
+	ready := r.ready
+	r.mu.Unlock()
+	select {
+	case <-ready:
+		r.mu.Lock()
+		s := r.current
+		r.mu.Unlock()
+		if s != nil {
+			return s.Open()
+		}
+	case <-time.After(timeout):
+	}
+	return nil, fmt.Errorf("no authenticated test channel")
+}
+
 func connect() {
 	cfg, key, _ := identity()
 	plain, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, key, read("peer/route.bin"), label)
 	host, addr, found := strings.Cut(string(plain), "|")
 	ip, parseErr := netip.ParseAddr(addr)
 	check(err == nil && found && hostname.MatchString(host) && parseErr == nil && ip.Is4() && public(ip), "rendezvous")
-	client := peerClient(host, addr)
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
-	defer cancel()
-	var ws *websocket.Conn
-	last := ""
-	for ctx.Err() == nil {
-		var response *http.Response
-		ws, response, err = websocket.Dial(ctx, "wss://"+host+"/ci", &websocket.DialOptions{HTTPClient: client})
-		if err == nil {
-			break
-		}
-		kind := "socket"
-		if response != nil {
-			kind = fmt.Sprintf("HTTP %d", response.StatusCode)
-			response.Body.Close()
-		} else {
-			for _, hint := range []string{"lookup", "timeout", "certificate", "deadline", "refused", "EOF", "reset"} {
-				if strings.Contains(err.Error(), hint) {
-					kind = hint
-					break
+	dial := func(budget time.Duration) *yamux.Session {
+		client := peerClient(host, addr)
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		defer cancel()
+		var ws *websocket.Conn
+		last := ""
+		for ctx.Err() == nil {
+			var response *http.Response
+			ws, response, err = websocket.Dial(ctx, "wss://"+host+"/ci", &websocket.DialOptions{HTTPClient: client})
+			if err == nil {
+				break
+			}
+			kind := "socket"
+			if response != nil {
+				kind = fmt.Sprintf("HTTP %d", response.StatusCode)
+				response.Body.Close()
+			} else {
+				for _, hint := range []string{"lookup", "timeout", "certificate", "deadline", "refused", "EOF", "reset"} {
+					if strings.Contains(err.Error(), hint) {
+						kind = hint
+						break
+					}
 				}
 			}
+			if kind != last {
+				fmt.Println("OBS transport", kind)
+				last = kind
+			}
+			time.Sleep(3 * time.Second)
 		}
-		if kind != last {
-			fmt.Println("OBS transport", kind)
-			last = kind
-		}
-		time.Sleep(3 * time.Second)
+		check(ws != nil && err == nil, "test transport unavailable")
+
+		raw := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
+		ws.SetReadLimit(2 << 20)
+		secure := tls.Client(raw, cfg)
+		check(secure.HandshakeContext(ctx) == nil, "exit identity")
+		session, err := yamux.Client(secure, muxConfig())
+		check(err == nil, "test session")
+
+		_, err = session.Ping()
+		check(err == nil, "peer confirmation")
+
+		return session
 	}
-	check(ws != nil && err == nil, "test transport unavailable")
-	defer ws.CloseNow()
-	raw := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
-	ws.SetReadLimit(2 << 20)
-	secure := tls.Client(raw, cfg)
-	check(secure.HandshakeContext(ctx) == nil, "exit identity")
-	session, err := yamux.Client(secure, muxConfig())
-	check(err == nil, "test session")
-	defer session.Close()
-	_, err = session.Ping()
-	check(err == nil, "peer confirmation")
+	session := dial(55 * time.Second)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(err == nil, "local listener")
 	defer listener.Close()
@@ -430,7 +517,21 @@ func connect() {
 	data, err := json.Marshal(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "transport": addrs})
 	check(err == nil && len(addrs) > 0, "route info")
 	write("ready", data)
-	go func() { <-session.CloseChan(); listener.Close() }()
+	// Restore the control transport only. Drop interrupted streams. New
+	// sockets may wait for reauthentication but cannot use any other route.
+	route := newRoute(session)
+	go func() {
+		for n := 1; n < maxSessions; n++ {
+			<-session.CloseChan()
+			route.disconnect()
+			fmt.Println("OBS authenticated transport interrupted")
+			session = dial(14 * time.Second)
+			route.publish(session)
+			fmt.Println("OBS authenticated transport restored")
+		}
+		<-session.CloseChan()
+		listener.Close()
+	}()
 	// Simulate failure beyond a healthy local listener. Drop existing and new
 	// streams, keeping the authenticated control connection open for recovery.
 	var clients sync.Map
@@ -477,7 +578,7 @@ func connect() {
 					return
 				}
 			}
-			stream, err := session.Open()
+			stream, err := route.open(4 * time.Second)
 			if err != nil {
 				c.Close()
 				return

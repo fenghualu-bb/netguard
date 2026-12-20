@@ -95,3 +95,50 @@ func TestGuestOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestAllocation(t *testing.T) {
+	var a allocation
+	for i := 0; i < maxSessions; i++ {
+		if !a.enter() || a.enter() {
+			t.Fatal("session not exclusive")
+		}
+		a.active.Store(false)
+	}
+	if a.enter() {
+		t.Fatal("exceeded transport limit")
+	}
+	var b allocation
+	b.streams.Store(maxStreams)
+	if b.enter() {
+		t.Fatal("budget reset")
+	}
+}
+
+type fakeSession struct{ calls int }
+
+func (s *fakeSession) Open() (net.Conn, error) {
+	s.calls++
+	a, b := net.Pipe()
+	b.Close()
+	return a, nil
+}
+
+func TestTransportGap(t *testing.T) {
+	a, b := new(fakeSession), new(fakeSession)
+	r := newRoute(a)
+	first, err := r.open(time.Second)
+	if err != nil {
+		t.Fatal("initial channel")
+	}
+	first.Close()
+	r.disconnect()
+	if _, err := r.open(time.Millisecond); err == nil {
+		t.Fatal("opened without channel")
+	}
+	go r.publish(b)
+	second, err := r.open(time.Second)
+	if err != nil || a.calls != 1 || b.calls != 1 {
+		t.Fatal("unexpected stream replay or route")
+	}
+	second.Close()
+}
