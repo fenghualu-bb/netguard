@@ -109,16 +109,12 @@ def profile(info):
     # The control connection is already up. Only its single peer is excluded to prevent recursion.
     # All domains used by the test, including Claude's, go through the same guest HTTP CONNECT upstream.
     shutil.copytree(d.CORE / 'Frameworks/App.framework/Resources/flutter_assets/assets/data', HOME)
-    # Only the disposable continuity runner asks the core to manage DNS over
-    # its own TUN. Keep the strict guest on the original profile as a control.
-    dns = ('  dns-mode: hijack\n  dns-hijack: ["any:53", "tcp://any:53"]\n'
-           if MODE == 'continuity' else '  dns-hijack: ["any:53"]\n')
     (HOME / 'config.yaml').write_text(
         f'mixed-port: {port}\nmode: global\nallow-lan: false\nfind-process-mode: always\n'
         'log-level: warning\nipv6: false\nproxies:\n  - name: guest\n    type: http\n'
         f'    server: {d.LOOP}\n    port: {info["port"]}\n'
         'tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n'
-        f'{dns}'
+        '  dns-hijack: ["any:53"]\n'
         f'  route-exclude-address: ["{network}"]\n'
         'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n'
         '  nameserver: ["https://1.1.1.1/dns-query"]\n'
@@ -169,16 +165,94 @@ def tunnel_up():
     return (len(cores) == 1 and cores[0]['privileged'] and tun and tun == PROBE.route_interface())
 
 
-def resolver_control(name):
-    # No Claude names or secrets. Query through the system resolver, not dig
-    # or the explicitly bound NetGuard probe. Log only the classification.
+def resolver_control(name, *, require_answer=False):
+    # Query through the system resolver, not the explicitly bound NetGuard
+    # probe. Unrelated control names need not use the vendor resolver.
     result = d.private_run([paths.DSCACHEUTIL, '-q', 'host', '-a', 'name', name], timeout=12)
-    ips = re.findall(rb'(?m)^ip_address:\s*([0-9.]+)', result.stdout)
+    ips = re.findall(rb'(?m)^ip_address:\s*(\S+)', result.stdout)
+    if require_answer:
+        d.require(ips and result.returncode == 0, 'unrelated system DNS control failed')
     network = ipaddress.ip_network(config.DEFAULTS['tun_v4'])
-    fake = bool(ips and result.returncode == 0 and
+    fake = bool(ips and result.returncode == 0 and b'ipv6_address:' not in result.stdout and
                 all(ipaddress.ip_address(ip.decode('ascii')) in network for ip in ips))
     print('OBS system resolver returned IPv4', bool(ips), 'TUN fake-IP only', fake, flush=True)
     return fake
+
+
+def vendor_port():
+    result = d.private_run(['/usr/sbin/scutil', '--dns'], timeout=5)
+    if result.returncode:
+        return None
+    for entry in re.split(rb'(?m)^resolver #\d+', result.stdout):
+        if not re.search(rb'(?m)^\s*domain\s*:\s*claude\.ai\.?\s*$', entry):
+            continue
+        if re.findall(rb'nameserver\[\d+\]\s*:\s*(\S+)', entry) != [b'127.0.0.1']:
+            return None
+        match = re.search(rb'(?m)^\s*port\s*:\s*(\d+)\s*$', entry)
+        if match:
+            port = int(match[1])
+            return port if 1024 <= port <= 65535 else None
+        # Some versions omit the port in the resolver summary. Read only
+        # DNS dictionaries for UUID services and require the exact scope.
+        def query(command):
+            r = subprocess.run(['/usr/sbin/scutil'], input=command + b'\nquit\n',
+                               capture_output=True, timeout=5)
+            return r.stdout if r.returncode == 0 else b''
+
+        keys = query(b'list State:/Network/Service/.*/DNS')
+        for key in re.findall(rb'State:/Network/Service/[0-9a-fA-F-]{36}/DNS\b', keys):
+            data = query(b'show ' + key)
+            match = re.search(rb'ServerPort\s*:\s*(\d+)\b', data)
+            if (match and 1024 <= int(match[1]) <= 65535 and b'SupplementalMatchDomains :' in data
+                    and re.search(rb'(?m)^\s*\d+ : claude\.ai\s*$', data)
+                    and re.search(rb'(?m)^\s*0 : 127\.0\.0\.1\s*$', data)):
+                return int(match[1])
+    return None
+
+
+def registration_lifecycle():
+    """Empty guest only. Simulate abrupt exit without any cleanup callbacks."""
+    d.require(not d.ROOT.exists() and not vendor_port(), 'unexpected prior DNS registration')
+    code = r"""
+import os, socket, sys
+sys.path.insert(0, sys.argv[1])
+from netguard import vendor_store
+tcp = socket.socket()
+tcp.bind(('127.0.0.1', 0))
+tcp.listen()
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(tcp.getsockname())
+registration = vendor_store.register(vendor_store.DOMAINS, tcp.getsockname()[1])
+sys.stdin.buffer.read(1)
+os._exit(0)
+"""
+    with subprocess.Popen(ADMIN + [code, str(MAC)], stdin=subprocess.PIPE,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
+        try:
+            d.wait(vendor_port, 10, 'temporary resolver did not appear')
+        finally:
+            p.communicate(b'1', timeout=6)
+    d.require(p.returncode == 0, 'resolver lifecycle guest helper failed')
+    d.wait(lambda: not vendor_port(), 10, 'temporary resolver survived process exit')
+    print('PASS temporary resolver removed after abrupt process exit', flush=True)
+
+
+def vendor_control(capture, *, active):
+    port = d.wait(vendor_port, 12, 'missing scoped loopback resolver')
+    name = 'ng-check-' + os.urandom(10).hex() + '.claude.ai'
+    if active:
+        d.require(tunnel_up() and resolver_control(name) and tunnel_up(), 'missing vendor TUN fake IP')
+    else:
+        d.require(locked() and not PROBE.tun_interface(), 'expected isolated DNS control')
+        # A cache miss by itself cannot distinguish NXDOMAIN from a timeout.
+        result = d.private_run([paths.DSCACHEUTIL, '-q', 'host', '-a', 'name', name], timeout=12)
+        d.require(result.returncode == 0 and not result.stdout.strip(), 'system resolved isolated vendor name')
+        reply = d.private_run([paths.DIG, '@127.0.0.1', '-p', str(port), '+tries=1', '+time=2',
+                               '+noall', '+comments', name + '.', 'A'], timeout=5)
+        d.require(reply.returncode == 0 and b'status: NXDOMAIN,' in reply.stdout
+                  and locked() and not PROBE.tun_interface(), 'missing local NXDOMAIN during isolation')
+    d.require(not capture.dns and not capture.physical_app, 'physical vendor traffic during DNS control')
+    print('PASS scoped vendor DNS', 'TUN fake IP' if active else 'isolated NXDOMAIN', flush=True)
 
 
 def checked(args, label, timeout=105, data=None):
@@ -212,11 +286,11 @@ root.chmod(0o755)
 config.save(dict(whitelist=[sys.stdin.read().strip()], require_claudeguard=False,
                  proxy_down='direct', require_global_mode=True, exit_check='claude'))
 if sys.argv[2] == 'continuity':
-    marker = paths.CONTINUITY
-    with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
-        os.fchown(f.fileno(), 0, 0)
-        os.fchmod(f.fileno(), 0o600)
-        f.write(b'v1\n')
+    for marker in (paths.CONTINUITY, root / 'vendor-dns.enabled'):
+        with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
+            os.fchown(f.fileno(), 0, 0)
+            os.fchmod(f.fileno(), 0o600)
+            f.write(b'v1\n')
 """
     checked(ADMIN + [init, str(MAC), MODE], 'initialize empty VM policy', data=external.encode())
     checked(SUDO + ['/bin/bash', str(MAC / 'install.sh'), '--ci', '--no-app'], 'guest install', 120)
@@ -1070,11 +1144,12 @@ def pending_outage(core, capture):
     capture.phase = 'pending-outage'
     owners = desktop_instance()
     state, key = baseline_path()
-    d.require(len(owners) == 1, 'no verified session before pending outage')
+    d.require(len(owners) == 1 and owners[0][1], 'no verified session before pending outage')
 
     def waiting():
+        original_desktop(owners)
         now, info = get('state'), get('status')
-        d.require(not now['claude_block'] and not now['guard']['lockdown'] and desktop_instance() == owners
+        d.require(not now['claude_block'] and not now['guard']['lockdown']
                   and now['guard']['triggers'] == state['guard']['triggers'], 'premature outage')
         return (info.get('continuity_pending') and not info['flow_authorized']
                 and info['observations'].get('claude_egress_why') == '超时'
@@ -1108,9 +1183,7 @@ def pending_outage(core, capture):
 
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
-    via_tun = resolver_control('support.apple.com')
-    if MODE == 'continuity':
-        d.require(via_tun, 'guest system resolver not actually using FlClash fake-IP')
+    resolver_control('support.apple.com', require_answer=MODE == 'continuity')
     d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
               == external != baseline, 'TUN trace mismatch')
     d.require(trace(d.TRACE, port) == external, 'mixed listener mismatch')
@@ -1121,9 +1194,12 @@ def exercise(core, port, trace, baseline, external, capture):
     d.require(known, 'no confirmed in-range IPv4 for pf canary')
     if MODE == 'strict':
         rescue_test(external)
+    else:
+        registration_lifecycle()
     install(external)
     d.wait(lambda: protected(external), 40, 'initial protected grant')
     if MODE == 'continuity':
+        vendor_control(capture, active=True)
         idle_outage(core, external, capture)
     capture.phase = 'healthy'
     launch(core, port, external)
@@ -1156,12 +1232,14 @@ def exercise(core, port, trace, baseline, external, capture):
     canaries(known[0])
     d.require(locked(), 'lost isolation during negative controls')
     if MODE == 'continuity':
+        vendor_control(capture, active=False)
         print('PASS continuity mode still isolated Desktop on real TUN loss', flush=True)
         locked_relaunch(port, capture)
         reconnect_guest(core, external, capture)
         # Exercise the longer manual-release scenario after a real active
         # TUN loss, giving the runner a heartbeat window without exceptions.
-        d.require(resolver_control('developer.apple.com'), 'system resolver did not return to TUN')
+        resolver_control('developer.apple.com', require_answer=True)
+        vendor_control(capture, active=True)
         launch(core, port, external)
         ordinary_rotation_test(external, capture)
         ordinary_rotation_test(external, capture, stall_second=True)

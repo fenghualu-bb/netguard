@@ -253,9 +253,11 @@ def main(argv=None):
         elif command == "watch":
             util.log("watch 启动", "watch")
             from .route_events import RouteEvents
+            from .vendor_dns import supplemental
             listener = RouteEvents.open()
             try:
-                svc.watch(route_events=listener)
+                with supplemental(svc):
+                    svc.watch(route_events=listener)
             finally:
                 if listener:
                     listener.close()

@@ -70,6 +70,7 @@ class Service:
         self._resample = False
         self._watch_error = None
         self._config_error = None
+        self._vendor_dns_failed = False
         self._process_error = None
         self._isolation_failures = 0
         self._cfg_stamp = self._config_stamp()
@@ -698,6 +699,17 @@ class Service:
                               or issued != policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, self.clock())):
                 candidate = None
             self.handle_pending(state)
+            if self._vendor_dns_failed and state["killswitch"] and guard["enabled"]:
+                # Only possible when the supplemental resolver was explicitly
+                # requested. Keep the enforcer alive even if registration fails.
+                text = "专用 DNS 服务未启动，保持隔离"
+                guard.update(check_error=text, observations={}, manual_required=True, last_verified=0)
+                if not state["claude_block"]:
+                    self._lock(state, guard, [events.finding("unverified", text)])
+                else:
+                    self.ensure_rules(state)
+                    snapshots.commit(state, guard)
+                return guard
             if self._path_changed:
                 policy.invalidate_path(guard)
                 if self._direct.pending:

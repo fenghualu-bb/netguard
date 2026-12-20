@@ -11,8 +11,12 @@ def enabled(cfg):
     if (policy.check_ordinary(cfg) or not cfg["require_global_mode"]
             or cfg["require_claudeguard"]):
         return False
+    return trusted_marker(paths.CONTINUITY)
+
+
+def trusted_marker(path):
     try:
-        fd = os.open(paths.CONTINUITY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(fd)
             return (stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
