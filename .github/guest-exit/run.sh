@@ -19,6 +19,12 @@ if [ "$1" = setup ]; then
     go test -mod=readonly ./...
     go build -mod=readonly -trimpath -o "$dir/channel" .
     cd "$dir"
+    python3 -IB - "$GITHUB_WORKSPACE/macos" > hosts <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from netguard import claude
+print(*claude.DOMAINS, 'www.cloudflare.com', 'cloudflare-dns.com', 'www.apple.com')
+PY
     ./channel init
     exit 0
 fi
@@ -43,12 +49,6 @@ case "$1" in
           https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64 -o cloudflared
         printf '%s  cloudflared\n' 0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657 | sha256sum -c -
         chmod 700 cloudflared
-        python3 -IB - "$GITHUB_WORKSPACE/macos" > hosts <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-from netguard import claude
-print(*claude.DOMAINS, 'www.cloudflare.com', 'cloudflare-dns.com', 'www.apple.com')
-PY
         # Only mTLS-authenticated traffic may create an outbound test socket.
         ./channel exit >server.log 2>&1 </dev/null &
         echo $! > server.pid

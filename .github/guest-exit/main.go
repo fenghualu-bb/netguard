@@ -242,12 +242,37 @@ func (a *allocation) enter() bool {
 	return true
 }
 
-func serve() {
-	cfg, _, _ := identity()
+func allowedHosts() map[string]bool {
 	allowed := map[string]bool{}
 	for _, s := range strings.Fields(string(read("hosts"))) {
 		allowed[s] = true
 	}
+	return allowed
+}
+
+// Only after the remote exit has independently refused the negative control,
+// reject unrelated runner traffic at ingress too. It must not exhaust the
+// authenticated channel or cause a fallback to a different proxy.
+func permittedRequest(c net.Conn, allowed map[string]bool) net.Conn {
+	reader := bufio.NewReaderSize(c, 8192)
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	defer c.SetReadDeadline(time.Time{})
+	line, err := reader.ReadSlice('\n')
+	if err != nil {
+		return nil
+	}
+	if destination(string(line), allowed) == "" {
+		c.SetWriteDeadline(time.Now().Add(time.Second))
+		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\n\r\n")
+		return nil
+	}
+	// Put back just the validated line. Forward all following bytes unchanged.
+	return &bufferedConn{Conn: c, reader: bufio.NewReader(io.MultiReader(strings.NewReader(string(line)), reader))}
+}
+
+func serve() {
+	cfg, _, _ := identity()
+	allowed := allowedHosts()
 	var guest allocation
 	done := make(chan struct{}, maxSessions)
 	slots := make(chan struct{}, 64)
@@ -461,6 +486,7 @@ func (r *transportRoute) open(timeout time.Duration) (net.Conn, error) {
 }
 
 func connect() {
+	allowed := allowedHosts()
 	cfg, key, _ := identity()
 	plain, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, key, read("peer/route.bin"), label)
 	host, addr, found := strings.Cut(string(plain), "|")
@@ -566,9 +592,16 @@ func connect() {
 				delay = 2050 * time.Millisecond
 			}
 			var peer net.Conn = c
+			if _, err := os.Stat("filter-local"); err == nil {
+				peer = permittedRequest(c, allowed)
+				if peer == nil {
+					c.Close()
+					return
+				}
+			}
 			_, watchErr := os.Stat("watch-connect")
 			if delay > 0 || watchErr == nil {
-				peer = delayClaude(c, delay, func() {
+				peer = delayClaude(peer, delay, func() {
 					// A full sample may start before the first quick round.
 					// Only extend the fault after the guest observes revocation.
 					if _, err := os.Stat("hold-review"); err == nil {
@@ -579,6 +612,10 @@ func connect() {
 					c.Close()
 					return
 				}
+			}
+			if _, err := os.Stat("outage"); !os.IsNotExist(err) {
+				c.Close()
+				return
 			}
 			stream, err := route.open(4 * time.Second)
 			if err != nil {

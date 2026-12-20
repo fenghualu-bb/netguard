@@ -41,6 +41,9 @@ def main():
                           'http://127.0.0.1:%d' % via, '-sS', 'https://example.invalid/'])
     d.require(deny.returncode != 0 and b'403' in deny.stderr, 'unexpected destination accepted')
     print('PASS off-list destination rejected by exit', flush=True)
+    # Preserve the remote 403 control above. Later unlisted background
+    # requests from the runner must not consume the paired test's budget.
+    Path('filter-local').touch(exist_ok=False)
     subprocess.run(['/bin/bash', str(tun.MAC / 'ci/test-desktop.sh'), '--packages-only'],
                    env=dict(os.environ, RUNNER_ENVIRONMENT=os.environ['GUEST_HOSTING']), check=True)
     tun.run(info, trace, baseline, external)

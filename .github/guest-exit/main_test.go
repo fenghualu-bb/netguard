@@ -142,3 +142,33 @@ func TestTransportGap(t *testing.T) {
 	}
 	second.Close()
 }
+
+func TestGuestFilterBeforeChannelAllocation(t *testing.T) {
+	for _, target := range []string{"claude.ai:443", "not-allowed.invalid:443", "claude.ai:80", "127.0.0.1:443"} {
+		a, b := net.Pipe()
+		request := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+		response := make(chan string, 1)
+		go func() {
+			defer b.Close()
+			io.WriteString(b, request)
+			buf, _ := io.ReadAll(b)
+			response <- string(buf)
+		}()
+		filtered := permittedRequest(a, map[string]bool{"claude.ai": true})
+		if target == "claude.ai:443" {
+			if filtered == nil {
+				t.Fatal("authorized request rejected")
+			}
+			buf := make([]byte, len(request))
+			if _, err := io.ReadFull(filtered, buf); err != nil || string(buf) != request {
+				t.Fatal("CONNECT not preserved")
+			}
+		} else if filtered != nil {
+			t.Fatal("unexpected stream")
+		}
+		a.Close()
+		if got := <-response; target != "claude.ai:443" && got != "HTTP/1.1 403 Forbidden\r\n\r\n" {
+			t.Fatal("no refusal")
+		}
+	}
+}
