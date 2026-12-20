@@ -1049,7 +1049,7 @@ def reconnect_guest(core, external, capture):
     # During this guest-only outage the physical connection can carry
     # Actions worker heartbeats. Do not exempt additional destinations.
     d.require(locked() and not d.desktop(), 'expected guest isolation')
-    time.sleep(12)
+    time.sleep(35 if MODE == 'continuity' else 12)
     d.require(locked() and not d.desktop(), 'lost isolation during outage')
     capture.phase = 'recovery'
     core.call('listener.start')
@@ -1128,9 +1128,17 @@ def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'healthy'
     launch(core, port, external)
     if MODE == 'continuity':
+        # Cover the 50-60s system DNS activity seen in earlier runs even
+        # though the fault groups now have separate real TUN loss tests.
+        owners = desktop_instance()
+        until = time.monotonic() + 65
         continuity_test(external, capture)
-        ordinary_rotation_test(external, capture)
-        ordinary_rotation_test(external, capture, stall_second=True)
+        while time.monotonic() < until:
+            original_desktop(owners)
+            d.require(not locked() and tunnel_up(), 'lost Desktop or TUN before DNS checkpoint')
+            time.sleep(.4)
+        d.require(not capture.dns and not capture.physical_app, 'physical DNS or direct packet during recovery')
+        print('PASS same Desktop beyond 65s without physical Claude DNS or packets', flush=True)
     else:
         desktop_timeout_test(external, capture)
     d.mark('remove only guest FlClash listener and TUN with Desktop active')
@@ -1155,7 +1163,13 @@ def exercise(core, port, trace, baseline, external, capture):
         # TUN loss, giving the runner a heartbeat window without exceptions.
         d.require(resolver_control('developer.apple.com'), 'system resolver did not return to TUN')
         launch(core, port, external)
+        ordinary_rotation_test(external, capture)
+        ordinary_rotation_test(external, capture, stall_second=True)
         offlist_test(port, external, capture)
+        # The guest's restricted upstream carries no CI infrastructure
+        # requests. Give the worker another ordinary network window while
+        # testing that an idle loss still immediately isolates after release.
+        idle_outage(core, external, capture)
         launch(core, port, external)
         pending_outage(core, capture)
         d.require(locked() and not d.desktop(), 'isolation lost at end of pending outage')
