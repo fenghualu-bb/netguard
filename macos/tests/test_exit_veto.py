@@ -84,6 +84,29 @@ class DualExitTests(unittest.TestCase):
             ordinary.assert_not_called()
         self.p.quick_trace.assert_not_called()
 
+    def test_resampling_cannot_reset_the_original_session(self):
+        self.p.egress_ip = None
+        self.assertTrue(self.sample()[1]["observations"]["continuity_pending"])
+        self.s._path_changed = True
+        def resampling(*args, **kwargs):
+            self.assertFalse(state.read_with_grant()[2])
+            self.enforce_once()
+            return None
+        with mock.patch.object(self.s.engine, "continuity_step", return_value=0) as enforce:
+            with mock.patch.object(self.p, "bound_exit", side_effect=resampling):
+                self.assertFalse(self.sample()[2])
+            enforce.assert_called_once()
+            self.p.egress_ip = GOOD
+            self.assertTrue(self.sample()[2])
+            self.enforce_once()
+            enforce.assert_called_once()
+
+    def test_ambiguous_dns_answer_is_not_an_ordinary_timeout(self):
+        self.p.egress_ip = None
+        self.p.why["egress_path"] = "unexpected address"
+        self.assertTrue(self.sample()[0]["claude_block"])
+        self.p.quick_trace.assert_not_called()
+
     def test_outage_while_https_waits_then_old_route_returns(self):
         def interrupted(*args, **kwargs):
             self.p.tun = None
@@ -164,3 +187,27 @@ class LocalObservations(unittest.TestCase):
         for ip, expected in [(BAD, BAD), (GOOD, None)]:
             self.runner.return_value = subprocess.CompletedProcess([], 28, "ip=" + ip + "\n\n200", "")
             self.assertEqual(self.p.bound_exit("https://example.com/", "utun1"), expected)
+
+    def test_dns_conflict_then_silent_timeout(self):
+        self.p.claude_target = mock.Mock(side_effect=[None, ("utun1", "example.com", None)])
+        for expected in (True, False):
+            self.assertIsNone(self.p.bound_exit("https://example.com/", "utun1"))
+            self.assertEqual("egress_path" in self.p.why, expected)
+        self.runner.assert_not_called()
+
+    def test_first_bad_line_survives_transient_errors_and_byte_timeout(self):
+        self.p.claude_target = mock.Mock(return_value=("utun1", "example.com", "198.18.0.1"))
+        self.p.tun_binding = mock.Mock(return_value="binding")
+        for rc, body in [(56, "ip=" + BAD + "\n\n200"), (124, ("ip=" + BAD + "\n").encode())]:
+            self.runner.reset_mock()
+            self.runner.side_effect = [subprocess.CompletedProcess([], rc, body, ""),
+                                       subprocess.CompletedProcess([], 0, "ip=" + GOOD + "\n\n200", "")]
+            self.assertEqual(self.p.bound_exit("https://example.com/", "utun1", max_time=5), BAD)
+            self.runner.assert_called_once()
+
+    def test_isolated_release_does_not_shop_for_a_better_answer(self):
+        self.p.isolated_proxies = mock.Mock(return_value=["127.0.0.1:7801", "127.0.0.1:7802"])
+        self.runner.side_effect = [subprocess.CompletedProcess([], 56, "ip=" + BAD + "\n", ""),
+                                   subprocess.CompletedProcess([], 0, "ip=" + GOOD + "\n\n200", "")]
+        self.assertEqual(self.p.claude_egress("https://example.com/", isolated=True), BAD)
+        self.runner.assert_called_once()

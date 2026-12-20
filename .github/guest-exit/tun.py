@@ -743,10 +743,17 @@ def continuity_test(external, capture):
     def snapshot():
         state, info = get('state'), get('status')
         guard = state['guard']
-        d.require(desktop_instance() == owners and guard['triggers'] == current['guard']['triggers']
-                  and guard['enabled'] and not guard['lockdown'] and not state['claude_block']
-                  and state['killswitch'] and info['active_killswitch'] and state['rules_fp'] == current['rules_fp'],
-                  'Desktop restart, lock or firewall change during continuity test')
+        observed = desktop_instance()
+        if observed != owners:
+            print('OBS original still present', set(owners).issubset(observed), 'main count', len(observed),
+                  'helpers', len(d.desktop()), 'daemon saw main', info['claude']['main_running'],
+                  'signals', sum(e.get('type') == 'kill' for e in events.read(12)), flush=True)
+        d.require(observed == owners, 'Desktop instance changed during continuity test')
+        d.require(guard['triggers'] == current['guard']['triggers']
+                  and guard['enabled'] and not guard['lockdown'] and not state['claude_block'],
+                  'guard changed during continuity test')
+        d.require(state['killswitch'] and info['active_killswitch'] and state['rules_fp'] == current['rules_fp'],
+                  'firewall changed during continuity test')
         return state, info
 
     def pending():

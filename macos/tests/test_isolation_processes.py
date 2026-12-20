@@ -197,14 +197,13 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(e.continuity_step(UID), 0)
         self.assertIn(19, w.rows)
 
-    def test_launch_immediately_before_first_pending_scan_survives(self):
+    def test_empty_normal_scan_is_distinct_from_cold_start(self):
         w, e = self.world()
         e.cleanup_step(UID)
         w.rows[19] = row(19, 1, MAIN)
-        self.assertEqual(e.continuity_step(UID), 0)
-        self.assertIn(19, w.rows)
+        self.assertEqual(e.continuity_step(UID), 1)
+        self.assertNotIn(19, w.rows)
         e.reset_continuity()
-        w.exit(19)
         w.rows[20] = row(20, 1, MAIN)
         self.assertEqual(e.continuity_step(UID), 0)
 

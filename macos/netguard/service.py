@@ -318,7 +318,8 @@ class Service:
                     stalled = policy.stalled(state, guard, self.clock())
                     blocked = state["claude_block"] or self._watch_local(state, guard) or stalled
                     session = (not blocked and veto.watching(state, guard)
-                               and bool(guard["observations"].get("continuity_pending")))
+                               and bool(guard["observations"].get("continuity_pending")
+                                        or guard.get("session_restricted")))
                     if stalled and not reported_stall:
                         message = "后台检查和出口验证均已过期，暂时限制 Claude 进程，等待重新核验"
                         events.add("guard_stalled", message, [events.finding("unverified", message)])

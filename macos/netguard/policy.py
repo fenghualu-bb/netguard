@@ -81,6 +81,8 @@ def verified(obs, now):
 
 def invalidate_path(guard):
     """Withdraw authorization immediately, preserving only the stall watchdog."""
+    if guard["observations"].get("continuity_pending"):
+        guard["session_restricted"] = True
     if guard["last_verified"]:
         guard["watchdog_verified"] = guard["last_verified"]
     guard.update(last_verified=0, observations={})
@@ -89,6 +91,7 @@ def invalidate_path(guard):
 def record_sample(state, guard, cfg, obs, findings, started, now):
     """Compute the decision baseline once. Callers serialize I/O and escalation."""
     guard.pop("watchdog_verified", None)
+    guard.pop("session_restricted", None)
     if direct_on(state) and not domains.confirmed(state.get("direct_check")):
         obs["direct_unverified"] = True
     previous = guard["observations"]
@@ -134,6 +137,7 @@ def advance(guard, findings):
 
 def clear(guard):
     guard.pop("watchdog_verified", None)
+    guard.pop("session_restricted", None)
     guard.update(lockdown=False, bad_streak=0, strikes={}, reasons=[], reason_codes=[],
                  check_error=None, last_findings=[], manual_required=False, last_verified=0,
                  observations={}, last_check=0)

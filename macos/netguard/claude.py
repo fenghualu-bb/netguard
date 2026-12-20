@@ -187,7 +187,7 @@ class Engine:
         self.batch = {"cleaned": [], "failed": []}
         self.last_cleanup = None
         self.isolation_failures = 0
-        self._last_desktops = set()
+        self._last_desktops = None
         self._frozen_desktops = None
         self.last = {"main_running": False, "entries": [], "at": 0}
         # Which processes Claude started is known only while their parent lives. Persisting the
@@ -321,7 +321,7 @@ class Engine:
         """Clear the in-memory session boundary when normal operation resumes."""
         with self.lock:
             self._frozen_desktops = None
-            self._last_desktops.clear()
+            self._last_desktops = None
 
     @staticmethod
     def _desktops(entries, uid):
@@ -336,9 +336,8 @@ class Engine:
         entries = self.classify(rows)["entries"]
         current = self._desktops(entries, console_uid)
         if self._frozen_desktops is None:
-            # A legitimate launch may have just missed the last normal scan.
-            # Once frozen, even an empty set stays frozen until recovery.
-            self._frozen_desktops = self._last_desktops or current
+            # A verified empty inventory is different from a cold start.
+            self._frozen_desktops = current if self._last_desktops is None else self._last_desktops
         self._frozen_desktops.intersection_update(current)
         allowed = set(self._frozen_desktops)
         children = {}

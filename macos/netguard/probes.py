@@ -348,6 +348,23 @@ class Probes:
         return found
 
     # ---- network checks ----
+    def _exit_veto(self, result):
+        """A complete off-list line can veto even a failed request, never grant."""
+        whitelist = self.cfg.get("whitelist")
+        if not whitelist:
+            return None
+        body = (result.stdout or "")[:8192]
+        if isinstance(body, bytes):
+            # TimeoutExpired can supply raw bytes even when run with text=True.
+            body = body.decode("ascii", "replace")
+        if not result.returncode:
+            body += "\n"
+        for line in re.findall(r"(?m)^ip=\S+(?=\r?\n)", body):
+            ip = parse_trace(line)
+            if ip and not config.ip_in_whitelist(ip, whitelist):
+                return ip
+        return None
+
     def egress(self, url, max_time=8, interface=None, resolve=None):
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", str(max_time)]
         if interface:
@@ -364,7 +381,7 @@ class Probes:
         # more so a single hiccup is not reported as "exit not obtained" (and does not refuse
         # enable or release). Not for timeouts (bounded check time), quick re-reads between full
         # checks, or interface-pinned bypass tests.
-        if result.returncode in QUICK_TRANSIENT and max_time >= 5:
+        if result.returncode in QUICK_TRANSIENT and max_time >= 5 and not self._exit_veto(result):
             retry = not interface and not resolve
             if binding:
                 # A pinned Claude retry requires a new, matching fake-IP
@@ -375,14 +392,7 @@ class Probes:
             if retry:
                 result = trace_request(self.runner, args, url, max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
-        if pinned and isinstance(result.stdout, str):
-            # A completed off-list line is sufficient to refuse service even
-            # when the remaining body times out. Never authorize partial data.
-            for line in re.findall(r"(?m)^ip=\S+(?=\r?\n)", result.stdout[:8192]):
-                ip = parse_trace(line)
-                if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
-                    return ip
-        return parse_trace(result.stdout) if result.returncode == 0 else None
+        return self._exit_veto(result) or (parse_trace(result.stdout) if result.returncode == 0 else None)
 
     def _note(self, kind, reason):
         if reason:
@@ -392,9 +402,14 @@ class Probes:
 
     def bound_exit(self, url, tun, max_time=2):
         """A non-Claude HTTPS check bound to the same tunnel as the grant."""
+        self._note("egress_path", None)
         target = self.claude_target(url, continuity=True)
-        if not target or target[0] != tun or not target[2] or not re.fullmatch(r"utun[0-9]+", tun or ""):
+        if not target or target[0] != tun or not re.fullmatch(r"utun[0-9]+", tun or ""):
+            self._note("egress_path", "普通出口检测的 TUN 地址或路由异常")
             self._note("egress", "未取得唯一的隧道检测地址")
+            return None
+        if not target[2]:
+            self._note("egress", "TUN 解析超时")
             return None
         _, host, addr = target
         return self.egress(url, max_time=max_time, interface="if!" + tun, resolve=host + ":443:" + addr)
@@ -640,7 +655,7 @@ class Probes:
         retry = None
         for proxy in proxies:
             result = self.socks_trace(proxy, url, max_time)
-            ip = parse_trace(result.stdout) if result.returncode == 0 else None
+            ip = self._exit_veto(result) or (parse_trace(result.stdout) if result.returncode == 0 else None)
             if ip:
                 self._note("claude", None)
                 return ip
@@ -649,7 +664,7 @@ class Probes:
                 retry = proxy
         if retry is not None and retry in self.isolated_proxies():
             result = self.socks_trace(retry, url, max_time)
-            ip = parse_trace(result.stdout) if result.returncode == 0 else None
+            ip = self._exit_veto(result) or (parse_trace(result.stdout) if result.returncode == 0 else None)
             if ip:
                 self._note("claude", None)
                 return ip

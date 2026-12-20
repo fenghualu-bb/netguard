@@ -97,6 +97,8 @@ class Inspector:
                 # In global session mode verify the non-vendor endpoint
                 # first. Do not contact Claude from a known wrong exit.
                 ip = self.probes.bound_exit(cfg["check_url"], tun, max_time=2 if continuity else 5)
+                if self.probes.why.get("egress_path"):
+                    f.append(events.finding("unverified", self.probes.why["egress_path"]))
             elif review is None:
                 ip = self.probes.egress(cfg["check_url"])
             else:
