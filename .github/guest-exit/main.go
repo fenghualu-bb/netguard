@@ -33,8 +33,11 @@ import (
 
 var (
 	hostname = regexp.MustCompile("^[a-z0-9-]+[.]trycloudflare[.]com$")
-	label    = []byte(os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT"))
-	side     = map[string]string{"linux": "exit", "darwin": "guest"}[runtime.GOOS]
+	// The authenticated guest uses the same HTTPS-only exit for GitHub
+	// Actions control traffic. No direct routes or extra proxy listeners.
+	actionsHost = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.]actions[.]githubusercontent[.]com$")
+	label       = []byte(os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT"))
+	side        = map[string]string{"linux": "exit", "darwin": "guest"}[runtime.GOOS]
 )
 
 func check(ok bool, message string) {
@@ -96,7 +99,8 @@ func destination(line string, allowed map[string]bool) string {
 	}
 	host, port, err := net.SplitHostPort(fields[1])
 	host = strings.ToLower(host)
-	if err != nil || port != "443" || !allowed[host] || net.ParseIP(host) != nil {
+	control := os.Getenv("GUEST_MODE") == "continuity" && actionsHost.MatchString(host)
+	if err != nil || port != "443" || !(allowed[host] || control) || net.ParseIP(host) != nil {
 		return ""
 	}
 	return host

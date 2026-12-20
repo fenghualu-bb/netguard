@@ -9,6 +9,30 @@ import (
 	"time"
 )
 
+func TestControlPlaneSharesRestrictedExit(t *testing.T) {
+	t.Setenv("GUEST_MODE", "continuity")
+	for _, host := range []string{"broker.actions.githubusercontent.com", "pipelines.actions.githubusercontent.com",
+		"results-receiver.actions.githubusercontent.com"} {
+		if destination("CONNECT "+host+":443 HTTP/1.1", nil) != host {
+			t.Fatal("missing Actions control path")
+		}
+	}
+	for _, host := range []string{"actions.githubusercontent.com", "foo.githubusercontent.com", "example.invalid",
+		"foo.actions.githubusercontent.com.example", "a.b.actions.githubusercontent.com", "u@a.actions.githubusercontent.com",
+		"api.anthropic.com", "localhost", "127.0.0.1"} {
+		if destination("CONNECT "+host+":443 HTTP/1.1", nil) != "" {
+			t.Fatal("unexpected destination accepted")
+		}
+	}
+	if destination("CONNECT broker.actions.githubusercontent.com:80 HTTP/1.1", nil) != "" {
+		t.Fatal("unexpected port")
+	}
+	t.Setenv("GUEST_MODE", "strict")
+	if destination("CONNECT broker.actions.githubusercontent.com:443 HTTP/1.1", nil) != "" {
+		t.Fatal("unexpected control path outside DNS test")
+	}
+}
+
 func TestTimingControlPreservesConnect(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("GUEST_MODE", "continuity")
