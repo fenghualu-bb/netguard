@@ -57,7 +57,7 @@ def monitor():
     # Capture only inside a disposable runner, stream metadata to counters, never persist a pcap.
     wrapper = """
 import sys, signal, subprocess
-p = subprocess.Popen(['/usr/sbin/tcpdump','-i','pktap,all','-k','INPD','-nn','-l','-s','384',
+p = subprocess.Popen(['/usr/sbin/tcpdump','-i','pktap,all','-k','INPD','-nn','-l','-B','2048','-s','384',
                       '--immediate-mode','tcp or udp'], stdin=subprocess.DEVNULL)
 try:
     sys.stdin.buffer.read(1)
@@ -105,12 +105,16 @@ def profile(info):
     # The control connection is already up. Only its single peer is excluded to prevent recursion.
     # All domains used by the test, including Claude's, go through the same guest HTTP CONNECT upstream.
     shutil.copytree(d.CORE / 'Frameworks/App.framework/Resources/flutter_assets/assets/data', HOME)
+    # Only the disposable continuity runner asks the core to manage DNS over
+    # its own TUN. Keep the strict guest on the original profile as a control.
+    dns = ('  dns-mode: hijack\n  dns-hijack: ["any:53", "tcp://any:53"]\n'
+           if MODE == 'continuity' else '  dns-hijack: ["any:53"]\n')
     (HOME / 'config.yaml').write_text(
         f'mixed-port: {port}\nmode: global\nallow-lan: false\nfind-process-mode: always\n'
         'log-level: warning\nipv6: false\nproxies:\n  - name: guest\n    type: http\n'
         f'    server: {d.LOOP}\n    port: {info["port"]}\n'
         'tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n'
-        '  dns-hijack: ["any:53"]\n'
+        f'{dns}'
         f'  route-exclude-address: ["{network}"]\n'
         'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n'
         '  nameserver: ["https://1.1.1.1/dns-query"]\n'
@@ -159,6 +163,18 @@ def tunnel_up():
     cores = PROBE.find_core()
     tun = PROBE.tun_interface()
     return (len(cores) == 1 and cores[0]['privileged'] and tun and tun == PROBE.route_interface())
+
+
+def resolver_control(name):
+    # No Claude names or secrets. Query through the system resolver, not dig
+    # or the explicitly bound NetGuard probe. Log only the classification.
+    result = d.private_run([paths.DSCACHEUTIL, '-q', 'host', '-a', 'name', name], timeout=12)
+    ips = re.findall(rb'(?m)^ip_address:\s*([0-9.]+)', result.stdout)
+    network = ipaddress.ip_network(config.DEFAULTS['tun_v4'])
+    fake = bool(ips and result.returncode == 0 and
+                all(ipaddress.ip_address(ip.decode('ascii')) in network for ip in ips))
+    print('OBS system resolver returned IPv4', bool(ips), 'TUN fake-IP only', fake, flush=True)
+    return fake
 
 
 def checked(args, label, timeout=105, data=None):
@@ -1088,6 +1104,7 @@ def pending_outage(core, capture):
 
 def exercise(core, port, trace, baseline, external, capture):
     capture.phase = 'tun-check'
+    resolver_control('support.apple.com')
     d.require(trace(d.TRACE) == PROBE.claude_egress(config.DEFAULTS['claude_check_url'])
               == external != baseline, 'TUN trace mismatch')
     d.require(trace(d.TRACE, port) == external, 'mixed listener mismatch')

@@ -45,6 +45,7 @@ class Sample(NamedTuple):
     timed_out: bool = False     # Transport evidence from one completed curl.
     pure_timeout: bool = False  # All issued requests returned that evidence.
     inconclusive: bool = False  # Transport failure with no contradictory exit evidence.
+    route_changed: bool = False  # Only local route/interface evidence, never a bad HTTP response.
 
 
 def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,

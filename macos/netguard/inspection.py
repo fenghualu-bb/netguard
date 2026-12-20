@@ -79,6 +79,10 @@ class Inspector:
                                                  quick.Round(), continuity=True)
             if sample.ip and not config.ip_in_whitelist(sample.ip, self.cfg["whitelist"]):
                 return sample.ip, None  # Do not retry or obscure a definitive wrong exit.
+            if sample.route_changed:
+                self._invalidate(obs, sample.reason)
+                findings.append(events.finding("tun", "复核期间 TUN 或路由发生变化"))
+                break
             if sample.changed or (not sample.ip and not sample.inconclusive):
                 findings.append(events.finding("unverified", "Claude 出口复核时路径或响应异常"))
                 break
@@ -139,7 +143,14 @@ class Inspector:
                 # A change requires fresh Claude evidence, never a cached answer.
                 ip = self.probes.bound_exit(cfg["check_url"], tun, max_time=2 if continuity else 5)
                 if self.probes.why.get("egress_path"):
-                    f.append(events.finding("unverified", self.probes.why["egress_path"]))
+                    # A vanished TUN can interrupt the ordinary lookup. Only
+                    # attribute that interruption to an independently observed
+                    # local outage. An ambiguous DNS answer alone stays fatal.
+                    if continuity and (not self.probes.tun_interface() or self.probes.route_interface() != tun):
+                        self._invalidate(obs, self.probes.why["egress_path"])
+                        f.append(events.finding("tun", "普通出口核验期间隧道断开"))
+                    else:
+                        f.append(events.finding("unverified", self.probes.why["egress_path"]))
             elif review is None:
                 ip = self.probes.egress(cfg["check_url"])
             else:
@@ -220,7 +231,10 @@ class Inspector:
                                                  time.monotonic() + 5.5, quick.Round(),
                                                  continuity=True)
                 cip, cwhy = sample.ip or None, sample.reason or None
-                if not cip and sample.inconclusive and not sample.changed:
+                if sample.route_changed:
+                    self._invalidate(obs, sample.reason)
+                    f.append(events.finding("tun", "出口核验期间 TUN 或路由发生变化"))
+                elif not cip and sample.inconclusive and not sample.changed:
                     obs["probe_inconclusive"] = True
                 elif sample.changed or not cip:
                     f.append(events.finding("unverified", "出口核验异常%s" % self.because(cwhy)))

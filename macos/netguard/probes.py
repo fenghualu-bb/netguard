@@ -554,14 +554,14 @@ class Probes:
         stages = {"resolve_ms": max(0, round(resolved * 1000))}
         if not target:
             if probe.tun_interface() != tun or probe.route_interface() != tun:
-                return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True)
+                return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True, route_changed=True)
             return quick.Sample(stages=stages, reason=probe.why["claude"])
         current, name, addr = target
         if current != tun:
-            return quick.Sample(stages=stages, reason="TUN 变化", changed=True)
+            return quick.Sample(stages=stages, reason="TUN 变化", changed=True, route_changed=True)
         if continuity and addr is None:
             if probe.tun_interface() != tun or probe.route_interface() != tun:
-                return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True)
+                return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True, route_changed=True)
             return quick.Sample(stages=stages, reason="TUN 解析超时",
                                 inconclusive=not stop.is_set() and started < deadline)
         # The overlapping retry has a longer budget. Reserve time for curl
@@ -608,7 +608,7 @@ class Probes:
             if len(addresses) > 1:
                 return quick.Sample(reason="检测页返回多个出口", changed=True)
             if probe.route_interface(addr) != tun:
-                return quick.Sample(reason="目标路由变化", changed=True)
+                return quick.Sample(reason="目标路由变化", changed=True, route_changed=True)
             if result.returncode in (7, 16, 18, 28, 35, 52, 55, 56, 92, 124):
                 reason = ("检测页响应不完整" if body or addresses or result.returncode == 18
                           else "超时" if result.returncode in (28, 124) else curl_reason(result))

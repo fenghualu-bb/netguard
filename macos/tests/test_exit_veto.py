@@ -269,6 +269,37 @@ class DualExitTests(unittest.TestCase):
         self.assertTrue(self.s.proxy_down_artifact(st, guard))
         self.assertFalse(grant)
 
+    def test_tun_interruption_of_ordinary_dns_allows_only_checked_recovery(self):
+        def down(*args, **kwargs):
+            self.p.tun = None
+            self.p.why["egress_path"] = "no tun"
+        with mock.patch.object(self.p, "bound_exit", side_effect=down):
+            st, guard, grant = self.sample()
+        self.assertTrue(self.s.proxy_down_artifact(st, guard))
+        self.assertTrue(st["claude_block"] and self.kills and not grant)
+        self.p.quick_trace.assert_not_called()
+
+    def test_tun_interruption_of_vendor_recheck_keeps_proxy_only_cause(self):
+        self.p.egress_ip = BAD
+        def down(*args, **kwargs):
+            self.p.tun = None
+            return quick.Sample(changed=True, route_changed=True, reason="route")
+        self.p.quick_trace.side_effect = down
+        st, guard, grant = self.sample()
+        self.assertTrue(st["claude_block"] and self.kills and not grant)
+        self.assertTrue(self.s.proxy_down_artifact(st, guard))
+        self.assertFalse(st["direct_check"]["primary"])
+
+    def test_local_outage_does_not_excuse_invalid_response(self):
+        def down(*args, **kwargs):
+            self.p.tun = None
+            return quick.Sample(changed=True, reason="invalid response")
+        self.p.quick_trace.side_effect = down
+        st, guard, grant = self.sample()
+        self.assertTrue(st["claude_block"] and self.kills and not grant)
+        self.assertIn("unverified", guard["reason_codes"])
+        self.assertFalse(self.s.proxy_down_artifact(st, guard))
+
     def test_route_event_discards_pair_and_rechecks_without_killing(self):
         self.p.egress_ip = BAD
         self.s._route_events = mock.Mock()
