@@ -332,15 +332,21 @@ class Decisions(unittest.TestCase):
 class Resolver(unittest.TestCase):
     def answer(self, errors=None):
         def run(args, **kwargs):
-            v4 = args[-1].endswith("=A")
-            data = {"Status": 0, "TC": False, "Question": [{"name": HOST + ".", "type": 1 if v4 else 28}]}
-            if v4:
-                data["Answer"] = [{"type": 1, "data": GOOD}]
-            else:
-                data.update(errors or {})
-            return subprocess.CompletedProcess(args, 0, json.dumps(data))
+            paths_out = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "--output"]
+            for target, code in zip(paths_out, (1, 28)):
+                data = {"Status": 0, "TC": False, "Question": [{"name": HOST + ".", "type": code}]}
+                if code == 1:
+                    data["Answer"] = [{"type": 1, "data": GOOD}]
+                else:
+                    data.update(errors or {})
+                target.write_text(json.dumps(data))
+            return subprocess.CompletedProcess(args, 0, "0 200 0\n1 200 0\n")
         cfg = config.validate({})
-        answers = probes.Probes(cfg, runner=run).resolve_public([HOST])
+        with patch.object(probes.Probes, "tun_interface", return_value="utun5"), \
+                patch.object(probes.Probes, "tun_binding", return_value="instance"), \
+                patch.object(probes.Probes, "route_interface", return_value="utun5"), \
+                patch.object(probes.Probes, "claude_target", return_value=("utun5", "cloudflare-dns.com", "198.18.0.8")):
+            answers = probes.Probes(cfg, runner=run).resolve_public([HOST])
         return direct.assess(answers, cfg, 1, 'doh')
 
     def test_clean_empty_aaaa_is_valid_but_not_a_timeout_or_unrelated_reply(self):

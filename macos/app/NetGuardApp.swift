@@ -82,6 +82,7 @@ struct NGObs: Decodable {
     var identity: String?
     var tun_binding: String?
     var path_changed: Bool?
+    var dns_pending: Bool?
     var ordinary_whitelist_entry: String?
     var claude_whitelist_entry: String?
     var egress: String?
@@ -308,16 +309,24 @@ struct NGDirectCheck: Decodable {
     var anomaly: Bool { moved?.isEmpty == false }
     var primaryVerified: Bool { primary == true && moved?.isEmpty == true }
 
+    var coverage: String? {
+        guard let done = main_complete, let count = main_total, done >= 0, count > 0, count >= done,
+              let at, at > 0, at <= Date().timeIntervalSince1970 else { return nil }
+        return "\(done)/\(count)"
+    }
+
     var summary: (text: String, tone: Tone) {
         if let ips = moved, !ips.isEmpty {
             return ("发现官方网段外的主站地址 " + ips.joined(separator: "、"), .bad)
         }
-        guard primaryVerified else { return ("claude.ai 的地址尚未完整核验", .warn) }
-        guard let done = main_complete, let count = main_total, done > 0, count >= done,
-              let at, at > 0, at <= Date().timeIntervalSince1970 else {
+        guard primaryVerified else {
+            let suffix = coverage.map { "（主站域名已核验 \($0)）" } ?? ""
+            return ("claude.ai 的地址尚未完整核验" + suffix, .warn)
+        }
+        guard let coverage, let done = main_complete, let count = main_total, done > 0 else {
             return ("主站域名核验记录不完整", .warn)
         }
-        let label = "\(done)/\(count) 个主站域名已核验"
+        let label = "\(coverage) 个主站域名已核验"
         if done < count { return ("\(label)，其余待确认", .warn) }
         return ("\(label)，均在官方网段内（\(fmtTime(at))）", .ok)
     }
@@ -524,13 +533,27 @@ struct NGStatus: Decodable {
         return o.ordinaryChecked && o.egress != nil && o.egress_ok == false ? o : nil
     }
 
+    // A probe can match while the daemon withholds a grant. Never display its IP
+    // during continuity review, or attribute an earlier match to the current check.
+    func freshObservation(at now: Double) -> Bool {
+        guard checksFresh(at: now), let at = observations?.checked_at, let check = guardInfo?.last_check,
+              let ttl = verification_ttl else { return false }
+        return at > 0 && at <= check && now - at < ttl
+    }
+
+    var dnsPending: Bool {
+        direct == true && directCheck?.moved?.isEmpty == true &&
+            (directCheck?.primary == false || observations?.dns_pending == true)
+    }
+
     func checkingContinuity(at now: Double) -> Bool {
         guard desktopContinuity == true, continuityPending == true, status_version == 2,
               phase == "unverified", flow_authorized == false, timeoutRecovery == nil,
               claudeBlock == false, realip != true, guardInfo?.enabled == true,
               guardInfo?.lockdown == false, guardInfo?.manual_required != true,
               checksFresh(at: now), rulesVerified, proxyVerified, displayedExits == nil,
-              directCheck?.anomaly != true, direct != true || directCheck?.primaryVerified == true
+              guardInfo?.last_findings?.isEmpty == true, directCheck?.anomaly != true,
+              direct != true || directCheck?.primaryVerified == true || dnsPending
         else { return false }
         return requireClaudeguard == false || claudeGuardStatus(self).tone == .ok
     }
@@ -807,16 +830,40 @@ final class Model: ObservableObject {
     var reviewingTimeout: Bool { status?.reviewingTimeout(at: Date().timeIntervalSince1970) == true }
     var checkingContinuity: Bool { status?.checkingContinuity(at: Date().timeIntervalSince1970) == true }
 
+    var reviewingDNS: Bool { checkingContinuity && status?.dnsPending == true }
+
+    var partialCoverage: String? {
+        guard let s = status, s.directPending, s.ready(at: Date().timeIntervalSince1970),
+              let check = s.directCheck, let count = check.main_complete, let total = check.main_total,
+              count > 0, count < total else { return nil }
+        return check.coverage
+    }
+
+    var exitMatchConfirmed: Bool { overall == .ok || partialCoverage != nil }
+
+    private var reviewDetail: String? {
+        guard let s = status, checkingContinuity, s.freshObservation(at: Date().timeIntervalSince1970) else {
+            return nil
+        }
+        if s.exitsVerified && s.dnsPending { return "白名单检测匹配" }
+        if let o = s.observations, o.claude_egress == nil, let why = o.claude_egress_why, !why.isEmpty {
+            return why
+        }
+        return nil
+    }
+
     var badge: String {
         guard overall != .stale else { return overall.word }
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
         if timeoutProgress != nil { return "隔离复核中" }
+        if reviewingDNS { return "主站解析待复核" }
         if checkingContinuity { return "出口未确认" }
         if reviewingTimeout { return "出口复核中" }
         if let cause = lockCause {
             return cause == .timeout || cause == .missing ? "预防性锁定" : "已锁定"
         }
         if overall == .bad { return "需要检查" }
+        if partialCoverage != nil { return "新连接已授权" }
         return overall.word
     }
 
@@ -835,13 +882,19 @@ final class Model: ObservableObject {
               let ok = o.claude_egress_ok else { return ("等待核验", .neutral) }
         if !ok { return ("不在白名单", .bad) }
         if s.claudeBlock == true || s.guardInfo?.lockdown == true { return ("检测匹配 · 仍隔离", .neutral) }
-        return overall == .ok ? ("白名单匹配", .ok) : ("匹配 · 待完整核验", .neutral)
+        return exitMatchConfirmed ? ("白名单匹配", .ok) : ("匹配 · 待完整核验", .neutral)
     }
 
     var resolution: String {
         guard let s = status, let g = s.guardInfo else { return "等待后台返回状态。" }
+        if reviewingDNS {
+            let session = sample.mainRunning == true ? "当前会话未隔离。" : ""
+            let note = s.exitsVerified && s.freshObservation(at: Date().timeIntervalSince1970)
+                ? "无需重复添加出口。" : ""
+            return session + "主站域名核验中，暂不授权新连接。" + note
+        }
         if checkingContinuity {
-            let warning = sample.mainRunning == true ? "桌面版未隔离，出口 IP 可能已变化。" : "出口 IP 可能已变化。"
+            let warning = sample.mainRunning == true ? "桌面版未隔离，出口 IP 可能已变化。" : "本轮未确认 Claude 出口，无法判断 IP 是否变化。"
             return warning + "NetGuard 启动入口暂停，核验通过后恢复。"
         }
         if reviewingTimeout {
@@ -926,8 +979,10 @@ final class Model: ObservableObject {
         if status?.phase == "degraded" { return "保护未完整核验" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
+        if reviewingDNS { return (reviewDetail ?? "出口未确认") + " · 暂停启动" }
         if checkingContinuity {
-            return sample.mainRunning == true ? "保留桌面会话 · 持续复测中" : "暂停启动 Claude · 持续复测中"
+            let session = sample.mainRunning == true ? "保留桌面会话" : "暂停启动 Claude"
+            return session + " · " + (reviewDetail.map { $0 + "，复测中" } ?? "持续复测中")
         }
         if reviewingTimeout {
             return sample.mainRunning == true ? "出口超时 · 保留当前会话" : "出口超时 · 暂停启动 Claude"
@@ -940,7 +995,8 @@ final class Model: ObservableObject {
             if status?.guardInfo?.enabled == false { return "自动防护已关闭" }
             if status?.phase == "unverified" { return "等待重新核验" }
             if let issue = status?.authorizationIssue { return issue }
-            if status?.directPending == true { return "部分主站地址待核验" }
+            if let coverage = partialCoverage { return "主站域名已核验 \(coverage) · 其余待复查" }
+            if status?.directPending == true { return status?.directSummary.text ?? "主站地址待核验" }
         }
         switch overall {
         case .ok: return status?.desktopContinuity == true ? "Claude 出口已确认 · 桌面会话优先" : "Claude 出口已确认"
@@ -1755,7 +1811,7 @@ struct ProtectionCard: View {
         let o = model.status?.displayedExits
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text(model.overall == .ok ? "Claude 出口" : "最近检测出口").foregroundStyle(quietText)
+                Text(model.exitMatchConfirmed ? "Claude 出口" : "最近检测出口").foregroundStyle(quietText)
                 if o?.proxy_down_direct != true {
                     let verdict = model.exitVerdict
                     Text(verdict.text).foregroundStyle(verdict.tone.color)
@@ -1817,7 +1873,7 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     } else if !exitOK || cgStatus.tone == .warn {
         claude = ("出口待核验", .warn)
     } else if s?.ready(at: Date().timeIntervalSince1970) == true {
-        claude = s?.directPending == true ? ("已授权 · 主站待核", .warn) : ("新连接已授权", .ok)
+        claude = s?.directPending == true ? ("已授权 · 部分待核", .warn) : ("新连接已授权", .ok)
     } else {
         claude = ("待确认", .warn)
     }
@@ -2298,7 +2354,10 @@ struct OverviewView: View {
                         HStack(alignment: .top, spacing: 12) {
                             IconBadge(symbol: "exclamationmark.triangle.fill", color: tint, size: 30)
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(model.lockCause == nil ? "需要处理" : "当前检查详情").font(.headline)
+                                let onlyDNS = attention == [s?.directSummary.text ?? ""] &&
+                                    (model.partialCoverage != nil || model.reviewingDNS)
+                                Text(onlyDNS ? "主站域名复查" : (model.lockCause == nil ? "需要处理" : "当前检查详情"))
+                                    .font(.headline)
                                 ForEach(attention, id: \.self) { item in
                                     Text(item).font(.callout).fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
@@ -2695,6 +2754,13 @@ struct WhitelistView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Panel {
                     SectionHeading(title: "添加节点出口", icon: "plus.circle")
+                    if model.reviewingDNS {
+                        Label(model.summaryTitle + "。主站解析待复核。", systemImage: "clock")
+                            .font(.callout).foregroundStyle(.orange)
+                    } else if let coverage = model.partialCoverage {
+                        Label("出口已匹配白名单，主站域名已核验 \(coverage)，无需重复添加。", systemImage: "clock")
+                            .font(.callout).foregroundStyle(.orange)
+                    }
                     Text("填入已确认属于代理节点的出口 IP 或 CIDR 网段。")
                         .font(.callout).foregroundStyle(.secondary)
                     HStack(spacing: 8) {
@@ -2747,7 +2813,7 @@ struct WhitelistView: View {
                     ForEach(list, id: \.self) { address in
                         Divider()
                         let matches = current?.matchLabel(address) ?? ""
-                        let inUse = !matches.isEmpty && model.overall == .ok
+                        let inUse = !matches.isEmpty && model.exitMatchConfirmed
                         HStack(alignment: .center, spacing: 12) {
                             IconBadge(symbol: address.contains("/") ? "square.grid.3x3" : "globe",
                                       color: inUse ? .green : NGStyle.orange, size: 30)

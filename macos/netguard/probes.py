@@ -684,50 +684,32 @@ class Probes:
         answers. Never fall back to plaintext DNS. Private, loopback and TUN-range
         answers are dropped.
         """
-        from concurrent.futures import ThreadPoolExecutor
+        from . import doh
         from .direct import Answers
         result = Answers(domains)
-        if via != "doh":
+        if via != "doh" or not result:
             return result
-        tun = [ipaddress.ip_network(self.cfg[k], strict=False) for k in ("tun_v4", "tun_v6")]
+        # An interface binding on the HTTPS socket alone does not constrain
+        # the system resolver. Pin the resolver's hostname to a single fake
+        # address queried through the TUN; retain its TLS name. Use separate
+        # probe diagnostics so a refresh cannot change the exit check reason.
+        probe = Probes(self.cfg, runner=self.runner)
+        iface = probe.tun_interface()
+        if not re.fullmatch(r"utun[0-9]+", iface or "") or probe.route_interface() != iface:
+            return result
+        binding = probe.tun_binding(iface)
+        if not binding:
+            return result
+        target = probe.claude_target(self.DOH_URL, continuity=True)
+        if not target or target[0] != iface or not target[2]:
+            return result
+        _, host, addr = target
 
-        def one(job):
-            name, version = job
-            code, qtype = (1, "A") if version == 4 else (28, "AAAA")
-            response = self.runner([paths.CURL, "-q", "-fsS", "--max-time", "6", "--noproxy", "*",
-                                    "--max-filesize", "65536", "-H", "accept: application/dns-json",
-                                    self.DOH_URL % (name, qtype)], timeout=10)
-            if response.returncode:
-                return None
-            try:
-                data = json.loads(response.stdout)
-                question, = data["Question"]
-                if (data["Status"] != 0 or data.get("TC") is not False or
-                        question["name"].rstrip(".").lower() != name or question["type"] != code):
-                    return None
-                entries = data.get("Answer", [])
-                if not isinstance(entries, list):
-                    return None
-                found = set()
-                for entry in entries:
-                    if entry["type"] != code:
-                        continue
-                    addr = ipaddress.ip_address(entry["data"])
-                    if (addr.version != version or not addr.is_global or addr.is_multicast
-                            or any(addr in net for net in tun) or "%" in str(addr)):
-                        return None
-                    found.add(str(addr))
-                return found
-            except (ValueError, AttributeError, TypeError, KeyError):
-                return None
+        def current():
+            return (probe.tun_interface() == iface and probe.tun_binding(iface) == binding
+                    and probe.route_interface() == iface and probe.route_interface(addr) == iface)
 
-        jobs = [(name, v) for name in result for v in (4, 6)]
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            for (name, version), records in zip(jobs, pool.map(one, jobs)):
-                if records is not None:
-                    result.confirmed.add((name, version))
-                    result[name].extend(sorted(records))
-        return result
+        return doh.lookup(result, self.cfg, self.runner, self.DOH_URL, iface, host, addr, current)
 
     def dns_ok(self, name="www.apple.com"):
         result = self.runner([paths.DSCACHEUTIL, "-q", "host", "-a", "name", name], timeout=10)

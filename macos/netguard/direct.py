@@ -57,7 +57,10 @@ def assess(answers, cfg, at, via):
     return {"at": at, "via": via, "aux": sorted(aux),
             "moved": sorted({ip for values in outside.values() for ip in values}),
             "by_host": {k: sorted(v) for k, v in outside.items()}, "complete": complete,
-            "answered": sum(bool(v) for v in answers.values())}
+            # A refresh interrupted by a path change can only extend the deny
+            # set. Do not expire previously learned addresses on its behalf.
+            "answered": sum(bool(values) and any((name, v) in answers.confirmed for v in (4, 6))
+                            for name, values in answers.items())}
 
 
 def merge(state, result, now):

@@ -139,6 +139,16 @@ struct StatusTests {
         try expect(.warn, ["direct": true, "direct_check": complete.merging(["main_complete": 7]) { _, v in v }],
                    launchable: true)
         precondition(model.status?.directSummary.text.contains("7/10") == true)
+        precondition(model.badge == "新连接已授权" && model.summaryTitle.contains("7/10"))
+        precondition(model.exitVerdict.text == "白名单匹配" && model.exitVerdict.tone == .ok)
+        let partial: [String: Any] = ["direct": true, "direct_check": complete.merging(["main_complete": 3]) { _, v in v }]
+        try expect(.warn, partial.merging(["flow_authorized": false]) { _, v in v })
+        precondition(model.partialCoverage == nil && model.summaryTitle.contains("未授权"))
+        try expect(.stale, partial, guardChanges: ["last_verified": now - 31])
+        precondition(model.partialCoverage == nil && model.badge == "状态未知")
+        try expect(.warn, ["direct": true, "direct_check": complete.merging(["main_complete": 0]) { _, v in v }],
+                   launchable: true)
+        precondition(model.partialCoverage == nil && model.exitVerdict.tone != .ok)
         try expect(.warn, ["direct": true, "direct_check": complete.merging(["primary": false]) { _, v in v }])
         try expect(.warn, ["direct": true, "direct_check": ["moved": [String]()]])
         try expect(.bad, ["direct": true, "phase": "unverified", "direct_check": ["moved": ["192.0.2.10"]]])
@@ -283,6 +293,37 @@ struct StatusTests {
             try expect(.warn, pending.merging(changes) { _, v in v }, guardChanges: noProof)
             precondition(!model.checkingContinuity && !model.summaryTitle.contains("保留"))
         }
+        let dns = pending.merging([
+            "direct": true, "observations": proxy,
+            "direct_check": complete.merging(["primary": false, "main_complete": 0]) { _, v in v }
+        ]) { _, v in v }
+        try expect(.warn, dns, guardChanges: noProof)
+        precondition(model.reviewingDNS && model.badge == "主站解析待复核")
+        precondition(model.summaryTitle.contains("白名单检测匹配") && model.summaryTitle.contains("暂停启动"))
+        precondition(model.resolution.contains("暂不授权") && model.resolution.contains("无需重复添加"))
+        precondition(model.status?.directSummary.text.contains("0/10") == true)
+        precondition(model.status?.displayedExits == nil && model.exitVerdict.tone != .ok)
+        let dnsNodes = chainNodes(model.status, overall: model.overall)
+        precondition(dnsNodes.last?.detail == "暂停启动" && !dnsNodes.contains { $0.detail.contains("203.0.113.8") })
+        let tls = missing.merging(["claude_egress_why": "TLS 握手失败"]) { _, v in v }
+        try expect(.warn, dns.merging(["observations": tls]) { _, v in v }, guardChanges: noProof)
+        precondition(model.reviewingDNS && model.summaryTitle.contains("TLS 握手失败"))
+        precondition(!model.resolution.contains("无需重复添加"))
+        try expect(.warn, pending.merging(["observations": tls]) { _, v in v }, guardChanges: noProof)
+        precondition(!model.reviewingDNS && model.summaryTitle.contains("TLS 握手失败"))
+        let oldProbe = proxy.merging(["checked_at": now - 31]) { _, v in v }
+        try expect(.warn, dns.merging(["observations": oldProbe]) { _, v in v }, guardChanges: noProof)
+        precondition(!model.summaryTitle.contains("匹配") && !model.resolution.contains("无需重复添加"))
+        try expect(.warn, dns.merging(["observations": wrong]) { _, v in v }, guardChanges: noProof)
+        precondition(!model.reviewingDNS && model.exitVerdict.tone == .bad)
+        try expect(.bad, dns, guardChanges: ["lockdown": true, "reason_codes": ["egress_claude"]])
+        precondition(!model.reviewingDNS && model.badge == "已锁定")
+        try expect(.bad, dns, guardChanges: ["check_error": "后台核验失败"])
+        precondition(!model.reviewingDNS && model.headline == "后台核验失败")
+        try expect(.stale, dns, guardChanges: ["last_check": now - 31])
+        precondition(!model.reviewingDNS && model.badge == "状态未知")
+        try expect(.bad, dns.merging(["direct_check": ["moved": ["192.0.2.1"]]]) { _, v in v })
+        precondition(!model.reviewingDNS && model.summaryTitle.contains("主站地址异常"))
         try expect(.warn, pending.merging(["observations": wrong]) { _, v in v })
         precondition(!model.checkingContinuity && model.exitVerdict.tone == .bad)
         try expect(.bad, pending.merging(["phase": "isolated", "claude_block": true]) { _, v in v },
