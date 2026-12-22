@@ -30,19 +30,21 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=3) as s:
 """
 
 HOLDER = """
-import socket, sys
-with socket.socket(fileno=int(sys.argv[1])) as listener:
-    if not listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN):
+import signal, socket, sys
+with socket.socket(fileno=0) as listener:
+    if listener.getsockname() != ('127.0.0.1',int(sys.argv[1])) or not listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN):
         sys.exit(94)
     print('custody', flush=True)
-    sys.stdin.buffer.read(1)
+    signal.pause()
 """
 
 
 @contextlib.contextmanager
-def child(user, gid, program, value, *, descriptors=()):
+def child(user, gid, program, value, *, listener=None):
     options = identity(user, gid)
-    options.update(stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=descriptors)
+    # Use a standard descriptor across Apple's Python launcher rather
+    # than assuming an arbitrary descriptor survives the launcher.
+    options.update(stdin=listener or subprocess.PIPE, stdout=subprocess.PIPE)
     cmd = command(user, gid, ["/usr/bin/python3", "-IB", "-c", program, str(value)])
     proc = subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}, cwd="/tmp", **options)
     try:
@@ -51,13 +53,15 @@ def child(user, gid, program, value, *, descriptors=()):
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=3)
-        proc.stdin.close()
+        if proc.stdin:
+            proc.stdin.close()
         proc.stdout.close()
 
 
 def expect(proc, token):
-    require(select.select([proc.stdout], [], [], 4)[0] and proc.stdout.readline().strip() == token,
-            "missing child signal")
+    ready = bool(select.select([proc.stdout], [], [], 4)[0] and proc.stdout.readline().strip() == token)
+    print("OBS child", token.decode(), ready, "status", proc.poll(), flush=True)
+    require(ready, "missing child signal")
 
 
 def exclusive(port):
@@ -80,7 +84,7 @@ def rotate(user, pf, gate, fresh, replace):
         with gate.accept()[0] as conn:
             conn.settimeout(2)
             require(conn.recv(7, socket.MSG_WAITALL) == b"initial", "initial socket not usable")
-            with child(user, user.pw_gid, HOLDER, gate.fileno(), descriptors=(gate.fileno(),)) as worker:
+            with child(user, user.pw_gid, HOLDER, old, listener=gate) as worker:
                 expect(worker, b"custody")
                 worker.kill()
                 require(worker.wait(timeout=4) == -signal.SIGKILL, "worker did not exit")
