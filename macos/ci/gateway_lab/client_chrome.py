@@ -21,7 +21,7 @@ import time
 
 LOOP = "127.0.0.1"
 SOURCE = Path(os.environ["NG_CHROME_DIR"])
-APP = SOURCE / "mount/Google Chrome.app"
+APP = SOURCE / "Google Chrome.app"
 BINARY = APP / "Contents/MacOS/Google Chrome"
 SIGNED = ('anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV" '
           'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
@@ -101,8 +101,7 @@ def guest(tmp):
             "dedicated hosted guest only")
     runner = pwd.getpwnam("runner")
     require(SOURCE.parent == Path("/private/tmp") and SOURCE.name.startswith("ngchrome-")
-            and SOURCE.stat().st_uid == runner.pw_uid and stat.S_IMODE(SOURCE.stat().st_mode) == 0o700
-            and APP.parent.is_mount() and os.statvfs(APP.parent).f_flag & os.ST_RDONLY,
+            and SOURCE.stat().st_uid == runner.pw_uid and stat.S_IMODE(SOURCE.stat().st_mode) == 0o700,
             "unrecognized Chrome fixture")
     require(runner.pw_uid > 0 and not tmp.is_symlink() and tmp.is_dir()
             and tmp.stat().st_uid == runner.pw_uid and stat.S_IMODE(tmp.stat().st_mode) == 0o700
