@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE))
 from channel import Denied, Receiver, fixture_tls
 from client_session import ClientGroup, ClientScope
 from lab import check_environment, require, run
+from web_dispatch import experiment as sender_experiment
 from web_group import exercise
 from web_proxy import DENIED, PROBES, ProxyCrash, counters
 
@@ -37,7 +38,8 @@ WORKER = b"""const run=async e => {
     }
     return;
   }
-  const reply=await fetch('/send',{method:'POST', body:e.data});
+  const ticket = e.data && e.data.ticket;
+  const reply=await fetch(ticket ? '/perform' : '/send',{method:'POST', body:ticket || e.data});
   e.ports[0].postMessage(reply.status);
 };
 self.onmessage = e => {
@@ -183,6 +185,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             test.stop.set()
         elif self.path == "/send":
             self.reply(*test.send(label))
+        elif self.path in ("/actions", "/perform"):
+            self.reply(*self.server.sender.handle(self.path, label))
         elif self.path == "/fault":
             self.server.crash.transition(label)
             self.reply(200)
@@ -301,7 +305,8 @@ def main():
             require(not select.select(traps, [], [], .1)[0], "queued control")
             gateway.test = test = Scenario(a, b, tls)
             html = (HERE / "web_fixture.html").read_text().replace("TRAP_PORT", str(trap))
-            with crash.experiment():
+            with crash.experiment(), sender_experiment(server, tls) as dispatch:
+                gateway.sender = dispatch
                 gateway.crash = crash
                 gateway.worker = WORKER
                 for label, port in zip(PROBES, crash.ports):

@@ -79,6 +79,29 @@
     check((await call('/send','held')).status === 403);
     check(await workerCall(sw,'after-hold') === 403);
     stage = 11;
+    // These tickets are created only by the local fixture. Observe a real
+    // sender process disappearing between upstream receipt and its reply.
+    const getActions = async label => {
+      const reply = await call('/actions', label);
+      check(reply.ok);
+      return (await reply.text()).split(' ');
+    };
+    const [old, unused] = await getActions('initial');
+    const result = await call('/perform', old);
+    check(result.status === 409 && await result.text() === 'unconfirmed');
+    stage = 12;
+    const [fresh] = await getActions('new');
+    check(new Set([old, unused, fresh]).size === 3);
+    check(await workerCall(sw, {ticket:old}) === 403);
+    check((await call('/perform', unused)).status === 403);
+    stage = 13;
+    const raced = await Promise.all([
+      workerCall(sw, {ticket:fresh}),
+      call('/perform', fresh).then(r => r.status)
+    ]);
+    check(raced.sort().join(',') === '200,403');
+    check(await workerCall(sw, {ticket:fresh}) === 403);
+    stage = 14;
     await call('/finish','done');
   } catch (_) {
     await call('/finish','failed-' + stage);

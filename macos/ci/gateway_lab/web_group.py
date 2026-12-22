@@ -33,6 +33,7 @@ def exercise(server, tls):
         deliveries, results = [], []
         arrived, release, responded = (threading.Event() for _ in range(3))
         original = secrets.token_hex(16)
+        busy = secrets.token_hex(16)
 
         def receive(path, version, body):
             deliveries.append(body)
@@ -63,7 +64,8 @@ def exercise(server, tls):
         task.start()
         try:
             require(arrived.wait(2), "missing pending message")
-            local_only(lambda: send(first, secrets.token_hex(16), b"{}"), "busy")
+            local_only(lambda: send(first, busy, b"{}"), "busy")
+            local_only(lambda: send(third, busy, b"{}"), "duplicate")
             sites[1] = b
             must_deny(lambda: send(second, secrets.token_hex(16), b"{}"), "unverified observation")
             task.join(.8)
@@ -83,6 +85,8 @@ def exercise(server, tls):
         sites[1] = a
         second.recover()
         local_only(lambda: send(second, original, b"{}"), "duplicate")
+        local_only(lambda: send(second, busy, b"{}"), "duplicate")
+        print("PASS busy action cannot be replayed by a sibling before or after recovery", flush=True)
         require(send(second, secrets.token_hex(16), b'{"new":true}') == ("application/json", b"{}"),
                 "fresh verified send failed")
         now[0] += 5

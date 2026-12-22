@@ -82,10 +82,22 @@ class ClientScope:
 
     @contextlib.contextmanager
     def _session(self, checking, transaction=None):
-        if not self._writer.acquire(blocking=False):
-            raise Denied("busy")
         g = self._group
         controls = []
+        with g._lock:
+            if not checking:
+                # Consume even a busy attempt. Otherwise another writer could
+                # replay this operation as soon as the busy writer releases.
+                if type(transaction) is not str or not re.fullmatch("[0-9a-f]{32}", transaction):
+                    raise Denied("invalid transaction")
+                if transaction in g._spent:
+                    raise Denied("duplicate")
+                if len(g._spent) >= 2048:
+                    g.revoke(hold=True)
+                    raise Denied("capacity")
+                g._spent.add(transaction)
+            if not self._writer.acquire(blocking=False):
+                raise Denied("busy")
 
         def dial():
             raw = self._dial()
@@ -103,17 +115,6 @@ class ClientScope:
 
         try:
             with g._lock:
-                if not checking:
-                    # One local operation ID throughout cancellation, channel
-                    # failure and recovery. Never recycle IDs or retain bodies.
-                    if type(transaction) is not str or not re.fullmatch("[0-9a-f]{32}", transaction):
-                        raise Denied("invalid transaction")
-                    if transaction in g._spent:
-                        raise Denied("duplicate")
-                    if len(g._spent) >= 2048:
-                        g.revoke(hold=True)
-                        raise Denied("capacity")
-                    g._spent.add(transaction)
                 if g._hold or (not checking and self._ready_epoch != g._epoch):
                     raise Denied("paused")
                 epoch = g._epoch
