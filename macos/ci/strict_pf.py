@@ -1,0 +1,134 @@
+"""GitHub-hosted macOS guest only, called from integration.sh's real PF matrix."""
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+
+def require(ok, msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+
+def wait_for_payload(tun, payload, expected):
+    until = time.monotonic() + (1 if expected else .25)
+    got = False
+    while time.monotonic() < until:
+        tun.settimeout(max(.01, until - time.monotonic()))
+        try:
+            if tun.recv(8192).endswith(payload):
+                got = True
+                break
+        except socket.timeout:
+            break
+    require(got == expected, "unexpected utun datagram result")
+
+
+def main():
+    require(os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("RUNNER_OS") == "macOS" and os.environ.get("GITHUB_RUN_ID")
+            and os.geteuid() == 0 and not os.path.exists("/Library/NetGuard/strict.target"),
+            "Only for a disposable macOS runner")
+    sys.path.insert(0, "/Library/NetGuard/lib")
+    from netguard import config, pfrules, util
+
+    runner, gid = os.environ["SUDO_USER"], int(sys.argv[1])
+    require(gid > 0 and runner != "root", "missing fixture identity")
+    cfg = config.validate({})
+    peer, other = cfg["bypass_probe_targets"]
+    pf = pfrules.PF()
+    require(pf.enabled() and 'label "ng_direct"' in pf.anchor_rules(),
+            "integration matrix not active")
+    # The single-use control socket owns and removes only its own point-to-point
+    # test interface, with no changes to the default route, DHCP or DNS.
+    with socket.socket(socket.AF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL) as tun:
+        tun.connect(("com.apple.net.utun_control", 0))
+        name = tun.getsockopt(socket.SYSPROTO_CONTROL, 2, 32).split(b"\0")[0].decode("ascii")
+        require(name.startswith("utun") and name[4:].isdigit(), "missing utun")
+        subprocess.run(["/sbin/ifconfig", name, "inet", "198.18.0.1", "198.18.0.2", "up"],
+                       check=True, timeout=3)
+        active = {"mode": "active", "tun": name, "peer_ips": [peer], "peer_port": 443}
+        closed = {"mode": "blocked"}
+        # Return control to integration.sh's cleanup on errors, including timeout.
+        def deadline(*_):
+            raise RuntimeError("strict matrix timeout")
+
+        def install(spec):
+            pf.load(pfrules.render(cfg, 0, gid, strict=spec))
+            fp = pfrules.fingerprint(pf.anchor_rules())
+            require(pf.integrity(fp, strict=spec)["complete"], "strict markers did not survive PF readback")
+
+        def blocked(label, fn):
+            before = pf.packet_count("ng_block_all")
+            try:
+                fn()
+            except OSError:
+                pass  # UDP/TCP may report success to the sender while blocked.
+            require(pf.packet_count("ng_block_all") > before, label + " did not hit the deny rule")
+
+        def assert_refused(identity, addr, port):
+            cmd = ["/usr/bin/sudo", "-n", "-u", runner, "/tmp/ngci/prober" + identity,
+                   addr, str(port), "1000"]
+            r = subprocess.run(cmd, capture_output=True, timeout=3, text=True)
+            require(r.returncode == 1 and r.stdout.startswith("FAIL "), "expected a denied connection")
+
+        signal.signal(signal.SIGALRM, deadline)
+        signal.alarm(25)
+        # Same uid/gid as the fixture's setuid core, only in this child process.
+        os.setgid(gid)
+        with util.StateLock(timeout=3):
+            try:
+                pf.load(pfrules.render(cfg, 0, gid))
+                with socket.create_connection((peer, 443), timeout=3) as tcp, \
+                        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    udp.connect((peer, 53))
+                    udp.send(b"ng")
+                    raw = pf._pf("-s", "states").stdout
+                    for proto, sock in [("tcp", tcp), ("udp", udp)]:
+                        src = "%s:%s" % sock.getsockname()
+                        require(any(proto in row.split() and src in row and peer in row
+                                    for row in raw.splitlines()), "missing baseline " + proto + " PF state")
+                    install(closed)
+                    require(pf.revoke_strict_states() > 0, "old TCP/UDP states not revoked")
+                    blocked("existing UDP", lambda: udp.send(b"ng"))
+                    blocked("existing TCP", lambda: tcp.send(b"ng"))
+                    print("PASS strict closed: pre-existing TCP and UDP states removed, packets denied")
+                install(active)
+                before = pf.packet_count("ng_strict_peer")
+                with socket.create_connection((peer, 443), timeout=3) as tcp, \
+                        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    require(pf.packet_count("ng_strict_peer") > before, "pinned peer not reached")
+                    # A TCP handshake must work without a persistent PF state.
+                    src = "%s:%s" % tcp.getsockname()
+                    require(not any(src in row and peer in row for row in pf._pf("-s", "states").stdout.splitlines()),
+                            "active peer created persistent TCP state")
+                    blocked("ordinary user", lambda: assert_refused("", peer, 443))
+                    blocked("unapproved peer", lambda: assert_refused("-core", other, 443))
+                    blocked("unapproved port", lambda: assert_refused("-core", peer, 80))
+                    blocked("core DNS", lambda: udp.sendto(b"ng", (peer, 53)))
+                    udp.connect(("198.18.0.2", 51234))
+                    udp.send(b"strict-active")
+                    wait_for_payload(tun, b"strict-active", True)
+                    require(pf.packet_count("ng_strict_tun") > 0, "TUN pass rule did not match")
+                    print("PASS strict active: pinned core TCP and real utun only; denied user, peer, port and DNS")
+                    install(closed)
+                    # Prove the original open sockets are blocked even before
+                    # cleanup, because both strict permit rules are stateless.
+                    blocked("held peer", lambda: tcp.send(b"ng"))
+                    blocked("held utun", lambda: udp.send(b"strict-closed"))
+                    wait_for_payload(tun, b"strict-closed", False)
+                    blocked("new peer", lambda: assert_refused("-core", peer, 443))
+                    pf.revoke_strict_states()
+                    print("PASS strict active to closed: held peer and actual utun socket no longer pass")
+            finally:
+                signal.alarm(0)
+                # The shell test removes its own matrix anchor immediately next.
+                # No strict rule or temporary interface survives a failed case.
+                pf.flush()
+
+
+if __name__ == "__main__":
+    main()

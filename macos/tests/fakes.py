@@ -34,6 +34,7 @@ class FakePfctl:
         self.table = None
         self.next_token = 1000
         self.other_enabled = False
+        self.states = ""
         self.main_ref = True
         self.calls = []
         self.fail_load = False
@@ -109,6 +110,8 @@ class FakePfctl:
         if a == ["-a", paths.ANCHOR, "-F", "rules"]:
             self.anchor_text = ""
             return ok()
+        if a == ["-s", "states"]:
+            return ok(self.states)
         if a == ["-sr"]:
             main = ['anchor "com.apple/*" all'] if self.main_ref else []
             return ok("".join(l + "\n" for l in main + self.main_extra))

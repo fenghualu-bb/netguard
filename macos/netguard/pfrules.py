@@ -14,6 +14,7 @@ loopback. Pass rules are not `quick`, so another tool's `block quick` (ClaudeGua
 still wins; the default block is overridden only by our own permits.
 """
 import hashlib
+import ipaddress
 import re
 
 from . import paths, util
@@ -36,7 +37,48 @@ def _list(values):
     return "{ " + ", ".join(values) + " }"
 
 
-def render(cfg, core_uid, core_gid, dns_block=None, isolate=False, direct=False, direct_block=()):
+def _strict_tail(cfg, strict, gid):
+    """Replace *all* normal permits. No physical LAN, UDP or DNS exceptions.
+
+    PF states survive a ruleset replacement. Strict outbound permits are stateless
+    even for established TCP, so changing this anchor revokes them per packet.
+    We add no pass-in exception. A stricter inbound firewall can prevent replies,
+    which must be handled as a failed verification, not grounds to widen access.
+    """
+    if not isinstance(strict, dict) or strict.get("mode") not in ("blocked", "active"):
+        raise PFError("高级防护状态无法确认")
+    if strict["mode"] == "blocked":
+        return [
+            'block drop in quick on ! lo0 all label "ng_strict_closed"',
+            'block return out quick all label "ng_block_all"',
+            "",
+        ]
+    tun, ips, port = strict.get("tun"), strict.get("peer_ips"), strict.get("peer_port")
+    if (not isinstance(tun, str) or not re.fullmatch(r"utun[0-9]{1,6}", tun)
+            or not isinstance(ips, (list, tuple)) or not 1 <= len(ips) <= 8
+            or type(port) is not int or not (port == 443 or 1024 < port <= 65535)
+            or port in (5353, 5355) or not 0 < gid < 2**31):
+        raise PFError("无法限定高级防护的代理入口")
+    try:
+        peers = [ipaddress.IPv4Address(ip) for ip in ips if isinstance(ip, str)]
+        excluded = [ipaddress.ip_network(net) for net in cfg["anthropic_v4"] + [cfg["tun_v4"]]]
+    except ValueError:
+        raise PFError("高级防护入口地址格式错误") from None
+    if (len(peers) != len(ips) or len(set(peers)) != len(peers)
+            or any(not ip.is_global or ip.is_multicast or ip.is_reserved
+                   or any(ip in net for net in excluded) for ip in peers)):
+        raise PFError("高级防护入口地址不符合要求")
+    return [
+        'block return out all label "ng_block_all"',
+        'pass out on %s inet from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v4"]),
+        'pass out on %s inet6 from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v6"]),
+        'pass out on ! %s inet proto tcp to %s port = %d user 0 group %d flags any no state label "ng_strict_peer"'
+        % (tun, _list([str(ip) for ip in sorted(peers)]), port, gid),
+        "",
+    ]
+
+
+def render(cfg, core_uid, core_gid, dns_block=None, isolate=False, direct=False, direct_block=(), strict=None):
     """Anchor text. core_uid/core_gid identify the FlClash core's sockets.
 
     dns_block: block DNS outside the TUN including the LAN router (None = config value if it
@@ -91,6 +133,10 @@ def render(cfg, core_uid, core_gid, dns_block=None, isolate=False, direct=False,
     if cfg["anthropic_v6"]:
         lines.append('block return out quick inet6 %sto %s label "ng_anthropic"'
                      % (src6, _list(cfg["anthropic_v6"])))
+    if strict is not None:
+        if direct:
+            raise PFError("高级防护与直连模式不兼容")
+        return "\n".join(lines + _strict_tail(cfg, strict, core_gid))
     if direct:
         addresses = sorted(set(str(a) for a in direct_block))
         lines += [
@@ -172,7 +218,7 @@ def _anchor_name(rule):
     return match.group(1) if match else None
 
 
-def foreign_permit(rule, after_netguard, tunnel=None):
+def foreign_permit(rule, after_netguard, tunnel=None, strict=False):
     """True if this pf rule (from `pfctl -sr`) could let outbound traffic past NetGuard.
 
     `tunnel`: the proxy TUN interface (e.g. utun4). A permit bound to it only lets traffic
@@ -185,13 +231,63 @@ def foreign_permit(rule, after_netguard, tunnel=None):
         return False
     if len(words) > 1 and words[1] == "in":
         return False
+    exempt = ("lo0",) if strict else _IGNORED_IFACES + ((tunnel,) if tunnel else ())
     for i, word in enumerate(words[:-1]):
-        if word == "on" and (words[i + 1] in _IGNORED_IFACES or (tunnel and words[i + 1] == tunnel)):
+        if word == "on" and words[i + 1] in exempt:
             return False
     return after_netguard or "quick" in words
 
 
 MAIN_ANCHOR_RE = re.compile(r'^anchor "com\.apple/\*"', re.M)
+
+
+def _state_host(value):
+    """Numeric hosts from Darwin pfctl -s states. Never accept names or CIDRs."""
+    # pfctl prints IPv4:port and IPv6[port]. Some tools use [IPv6]:port.
+    value = value.strip("()")
+    if value.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\](?::[0-9]+)?", value)
+        if not m:
+            raise ValueError
+        value = m.group(1)
+    elif value.count(":") == 1 and "." in value:
+        value = re.sub(r":[0-9]+$", "", value)
+    else:
+        value = re.sub(r"\[[0-9]+\]$", "", value)
+    value = re.sub(r"%[a-zA-Z0-9_]+$", "", value)
+    if "%" in value:
+        raise ValueError
+    host = ipaddress.ip_address(value)
+    if host.is_unspecified:
+        raise ValueError
+    return host
+
+
+def _state_pairs(text):
+    """Only exact numeric origin/destination pairs. Fail on unfamiliar NAT formats.
+
+    Surviving inbound states can authorize outbound replies as well. Keep
+    loopback-only sessions intact, including the local control channel.
+    """
+    pairs = set()
+    uncertain = False
+    for row in text.splitlines():
+        f = row.split()
+        if not f:
+            continue
+        try:
+            if len(f) < 5 or f[3] not in ("->", "<-") or f.count("->") + f.count("<-") != 1:
+                raise ValueError
+            first, second = _state_host(f[2]), _state_host(f[4])
+            if first.version != second.version:
+                raise ValueError
+            if first.is_loopback and second.is_loopback:
+                continue
+            source, dest = (first, second) if f[3] == "->" else (second, first)
+            pairs.add((str(source), str(dest)))
+        except ValueError:
+            uncertain = True
+    return pairs, uncertain
 
 
 class PF:
@@ -267,7 +363,7 @@ class PF:
             names.append(name if name.startswith(parent + "/") else parent + "/" + name)
         return sorted(names)
 
-    def foreign_permits(self, direct=False, tunnel=None):
+    def foreign_permits(self, direct=False, tunnel=None, strict=False):
         """Other pf rules that can override NetGuard's block (read-only).
 
         pf evaluates the main ruleset in order and expands `anchor "com.apple/*"` in name
@@ -281,7 +377,7 @@ class PF:
         after = [False]
 
         def judge(where, rule):
-            if foreign_permit(rule, after[0] and not direct, tunnel=tunnel):
+            if foreign_permit(rule, after[0] and not direct, tunnel=tunnel, strict=strict):
                 found.append((where, rule))
 
         def walk(name, depth):
@@ -362,6 +458,29 @@ class PF:
         self.check_syntax(text)
         self._pf("-a", paths.ANCHOR, "-f", "-", input=text)
 
+    def revoke_strict_states(self):
+        """Must run under the existing state lock after installing strict rules.
+
+        Darwin's pfctl -k is not anchor-scoped. Never flush states or use a
+        network, wildcard or name. Only remove exact host pairs identified by
+        the kernel, then require independent state readback before success.
+        This can interrupt other applications using the same host pair.
+        """
+        labels = set(re.findall(r'label "([^"]+)"', self.anchor_rules()))
+        if ("ng_block_all" not in labels or "ng_direct" in labels
+                or not labels.intersection(("ng_strict_peer", "ng_strict_closed"))):
+            raise PFError("未确认高级防护规则，拒绝操作连接状态")
+        pairs, uncertain = _state_pairs(self._pf("-s", "states").stdout)
+        failed = False
+        for src, dst in sorted(pairs):
+            # Do not propagate endpoint addresses to logs on failure.
+            if self._pf("-k", src, "-k", dst, check=False).returncode:
+                failed = True
+        remaining, unreadable = _state_pairs(self._pf("-s", "states").stdout)
+        if uncertain or unreadable or remaining or failed:
+            raise PFError("旧连接状态未能完整撤销，请保持高级防护封锁")
+        return len(pairs)
+
     def flush(self):
         # rules only: never `-F all`, which would also flush every connection state.
         self._pf("-a", paths.ANCHOR, "-F", "rules", check=False)
@@ -380,7 +499,8 @@ class PF:
         if token and token_in_references(token, self.references()):
             self._pf("-X", token, check=False)
 
-    def integrity(self, expected_fp, direct=False, direct_block=None, isolate=None, addresses=None):
+    def integrity(self, expected_fp, direct=False, direct_block=None, isolate=None, addresses=None,
+                  strict=None):
         """direct_block: in direct mode the table contents must match too (pfctl -sr does not
         print table contents, so the fingerprint alone would miss a flushed table)."""
         out = {"pf_enabled": False, "main_anchor_ref": False, "rules_match": False,
@@ -393,6 +513,12 @@ class PF:
             labels = set(re.findall(r'label "([^"]+)"', rules))
             out["mode_match"] = (MARKER[bool(direct)] in labels and MARKER[not direct] not in labels
                                  and (isolate is None or ("ng_claude" in labels) == isolate))
+            if strict is not None:
+                mode = strict.get("mode") if isinstance(strict, dict) else strict
+                expected = {"off": set(), "active": {"ng_strict_tun", "ng_strict_peer"},
+                            "blocked": {"ng_strict_closed"}}.get(mode) if isinstance(mode, str) else None
+                actual = {name for name in labels if name.startswith("ng_strict_")}
+                out["mode_match"] &= (actual == expected and (mode == "off" or not direct))
             out["rules_match"] = bool(expected_fp and fingerprint(rules) == expected_fp and out["mode_match"])
             if direct and direct_block is not None and out["rules_match"]:
                 out["rules_match"] = self.direct_table() == sorted(set(direct_block))

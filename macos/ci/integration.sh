@@ -292,6 +292,9 @@ check "排在 NetGuard 前的 quick 放行被发现" [ "$(py "$FOREIGN_SCAN")" =
 /sbin/pfctl -a com.apple/100.NGTestBypass -F rules >/dev/null 2>&1
 check "测试锚点清理后扫描回到 0" [ "$(py "$FOREIGN_SCAN")" = "0" ]
 
+echo "  -- 高级防护：真实 utun、物理入口范围、旧连接撤销与失效封锁"
+check "单出口高级防护真实 PF 矩阵" "$(cat "$ROOT/python-path")" -IB "$HERE/strict_pf.py" "$GID"
+
 /sbin/pfctl -a "$ANCHOR" -F rules >/dev/null 2>&1
 /sbin/pfctl -X "$MATRIX_TOKEN" >/dev/null 2>&1; MATRIX_TOKEN=""
 check "矩阵清理后规则为空" anchor_empty
