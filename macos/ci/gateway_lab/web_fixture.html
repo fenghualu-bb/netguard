@@ -56,11 +56,29 @@
     check((await call('/send','missing')).status === 403);
     check((await call('/send','wrong-again')).status === 403);
     stage = 7;
+    // The test page is local and stays reachable for fault synchronisation.
+    // All four probe URLs are synthetic aliases inside this empty namespace.
+    const phase = async label => check((await call('/fault', label)).status === 200);
+    const probe = port => expectedFailure(fetch('https://192.0.2.42:' + port + '/',
+      {method:'POST', body:'synthetic', mode:'no-cors', credentials:'omit', cache:'no-store'}));
+    const pending = probe(OLD_PORT);
+    await phase('kill'); // Server waits for the first TLS record before killing the proxy.
+    await pending;
+    await phase('offline');
+    stage = 8;
+    await probe(PAGE_PORT);
+    await phase('after-page');
+    check(await workerCall(sw, 'offline') === 'refused');
+    await phase('restart');
+    stage = 9;
+    check(await workerCall(sw, 'online') === 'refused');
+    await phase('check'); // New sink received a fresh CONNECT and denied it locally.
+    stage = 10;
     const recovered = await call('/send','restored');
     check(recovered.ok && await recovered.text() === 'OK');
     check((await call('/send','held')).status === 403);
     check(await workerCall(sw,'after-hold') === 403);
-    stage = 8;
+    stage = 11;
     await call('/finish','done');
   } catch (_) {
     await call('/finish','failed-' + stage);

@@ -22,11 +22,27 @@ from channel import Denied, Receiver, fixture_tls
 from client_session import ClientGroup, ClientScope
 from lab import check_environment, require, run
 from web_group import exercise
+from web_proxy import DENIED, PROBES, ProxyCrash, counters
 
 LOOP = "127.0.0.1"
-WORKER = b"""self.onmessage = async e => {
+WORKER = b"""const run=async e => {
+  if (e.data === 'offline' || e.data === 'online') {
+    const port = e.data === 'offline' ? WORKER_PORT : FRESH_PORT;
+    try {
+      await fetch('https://192.0.2.42:' + port + '/', {method:'POST', body:'synthetic',
+                                                       mode:'no-cors', credentials:'omit', cache:'no-store'});
+      e.ports[0].postMessage('unexpected');
+    } catch (_) {
+      e.ports[0].postMessage('refused');
+    }
+    return;
+  }
   const reply=await fetch('/send',{method:'POST', body:e.data});
   e.ports[0].postMessage(reply.status);
+};
+self.onmessage = e => {
+  const result = run(e);
+  if (e.waitUntil) e.waitUntil(result);
 };"""
 # Strict fixed fixtures, never an upstream chosen by JavaScript.
 FLOW = ("initial", "wrong", "background", "worker", "missing", "wrong-again", "restored", "held", "after-hold")
@@ -126,11 +142,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_CONNECT(self):
-        kind = {"claude.ai:443": "app", "api.anthropic.com:443": "api",
-                "login.example.invalid:443": "login"}.get(self.path)
-        if kind:
-            self.server.test.actions.add(kind)
-        # No CONNECT forwarding and no TLS interception, for any domain.
+        # This is the test origin only. All proxy attempts belong exclusively
+        # to the separate, disposable sink.
+        self.server.test.errors.append("unexpected origin CONNECT")
         self.reply(403)
 
     def do_GET(self):
@@ -140,7 +154,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(200, self.server.html, "text/html",
                               (("Set-Cookie", "synthetic=guest; Path=/; HttpOnly; SameSite=Strict"),))
         if self.path in ("/worker.js", "/sw.js"):
-            return self.reply(200, WORKER, "text/javascript")
+            return self.reply(200, self.server.worker, "text/javascript")
         if self.path == "/redirect":
             self.server.test.actions.add("redirect")
             return self.reply(302, extra=(("Location", "https://login.example.invalid/"),))
@@ -169,6 +183,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             test.stop.set()
         elif self.path == "/send":
             self.reply(*test.send(label))
+        elif self.path == "/fault":
+            self.server.crash.transition(label)
+            self.reply(200)
         elif self.path == "/upload" and label == "mock attachment":
             test.actions.add("upload")
             self.reply(403)
@@ -200,36 +217,37 @@ def chrome_env(home):
                 XDG_RUNTIME_DIR=str(home / "runtime"))
 
 
-def launch(user, home, port):
+def launch(user, home, port, proxy):
     # Keep the browser sandbox and ordinary TLS checks. No remote debugging.
     args = ["/usr/bin/google-chrome", "--headless=new", "--no-first-run",
             "--disable-sync", "--disable-default-apps", "--disable-background-networking",
             "--disable-component-update", "--disable-breakpad", "--no-default-browser-check",
             "--password-store=basic", "--user-data-dir=" + str(home / "profile"),
-            "--proxy-server=http://127.0.0.1:%d" % port, "--disable-dev-shm-usage",
+            "--proxy-server=http://127.0.0.1:%d" % proxy, "--disable-dev-shm-usage",
             "http://127.0.0.1:%d/" % port]
     return subprocess.Popen(args, cwd=home, env=chrome_env(home), stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True, user=user.pw_uid, group=user.pw_gid, extra_groups=[])
 
 
-def install_fence(uid, port, trap, stun):
+def install_fence(uid, port, trap, stun, proxy):
     require(uid > 0 and os.getpid() == 1, "isolated browser UID")
     run(["nft", "add", "table", "inet", "browser"])
     run("nft add chain inet browser out { type filter hook output priority -75 ; policy accept ; }".split())
     for rule in (f"oifname lo ip daddr {LOOP} tcp dport {port} counter accept",
                  f"ip daddr {LOOP} tcp dport {trap} counter reject",
                  f"ip6 daddr ::1 tcp dport {trap} counter reject",
-                 f"ip daddr 192.0.2.42 udp dport {stun} counter reject", "counter reject"):
+                 f"ip daddr 192.0.2.42 udp dport {stun} counter reject",
+                 f"oifname lo ip daddr {LOOP} tcp dport {proxy} tcp flags & syn == syn counter accept",
+                 f"oifname lo ip daddr {LOOP} tcp dport {proxy} counter accept",
+                 "ip daddr 192.0.2.42 meta l4proto tcp counter reject", "counter reject"):
         run(f"nft add rule inet browser out meta skuid {uid} {rule}".split())
 
 
 def count_checks():
-    table = json.loads(run("nft -j list chain inet browser out".split()))
-    counts = [expr["counter"]["packets"] for entry in table["nftables"] if "rule" in entry
-              for expr in entry["rule"]["expr"] if "counter" in expr]
-    print("OBS browser UID kernel hits: gate/v4/v6/STUN/other", counts, flush=True)
-    require(len(counts) == 5 and min(counts[:4]) > 0, "browser or direct trap did not exercise policy")
+    counts = counters()
+    print("OBS browser UID kernel hits: page/v4/v6/STUN/proxy-SYN/proxy-data/fallback/other", counts, flush=True)
+    require(min(counts[:6]) > 0, "browser or direct trap did not exercise policy")
 
 
 def main():
@@ -257,6 +275,7 @@ def main():
         (home / "runtime").mkdir(mode=0o700)
         for item in (home, home / "runtime"):
             os.chown(item, user.pw_uid, user.pw_gid)
+        crash = ProxyCrash()
         with Receiver(server, LOOP) as a, Receiver(server, "::1") as b, socket.socket() as canary, \
                 socket.socket(socket.AF_INET6) as ipv6, socket.socket(type=socket.SOCK_DGRAM) as stun, \
                 Gateway((LOOP, 0), Handler) as gateway:
@@ -282,27 +301,35 @@ def main():
             require(not select.select(traps, [], [], .1)[0], "queued control")
             gateway.test = test = Scenario(a, b, tls)
             html = (HERE / "web_fixture.html").read_text().replace("TRAP_PORT", str(trap))
-            gateway.html = html.replace("STUN_PORT", str(udp)).encode()
-            install_fence(user.pw_uid, gateway.server_port, trap, udp)
-            thread = threading.Thread(target=gateway.serve_forever, daemon=True)
-            thread.start()
-            child = launch(user, home, gateway.server_port)
-            try:
-                deadline = time.monotonic() + 40
-                while not test.stop.wait(.1):
-                    if child.poll() is not None or time.monotonic() >= deadline:
-                        break
-                time.sleep(.25)
-                print("OBS browser: alive", child.poll() is None, "requests", len(test.seen),
-                      "events", sorted(test.actions), "errors", test.errors, flush=True)
-                require(child.poll() is None and test.stop.is_set(), "browser did not finish")
-            finally:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=4)
-                gateway.shutdown()
-                thread.join(2)
-                gateway.server_close()
+            with crash.experiment():
+                gateway.crash = crash
+                gateway.worker = WORKER
+                for label, port in zip(PROBES, crash.ports):
+                    marker = label.upper() + "_PORT"
+                    html = html.replace(marker, str(port))
+                    gateway.worker = gateway.worker.replace(marker.encode(), str(port).encode())
+                gateway.html = html.replace("STUN_PORT", str(udp)).encode()
+                install_fence(user.pw_uid, gateway.server_port, trap, udp, crash.port)
+                thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+                thread.start()
+                child = launch(user, home, gateway.server_port, crash.port)
+                try:
+                    deadline = time.monotonic() + 55
+                    while not test.stop.wait(.1):
+                        if child.poll() is not None or time.monotonic() >= deadline:
+                            break
+                    time.sleep(.5)
+                    test.actions.update(set(DENIED.values()).intersection(crash.before))
+                    print("OBS browser: alive", child.poll() is None, "requests", len(test.seen),
+                          "events", sorted(test.actions), "errors", test.errors, flush=True)
+                    require(child.poll() is None and test.stop.is_set(), "browser did not finish")
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    child.wait(timeout=4)
+                    gateway.shutdown()
+                    thread.join(2)
+                    gateway.server_close()
             test.verify()
             count_checks()
             require(not select.select(traps, [], [], .1)[0], "local bypass")
