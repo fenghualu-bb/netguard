@@ -39,33 +39,84 @@ def address_held(port, address, reuse=None):
 
 def address_controls(case):
     """Use the real relay and a real Seatbelt child, without an upstream."""
-    script = ("import errno, socket, sys\n"
-              "port = int(sys.argv[1])\n"
-              "with socket.socket() as v4:\n"
-              "    v4.settimeout(2)\n"
-              "    v4.connect(('127.0.0.1', port))\n"
-              "with socket.socket(socket.AF_INET6) as v6:\n"
-              "    v6.settimeout(2)\n"
-              "    rc = v6.connect_ex(('::1', port))\n"
-              "    sys.exit(0 if rc in (errno.EPERM, errno.EACCES, errno.ECONNREFUSED) else 1)\n")
+    script = """
+import errno, socket, sys
+port = int(sys.argv[1])
+if sys.argv[2] == "held":
+    with socket.socket() as v4:
+        v4.settimeout(2)
+        v4.connect(('127.0.0.1', port))
+with socket.socket(socket.AF_INET6) as v6:
+    v6.settimeout(2)
+    rc = v6.connect_ex(('::1', port))
+    if sys.argv[2] == "free":
+        sys.exit(0 if rc == 0 else 77)
+    if rc == 0:
+        sys.exit(70)
+    try:
+        v6.getpeername()
+    except OSError as exc:
+        if exc.errno != errno.ENOTCONN:
+            sys.exit(71)
+    else:
+        sys.exit(70)
+    if rc in (errno.EPERM, errno.EACCES, errno.ECONNREFUSED):
+        sys.exit(0)
+    if rc in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT):
+        sys.exit(72)
+    sys.exit(73)
+"""
+    contest = """
+import errno, socket, sys
+with socket.socket(socket.AF_INET6) as other:
+    other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    try:
+        other.bind(('::1', int(sys.argv[1])))
+    except OSError as exc:
+        sys.exit(0 if exc.errno == errno.EADDRINUSE else 74)
+    sys.exit(75)
+"""
     with contextlib.closing(tunnel.Relay(mock.Mock())) as relay:
         port = relay.port
+        # Darwin sys/socket.h. Compare with the actual positive listener
+        # rather than trusting an unverified option number or an I/O timeout.
+        accept = getattr(socket, "SO_ACCEPTCONN", 0x0002)
+        case.assertTrue(relay.listener.getsockopt(socket.SOL_SOCKET, accept))
         case.assertTrue(relay._v6.getsockname()[:2] == ("::1", port))
         case.assertTrue(relay._v6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
+        case.assertFalse(relay._v6.getsockopt(socket.SOL_SOCKET, accept))
         for flag in (None, socket.SO_REUSEADDR, socket.SO_REUSEPORT):
             case.assertTrue(address_held(port, "::1", flag))
         case.assertTrue(address_held(port, "::"))
-        command = launcher.sandbox(port) + [sys.executable, "-IB", "-c", script, str(port)]
-        result = subprocess.run(command, capture_output=True, timeout=8)
+        result = subprocess.run([sys.executable, "-IB", "-c", contest, str(port)], capture_output=True, timeout=8)
         case.assertEqual(result.returncode, 0)
+        command = launcher.sandbox(port) + [sys.executable, "-IB", "-c", script, str(port)]
+        result = subprocess.run(command + ["held"], capture_output=True, timeout=8)
+        case.assertIn(result.returncode, (0, 72))
+        case.assertFalse(relay._v6.getsockopt(socket.SOL_SOCKET, accept))
+        case.assertTrue(address_held(port, "::1"))
         with relay.listener.accept()[0] as peer:
             peer.settimeout(1)
             case.assertEqual(peer.recv(1), b"")
         case.assertFalse(select.select([relay.listener], [], [], .1)[0])
         relay.withdraw()
         case.assertTrue(address_held(port, "::1"))
-    case.assertFalse(address_held(port, "::1"))
-    print("PASS relay and sandbox: IPv4 reached, IPv6 alias refused, duplicate and wildcard binds denied", flush=True)
+    # A bound, non-listening TCP socket can silently drop a SYN on Darwin.
+    # Require the very same address, port and sandbox to work on release.
+    with socket.socket(socket.AF_INET6) as released:
+        released.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        released.bind(("::1", port))
+        released.listen(1)
+        released.settimeout(3)
+        case.assertTrue(released.getsockopt(socket.SOL_SOCKET, accept))
+        reopened = subprocess.run(command + ["free"], capture_output=True, timeout=8)
+        case.assertEqual(reopened.returncode, 0)
+        with released.accept()[0] as peer:
+            peer.settimeout(1)
+            case.assertEqual(peer.recv(1), b"")
+    print("OBS held alias", "no peer, timed out" if result.returncode == 72 else "explicit refusal", flush=True)
+    print("PASS IPv4 reached, IPv6 non-listening, competing bind denied, same sandbox reached IPv6 on release",
+          flush=True)
 
     reserve = tunnel._reserve_v6
     for address in ("::1", "::"):
@@ -234,7 +285,6 @@ def measured_check(gate, port):
 def verify_relay(case, tmp, client_env, arguments):
     case.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
     case.assertNotEqual(os.geteuid(), 0)
-    address_controls(case)
     refused_peer_control(case)
     home = tmp / "relay"
     home.mkdir(mode=0o700)
@@ -414,11 +464,15 @@ def verify_relay(case, tmp, client_env, arguments):
         print("PASS native Claude Code sent a TLS POST to a local mock through the restricted relay")
         print("PASS active tunnel closed in %.3fs on fixture lockdown despite stalled route probe" % dropped[0])
         print("PASS stale green UI could not reauthorize a locked session")
-    if (os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REPOSITORY") ==
-            "fenghualu-bb/netguard" and os.environ.get("GITHUB_REF") ==
-            "refs/heads/codex/single-egress-independent-20261222"):
-        from peer_service import verify_service
-        verify_service(case)
+    try:
+        if (os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REPOSITORY") ==
+                "fenghualu-bb/netguard" and os.environ.get("GITHUB_REF") ==
+                "refs/heads/codex/single-egress-independent-20261222"):
+            from peer_service import verify_service
+            verify_service(case)
+    finally:
+        # Both independent negative controls are mandatory on this test branch.
+        address_controls(case)
 
 
 def transport_controls(case, port):

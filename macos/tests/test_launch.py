@@ -133,6 +133,30 @@ class LaunchGate(unittest.TestCase):
         with self.assertRaises(Refused):
             self.make(False)
 
+    def test_full_read_must_finish_with_a_fresh_grant_on_consistent_clocks(self):
+        original = self.gate._still_current
+        for age, wall, mono in ((29, 1, 1), (1, -.25, 0), (1, 1, 0), (1, 0, 1)):
+            self.now.advance(age)
+
+            def late(*args):
+                original(*args)
+                self.now.advance(wall)
+
+            try:
+                with self.subTest(age=age, wall=wall, mono=mono), \
+                        mock.patch.object(self.gate, "_still_current", side_effect=late), \
+                        mock.patch("netguard.launch_gate.time.monotonic", side_effect=[10, 10 + mono]):
+                    with self.assertRaisesRegex(Refused, "读取期间"):
+                        self.gate.verify()
+            finally:
+                self.now.advance(-age - wall)
+        self.gate.verify()
+
+    def test_changed_directory_is_denied_even_with_the_same_files(self):
+        self.gate.directory = (self.root.stat().st_dev, -1)
+        with self.assertRaisesRegex(Refused, "目录"):
+            self.gate.verify()
+
     def test_invalid_and_replaced_config(self):
         config.save(self.s.cfg)
         with self.assertRaises(Refused):

@@ -23,6 +23,15 @@ enum FilterTests {
         check(allows())
         check(allows(29.99))
         check(!allows(30))
+        var brief = try JSONSerialization.jsonObject(with: green) as! [String: Any]
+        var proof = brief["egress_review"] as! [String: Any]
+        proof["valid_until"] = time + 1
+        brief["egress_review"] = proof
+        try JSONSerialization.data(withJSONObject: brief).write(to: status)
+        check(allows())
+        check(!store.permits(now: time, uptime: 600, interfaceExists: { _ in true },
+                             finish: { (time + 1, 601) }))
+        try green.write(to: status)
         for name in ["before-marker", "mismatch"] {
             try Data(contentsOf: dir.appendingPathComponent(name)).write(to: status)
             check(!allows())
@@ -273,6 +282,28 @@ enum FilterTests {
         check(!permits(-1))
         check(!permits(4, uptime: 3))
         check(!permits(tun: "utun6"))
+        func delayed(_ wall: Double, _ elapsed: Double) -> Bool {
+            store.permits(now: time + 29, uptime: 600, interfaceExists: { _ in true },
+                          finish: { (time + 29 + wall, 600 + elapsed) })
+        }
+        check(delayed(0.5, 0.5))
+        check(!delayed(1, 1))
+        check(!delayed(-0.1, 0))
+        check(!delayed(0.5, 0))
+        check(!delayed(0, 0.5))
+        check(!delayed(.nan, 0))
+        check(!delayed(0, .infinity))
+        // The harness supplies a temporary fixture directory. Moving it
+        // leaves every file under the original dirfd unchanged.
+        let sibling = dir.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        precondition(root != "/Library/NetGuard" && FileManager.default.fileExists(atPath: dir.appendingPathComponent("locked").path))
+        let moved = store.permits(now: time, uptime: 600, interfaceExists: { _ in
+            try! FileManager.default.moveItem(at: dir, to: sibling)
+            return true
+        })
+        try FileManager.default.moveItem(at: sibling, to: dir)
+        check(!moved)
+        check(permits())
         check(!FlowStore(testRoot: root, owner: 0).permits(now: time, interfaceExists: { _ in true }))
         try Data(contentsOf: dir.appendingPathComponent("locked")).write(to: state)
         check(!permits())

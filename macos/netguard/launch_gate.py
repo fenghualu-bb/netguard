@@ -71,6 +71,7 @@ class Gate:
         directory = root.lstat()
         check(stat.S_ISDIR(directory.st_mode) and directory.st_uid == owner and
               not directory.st_mode & 0o022, "NetGuard 目录不可信。")
+        self.directory = directory.st_dev, directory.st_ino
         raw, self.stamp = read(root, "config.json", owner)
         self.cfg = config.validate(raw)
         self.probe = factory(self.cfg)
@@ -95,10 +96,11 @@ class Gate:
         live = strict.enrollment_stamp(self.root / "strict.target", self.owner)
         check(self.enrollment is None or self.enrollment == live,
               "本次会话的指定出口登记已变更，需重新核验。")
-        if (live is None and not layer.get("target") and layer.get("enrolled", False) is False
-                and layer.get("enrollment_stamp") is None and layer.get("mode", "off") == "off"):
-            return None
         review = status.get("egress_review") or {}
+        if (live is None and layer.get("target") == "" and layer.get("enrolled") is False
+                and layer.get("enrollment_stamp") is None and layer.get("mode") == "off"
+                and review.get("code") == "no_target" and review.get("matched") is False):
+            return None
         sample = status.get("observations") or {}
         check(live and layer.get("enrolled") is True and layer.get("enrollment_stamp") == live
               and layer.get("mode") in ("off", "active") and layer.get("target")
@@ -135,9 +137,14 @@ class Gate:
                 raise Refused("核验期间保护文件不可用。") from None
             check(stat.S_ISREG(info.st_mode) and info.st_uid == self.owner and info.st_nlink == 1
                   and not info.st_mode & 0o022 and stamp(info) == expected, "核验期间保护文件已变化。")
+        directory = self.root.lstat()
+        check(stat.S_ISDIR(directory.st_mode) and directory.st_uid == self.owner
+              and not directory.st_mode & 0o022 and (directory.st_dev, directory.st_ino) == self.directory,
+              "核验期间保护目录已变化。")
 
     def _verify(self):
         """Read status before state. A newer restrictive commit wins over a green display."""
+        start, mono = self.clock(), time.monotonic()
         status, published = read(self.root, "status.json", self.owner)
         snapshot, committed = read(self.root, "state.json", self.owner)
         now = self.clock()
@@ -186,6 +193,14 @@ class Gate:
         enrollment = self._check_enrollment(status, obs)
         self._still_current(status, [("config.json", self.stamp), ("status.json", published),
                                      ("state.json", committed)], enrollment)
+        # A slow final stat must not spend an expired grant. The grant, the
+        # displayed status and the narrower target review have distinct limits.
+        end, elapsed = self.clock(), time.monotonic() - mono
+        check(start <= now <= end and elapsed >= 0 and abs((end - start) - elapsed) < .25
+              and end < status["egress_review"]["valid_until"]
+              and policy.status_view(status, end)["phase"] == "protected"
+              and policy.flow_grant(current, guard, self.cfg, self.stamp, end) == grant,
+              "读取期间核验已过期或时钟发生变化。")
         self.enrollment = enrollment
         self.binding = binding
         self.last_verified = verified

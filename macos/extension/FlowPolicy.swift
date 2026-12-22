@@ -111,11 +111,17 @@ struct FlowSnapshot: Decodable {
               proof.verified <= g.last_check, obs.tun == obs.route,
               obs.tun.range(of: #"^utun[0-9]+$"#, options: .regularExpression) != nil
         else { return false }
-        for timestamp in [proof.verified, g.last_check, status.updated_at] {
+        return current(status, now: now, uptime: uptime) && interfaceExists(obs.tun)
+    }
+
+    func current(_ status: Status, now: Double, uptime: Double) -> Bool {
+        guard now.isFinite, uptime.isFinite, let proof = flow_grant,
+              now < status.egress_review.valid_until else { return false }
+        for timestamp in [proof.verified, self.guard.last_check, status.updated_at] {
             let age = now - timestamp
             guard timestamp > 0, age >= 0, age < Double(proof.ttl), age < uptime else { return false }
         }
-        return interfaceExists(obs.tun)
+        return true
     }
 }
 
@@ -159,14 +165,28 @@ struct FlowStore {
         return stamps.count == 2 && status.matches(stamps.joined(separator: "/"), now: now)
     }
 
-    func permits(now: Double = Date().timeIntervalSince1970,
-                 uptime: Double = ProcessInfo.processInfo.systemUptime,
-                 interfaceExists: (String) -> Bool = { if_nametoindex($0) != 0 }) -> Bool {
+    func permits() -> Bool {
+        func sample() -> (Double, Double) {
+            (Date().timeIntervalSince1970, ProcessInfo.processInfo.systemUptime)
+        }
+        return evaluate(start: sample(), finish: sample, interfaceExists: { if_nametoindex($0) != 0 })
+    }
+
+    #if NETGUARD_FILTER_TESTS
+    func permits(now: Double, uptime: Double = 600, interfaceExists: (String) -> Bool,
+                 finish: (() -> (Double, Double))? = nil) -> Bool {
+        evaluate(start: (now, uptime), finish: finish ?? { (now, uptime) }, interfaceExists: interfaceExists)
+    }
+    #endif
+
+    private func evaluate(start: (Double, Double), finish: () -> (Double, Double),
+                          interfaceExists: (String) -> Bool) -> Bool {
+        let (now, uptime) = start
         let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
         let dir = open(root, flags | O_DIRECTORY)
         guard dir >= 0 else { return false }
         defer { close(dir) }
-        guard trusted(dir, type: S_IFDIR) != nil else { return false }
+        guard let opened = trusted(dir, type: S_IFDIR) else { return false }
 
         var files: [(String, stat)] = []
         func decode<T: Decodable>(_ name: String) -> T? {
@@ -204,6 +224,15 @@ struct FlowStore {
                   live.st_ctimespec.tv_sec == old.st_ctimespec.tv_sec,
                   live.st_ctimespec.tv_nsec == old.st_ctimespec.tv_nsec else { return false }
         }
-        return true
+        // An open directory descriptor can still refer to an old installation
+        // after a rename. File comparisons within that directory cannot see it.
+        var live = stat()
+        guard lstat(root, &live) == 0, (live.st_mode & S_IFMT) == S_IFDIR,
+              live.st_uid == owner, (live.st_mode & 0o022) == 0,
+              live.st_dev == opened.st_dev, live.st_ino == opened.st_ino else { return false }
+        let (end, finalUptime) = finish()
+        let elapsed = finalUptime - uptime
+        guard end >= now, elapsed >= 0, abs((end - now) - elapsed) < 0.25 else { return false }
+        return snapshot.current(status, now: end, uptime: finalUptime)
     }
 }

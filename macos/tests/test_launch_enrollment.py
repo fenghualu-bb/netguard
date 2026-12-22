@@ -56,6 +56,33 @@ class EnrolledLaunch(unittest.TestCase):
         util.write_text(str(self.marker), "b" * 64 + "\n", mode=0o600)
         self.denied()
 
+    def test_review_must_last_through_the_final_read(self):
+        status = self.publish()
+        gate = self.make(False)
+        status["egress_review"]["valid_until"] = self.now() + 1
+        util.write_json(paths.STATUS, status)
+        original = gate._still_current
+
+        def late(*args):
+            original(*args)
+            self.now.advance(1)
+
+        with patch.object(gate, "_still_current", side_effect=late), \
+                patch("netguard.launch_gate.time.monotonic", side_effect=[100, 101]):
+            with self.assertRaisesRegex(Refused, "读取期间"):
+                gate.verify()
+
+    def test_absent_enrollment_needs_explicit_consistent_unenrolled_status(self):
+        green = self.publish()
+        self.marker.unlink()
+        self.witness.unlink()
+        Path(paths.STATUS).write_bytes(self.before)
+        ordinary = util.read_json(paths.STATUS)
+        self.make(True)
+        for changes in (dict(strict=None), dict(egress_review=None), dict(egress_review=green["egress_review"])):
+            util.write_json(paths.STATUS, dict(ordinary, **changes))
+            self.denied()
+
     def test_existing_session_cannot_fall_back_after_marker_removal_or_republication(self):
         self.publish()
         code, desktop = self.make(True), self.make(False)
