@@ -22,11 +22,16 @@ unchanged() {
         "$HOME/Library/LaunchAgents/com.netguard.menu.plist" '/Applications/NetGuard 紧急恢复.command'
 }
 online() {
-    /usr/bin/curl -q -fsS --max-time 12 --retry 1 https://www.apple.com/library/test/success.html -o "$tmp/body"
+    # Keep the same independent availability requirement at every stage.
+    # Timing only, no addresses, DNS configuration, headers or response body.
+    echo "OBS ordinary HTTPS stage=$1"
+    /usr/bin/curl -q -fsS --max-time 12 --retry 1 \
+        --write-out 'OBS dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total}\n' \
+        https://www.apple.com/library/test/success.html -o "$tmp/body"
     grep -q Success "$tmp/body"
 }
 status() {
-    /usr/bin/python3 -IB - "$@" <<'PY'
+    /usr/bin/python3 -IB - "$1" "$2" "$3" <<'PY'
 import json, pathlib, sys, time
 version, sha, since = sys.argv[1:]
 root = pathlib.Path('/Library/NetGuard')
@@ -53,10 +58,10 @@ PY
     done
     codesign --verify --strict /Applications/NetGuard.app
     "$root/bin/netguard" status --json > "$tmp/status"
-    online
+    online "$4"
 }
 before=$(shasum -a 256 /etc/pf.conf /etc/hosts)
-online
+online initial
 old=$(git -C previous rev-parse HEAD)
 new=$(git rev-parse HEAD)
 then=$(date +%s)
@@ -73,7 +78,7 @@ PY
 # Reproduce the normal 1.3.8 install first. Only the upgrade is subjected to
 # the inherited private umask that prevents a desktop user reading older signatures.
 (umask 022; sudo bash previous/macos/install.sh --ci > "$tmp/baseline" 2>&1)
-status 1.3.8-mac "$old" "$then"
+status 1.3.8-mac "$old" "$then" baseline
 test "$before" = "$(shasum -a 256 /etc/pf.conf /etc/hosts)"
 unchanged > "$tmp/initial"
 echo 'PASS baseline version, source, app signature, automatic egress lockdown, ordinary HTTPS'
@@ -94,7 +99,7 @@ grep -q 'deliberate guest-only compile failure' "$tmp/compile"
 test "$(pid)" = "$previous_pid"
 test ! -e "$root/last-backup"
 unchanged | cmp "$tmp/initial" -
-status 1.3.8-mac "$old" "$then"
+status 1.3.8-mac "$old" "$then" broken-rejected
 echo 'PASS invalid build rejected before touching daemon, app, settings or backup pointer'
 then=$(date +%s)
 if ! sudo bash -c 'umask 077; exec bash macos/install.sh --ci' > "$tmp/upgrade" 2>&1; then
@@ -103,7 +108,7 @@ if ! sudo bash -c 'umask 077; exec bash macos/install.sh --ci' > "$tmp/upgrade" 
 fi
 test -r /Applications/NetGuard.app/Contents/_CodeSignature/CodeResources
 version=$(/usr/bin/python3 -IB -c 'import sys; sys.path.insert(0,"macos"); import netguard; print(netguard.VERSION)')
-status "$version" "$new" "$then"
+status "$version" "$new" "$then" upgraded
 # The updater reads its backup as root. Do not make its private pointer
 # world-readable to accommodate a test. The live app and status are still
 # verified without privileges by status() above and below.
@@ -150,7 +155,7 @@ PY
 # rollback to the old two-file state may be mistaken for that commit.
 change=$(date +%s)
 sudo "$root/bin/netguard" isolate > "$tmp/isolate" 2>&1
-status "$version" "$new" "$change"
+status "$version" "$new" "$change" policy-changed
 check_state() {
     /usr/bin/python3 -IB - <<'PY'
 import json, pathlib, sys
@@ -172,7 +177,7 @@ ok, _ = updater.rollback('disposable guest drill', int(sys.argv[1]))
 if not ok:
     sys.exit('FAIL rollback rejected')
 PY
-status 1.3.8-mac "$old" "$now"
+status 1.3.8-mac "$old" "$now" restored
 check_state
 if launchctl print system/com.netguard.strict > /dev/null 2>&1; then
     echo 'FAIL new watchdog administratively present after rollback'

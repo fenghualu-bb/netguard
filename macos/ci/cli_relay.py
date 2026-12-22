@@ -2,6 +2,7 @@
 import contextlib
 import errno
 import os
+import queue
 import re
 from pathlib import Path
 import select
@@ -244,14 +245,138 @@ def refused_peer_control(case):
             accepted.append(peer)
             return confirm(sock, pid)
 
+        relay = scope.enter_context(contextlib.closing(tunnel.Relay(wrong)))
+        relay.renew()
+        case.assertTrue(relay.live())
+        wrong.refresh.assert_called_once_with()
+        old = []
+        for _ in range(2):
+            outgoing = scope.enter_context(socket.create_connection(server.getsockname(), timeout=3))
+            incoming = scope.enter_context(server.accept()[0])
+            incoming.settimeout(2)
+            scope.enter_context(relay.track(outgoing))
+            old.append(incoming)
+        case.assertFalse(relay.stop.is_set())
         with mock.patch.object(tunnel, "confirm_peer", after_accept):
             with case.assertRaisesRegex(Refused, "连接归属"):
-                tunnel.connect(wrong, "api.anthropic.com")
+                tunnel.connect(wrong, "api.anthropic.com", relay=relay)
         wrong.verify.assert_not_called()
         case.assertEqual(len(accepted), 1)
         case.assertEqual(accepted[0].recv(32), b"")
+        case.assertTrue(relay.stop.is_set())
+        for peer in old:
+            case.assertEqual(peer.recv(1), b"")
+        relay.renew()
+        wrong.refresh.assert_called_once_with()
+        case.assertTrue(relay.stop.is_set())
     print("PASS exact descriptor and production peer checks both directions, wrong PID received zero CONNECT bytes",
           flush=True)
+    print("PASS proxy identity loss closed two prior TCP peers and prevented session renewal", flush=True)
+
+
+def withdrawal_control(case):
+    """Keep an actual CONNECT unanswered. Withdrawal must interrupt the read."""
+    with socket.socket() as server:
+        server.bind((tunnel.LOCAL, 0))
+        server.listen(1)
+        server.settimeout(4)
+        gate = mock.Mock(port=server.getsockname()[1], pid=os.getpid())
+        with contextlib.closing(tunnel.Relay(gate)) as relay:
+            relay.renew()
+            result = []
+
+            def dial():
+                try:
+                    with tunnel.connect(gate, "claude.ai", relay=relay):
+                        result.append("returned")
+                except (OSError, Refused):
+                    result.append("closed")
+
+            worker = threading.Thread(target=dial, daemon=True)
+            worker.start()
+            with server.accept()[0] as peer:
+                peer.settimeout(2)
+                case.assertEqual(tunnel.target(tunnel.header(peer)), "claude.ai")
+                case.assertTrue(worker.is_alive() and relay.live())
+                started = time.monotonic()
+                relay.withdraw()
+                case.assertEqual(peer.recv(1), b"")
+                worker.join(2)
+                case.assertLess(time.monotonic() - started, 2)
+                case.assertFalse(worker.is_alive())
+                case.assertEqual(result, ["closed"])
+    print("PASS withdrawn while waiting for CONNECT reply, receiver EOF, no application bytes", flush=True)
+
+
+def pending_control(case):
+    """A completed handshake in a listen queue has no accepted fd yet."""
+    with socket.socket() as server:
+        server.bind((tunnel.LOCAL, 0))
+        server.listen(1)
+        server.settimeout(3)
+        pid, port = os.getpid(), server.getsockname()[1]
+        with socket.create_connection(server.getsockname(), timeout=3) as client:
+            remote = client.getsockname()[1]
+
+            def inspect(accepted):
+                files = tunnel.util.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid),
+                                         "-iTCP", "-sTCP:ESTABLISHED", "-Fpfn"], timeout=2)
+                case.assertTrue(files.returncode == 0 and not files.stderr)
+                match = tunnel.tcp_inventory.descriptor_match
+                case.assertTrue(match(files.stdout, pid, remote, port))
+                case.assertIs(match(files.stdout, pid, port, remote), accepted)
+
+            inspect(False)
+            with server.accept()[0] as peer:
+                inspect(True)
+                client.shutdown(socket.SHUT_WR)
+                peer.settimeout(2)
+                case.assertEqual(peer.recv(1), b"")
+    print("PASS exact receiver descriptor absent in listen queue and present after accept, zero bytes", flush=True)
+
+
+@contextlib.contextmanager
+def accept_loop(proxy):
+    """Accept promptly like a proxy even while the fixture serializes HTTP.
+
+    A second metadata connection may arrive before the preceding TLS exchange
+    finishes. The production check must still refuse any unconfirmed owner.
+    """
+    ready = queue.Queue(maxsize=12)
+    stop = threading.Event()
+    failures = []
+    proxy.settimeout(.2)
+
+    def pump():
+        try:
+            while not stop.is_set():
+                try:
+                    conn, _ = proxy.accept()
+                except socket.timeout:
+                    continue
+                try:
+                    ready.put_nowait(conn)
+                except BaseException:
+                    conn.close()
+                    raise
+        except Exception as exc:
+            failures.append(type(exc).__name__)
+
+    worker = threading.Thread(target=pump, daemon=True)
+    worker.start()
+    try:
+        yield ready
+    finally:
+        stop.set()
+        worker.join(2)
+        while True:
+            try:
+                ready.get_nowait().close()
+            except queue.Empty:
+                break
+        ready.put_nowait(None)
+        if failures or worker.is_alive():
+            raise RuntimeError("guest accept loop failed")
 
 
 def measured_check(gate, port):
@@ -292,6 +417,21 @@ def measured_check(gate, port):
 def verify_relay(case, tmp, client_env, arguments):
     case.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
     case.assertNotEqual(os.geteuid(), 0)
+    # Collect each independent control even if another one fails. ExitStack
+    # preserves the exceptions. A failed control still fails the entire job.
+    with contextlib.ExitStack() as controls:
+        controls.callback(address_controls, case, tmp)
+        if (os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REPOSITORY") ==
+                "fenghualu-bb/netguard" and os.environ.get("GITHUB_REF") ==
+                "refs/heads/codex/single-egress-independent-20261222"):
+            from peer_service import verify_service
+            controls.callback(verify_service, case)
+        controls.callback(pending_control, case)
+        controls.callback(withdrawal_control, case)
+        verify_signed_relay(case, tmp, client_env, arguments)
+
+
+def verify_signed_relay(case, tmp, client_env, arguments):
     refused_peer_control(case)
     home = tmp / "relay"
     home.mkdir(mode=0o700)
@@ -316,7 +456,6 @@ def verify_relay(case, tmp, client_env, arguments):
     with socket.socket() as proxy:
         proxy.bind(("127.0.0.1", 0))
         proxy.listen(16)
-        proxy.settimeout(20)
         port = proxy.getsockname()[1]
         transport_controls(case, port)
         service, _, probes, clock, *_ = enabled(case, require_claudeguard=False, exit_check="claude",
@@ -347,7 +486,9 @@ def verify_relay(case, tmp, client_env, arguments):
             try:
                 nonces = set()
                 for attempt in range(12):
-                    conn, _ = proxy.accept()
+                    conn = accepted.get(timeout=20)
+                    if conn is None:
+                        return
                     with conn:
                         conn.settimeout(8)
                         name = tunnel.target(tunnel.header(conn))
@@ -414,14 +555,27 @@ def verify_relay(case, tmp, client_env, arguments):
             except Exception as exc:
                 errors.append(type(exc).__name__)
 
+        confirm = tunnel.confirm_peer
+
+        def trace_failure(sock, pid):
+            try:
+                confirm(sock, pid)
+            except Refused:
+                print("OBS relay identity refused", "receiver" if pid == os.getpid() else "client", flush=True)
+                raise
+
         worker = threading.Thread(target=endpoint, daemon=True)
-        worker.start()
         env = client_env(home, "https://api.anthropic.com")
         env.update(NODE_EXTRA_CA_CERTS=pem, SSL_CERT_FILE=pem, NO_PROXY="*", all_proxy="http://127.0.0.1:1")
         timer = threading.Timer(35, lambda: clock.advance(31))
         timer.daemon = True
-        timer.start()
-        try:
+        with accept_loop(proxy) as accepted, mock.patch.object(tunnel, "confirm_peer", trace_failure), \
+                contextlib.ExitStack() as cleanup:
+            cleanup.callback(lambda: print("Local mock stages:", observed, "errors:", errors, flush=True))
+            cleanup.callback(timer.cancel)
+            cleanup.callback(resume.set)
+            timer.start()
+            worker.start()
             with mock.patch.object(ssl, "create_default_context", return_value=client):
                 expired = measured_check(gate, port)
                 time.sleep(tunnel.LIVE_TTL + .25)
@@ -456,10 +610,6 @@ def verify_relay(case, tmp, client_env, arguments):
                 with case.assertRaisesRegex(Refused, "不可重复"):
                     final(gate)
             worker.join(timeout=6)
-        finally:
-            resume.set()
-            timer.cancel()
-            print("Local mock stages:", observed, "errors:", errors, flush=True)
         case.assertEqual(observed[:6], ["connect", "tls", "trace"] * 2)
         case.assertEqual(observed[6:7], ["image"])
         case.assertEqual(observed[-3:], ["connect", "tls", "post"])
@@ -471,15 +621,6 @@ def verify_relay(case, tmp, client_env, arguments):
         print("PASS native Claude Code sent a TLS POST to a local mock through the restricted relay")
         print("PASS active tunnel closed in %.3fs on fixture lockdown despite stalled route probe" % dropped[0])
         print("PASS stale green UI could not reauthorize a locked session")
-    try:
-        if (os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REPOSITORY") ==
-                "fenghualu-bb/netguard" and os.environ.get("GITHUB_REF") ==
-                "refs/heads/codex/single-egress-independent-20261222"):
-            from peer_service import verify_service
-            verify_service(case)
-    finally:
-        # Both independent negative controls are mandatory on this test branch.
-        address_controls(case, tmp)
 
 
 def transport_controls(case, port):

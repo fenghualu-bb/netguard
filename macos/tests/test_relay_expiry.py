@@ -254,6 +254,76 @@ class RelayExpiry(unittest.TestCase):
             self.assertEqual(events, ["term"] + (["kill"] if delayed else []) + ["reap", "close", "close-v6"])
             self.assertEqual(handlers, old)
 
+    def test_no_socket_for_proxy_check_stops_the_session(self):
+        relay = self.relay()
+        relay.renew()
+        old = mock.Mock()
+        with relay.track(old), mock.patch.object(tunnel.socket, "socket", side_effect=OSError("no fd")):
+            with self.assertRaisesRegex(OSError, "no fd"):
+                tunnel.connect(self.gate, "claude.ai", relay=relay)
+            old.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            self.gate.verify.assert_not_called()
+            self.assert_revoked(relay)
+
+    def test_pending_connect_is_interrupted_and_cannot_return_a_late_success(self):
+        relay = self.relay()
+        relay.renew()
+        pending = mock.Mock()
+
+        def reply(sock, budget):
+            self.assertIs(sock, pending)
+            relay.withdraw()
+            pending.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            return b"HTTP/1.1 200 OK"
+
+        with mock.patch.object(tunnel.socket, "socket", return_value=pending) as factory, \
+                mock.patch.object(tunnel, "confirm_peer"), mock.patch.object(tunnel, "header", side_effect=reply):
+            for _ in range(2):
+                with self.assertRaises(Refused):
+                    tunnel.connect(self.gate, "claude.ai", relay=relay)
+            factory.assert_called_once()
+            pending.sendall.assert_called_once()
+            pending.close.assert_called_once()
+            self.assert_revoked(relay)
+
+    def test_failed_proxy_identity_cuts_existing_streams_before_connect_bytes(self):
+        for reason in ("unreachable", "unknown", "peer changed"):
+            with self.subTest(reason=reason):
+                self.at(100)
+                relay = self.relay()
+                relay.renew()
+                pending = mock.Mock()
+                old = [mock.Mock(), mock.Mock()]
+                if reason == "unreachable":
+                    pending.connect.side_effect = ConnectionRefusedError()
+                with relay.track(old[0]), relay.track(old[1]), \
+                        mock.patch.object(tunnel.socket, "socket", return_value=pending), \
+                        mock.patch.object(tunnel, "confirm_peer", side_effect=Refused(reason)) as owner:
+                    with self.assertRaises((ConnectionRefusedError, Refused)):
+                        tunnel.connect(self.gate, "claude.ai", relay=relay)
+                    self.assertEqual(owner.call_count, int(reason != "unreachable"))
+                    for stream in old:
+                        stream.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                    pending.sendall.assert_not_called()
+                    pending.close.assert_called_once()
+                    self.gate.verify.assert_not_called()
+                    self.assert_revoked(relay)
+
+    def test_unrelated_inbound_caller_cannot_revoke_or_use_an_existing_session(self):
+        relay = self.relay()
+        relay.renew()
+        prior = mock.Mock()
+        caller = mock.MagicMock()
+        self.assertTrue(relay.slots.acquire(False))
+        with relay.track(prior), mock.patch.object(tunnel, "confirm_peer", side_effect=Refused("unknown")), \
+                mock.patch.object(tunnel, "connect") as dial:
+            relay.serve(caller)
+            dial.assert_not_called()
+            caller.recv.assert_not_called()
+            caller.sendall.assert_not_called()
+            prior.shutdown.assert_not_called()
+            self.assertTrue(relay.live())
+
     def test_cancel_during_lookup_prevents_a_connect_and_closes_live_peers(self):
         relay = self.relay()
         relay.renew()

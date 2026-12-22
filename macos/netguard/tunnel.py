@@ -104,20 +104,35 @@ def connect(gate, name, *, relay=None, budget=None):
     """Only dial a numeric loopback address. Forward no caller-controlled headers or credentials."""
     check(name in DOMAINS, "未授权的代理目标。")
     budget = budget or exit_proof.Budget(LIVE_TTL)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock = None
+    identified = False
     try:
+        if relay is not None:
+            check(relay.live(), "本次受限连接的核验已过期。")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(_remaining(budget))
         sock.connect((LOCAL, gate.port))
-        confirm_peer(sock, gate.pid)
-        _verify(gate, relay)
-        request = "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\n\r\n".format(name)
-        sock.settimeout(_remaining(budget))
-        sock.sendall(request.encode("ascii"))
-        check(re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header(sock, budget)), "代理拒绝连接。")
-        sock.settimeout(LIVE_TTL)
-        return sock
+        # A stalled CONNECT response must not leave the upstream open after
+        # withdrawal. The caller re-enrolls the socket before any data flows.
+        with relay.track(sock) if relay is not None else contextlib.nullcontext():
+            confirm_peer(sock, gate.pid)
+            identified = True
+            _verify(gate, relay)
+            request = "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\n\r\n".format(name)
+            sock.settimeout(_remaining(budget))
+            sock.sendall(request.encode("ascii"))
+            check(re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header(sock, budget)), "代理拒绝连接。")
+            if relay is not None:
+                check(relay.live(), "本次受限连接的核验已过期。")
+            sock.settimeout(LIVE_TTL)
+            return sock
     except BaseException:
-        sock.close()
+        # All streams in this session rely on this proxy identity. An
+        # unrelated caller rejected at the listener never reaches here.
+        if not identified and relay is not None:
+            relay.withdraw()
+        if sock is not None:
+            sock.close()
         raise
 
 
