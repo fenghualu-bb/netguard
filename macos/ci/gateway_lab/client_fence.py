@@ -270,6 +270,9 @@ def experiment(user):
                 isolated(gate.getsockname()[1], other.getsockname()[1]) as (pf, verify):
             controls(user, pf, gate, other)
             verify()
+            from client_link import verify_link
+            verify_link(user, pf, identity, command, GID)
+            verify()
             if ROLE != "fence-probe":
                 applications(user, pf, verify, gate, other, directory)
 
