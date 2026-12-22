@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from test_direct_mode import enabled
+from flow_fixture import fixed_service
 from netguard import cli, config, launcher, paths, policy, state, tunnel, util
 from netguard.launch_gate import Gate, Rechecking, Refused, port_for, started
 from netguard.probes import Probes
@@ -26,8 +26,7 @@ DESKTOP_CONFLICTS = (
 
 class LaunchGate(unittest.TestCase):
     def setUp(self):
-        self.s, _, self.p, self.now, *_ = enabled(self, require_claudeguard=False, exit_check="claude",
-                                                 claude_cleanup="off")
+        self.s, _, self.p, self.now, *_ = fixed_service(self)
         self.p.cores[0]["start"] = (int(self.now()) - 150, 123456)
         self.p.boot = int(self.now()) - 300
         self.p.flclash_ports = lambda profile, keys: [7890]

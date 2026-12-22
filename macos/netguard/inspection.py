@@ -7,8 +7,9 @@ from . import config, events, pfrules, policy, quick
 
 
 class Inspector:
-    def __init__(self, cfg, probes, pf, clock):
+    def __init__(self, cfg, probes, pf, clock, *, enrollment=None):
         self.cfg, self.probes, self.pf, self.clock = cfg, probes, pf, clock
+        self.enrollment = enrollment
 
     def identity(self, cores=None, profile=None):
         """Detect a replaced process or changed proxy profile even on the same utun."""
@@ -58,6 +59,7 @@ class Inspector:
                 on_ordinary_mismatch=None):
         f = []
         obs = {"checked_at": int(self.clock())}
+        stamp = self.enrollment() if self.enrollment else None
         cfg = self.cfg
         wl = cfg["whitelist"]
         if on_ordinary_mismatch is not None and (require or review is not None or continuity or strict_pair is not None
@@ -276,6 +278,10 @@ class Inspector:
                 f.append(events.finding("proxy_down", "无法确认已授权代理内核的本机监听端口"))
         if len(cores) > 1 and not fl.get("ambiguous"):
             f.append(events.finding("core", "未确认唯一运行的代理内核"))
+        # This metadata only narrows consumer permissions. Losing it must
+        # never change the existing firewall or ordinary allow-list decision.
+        if stamp and stamp == self.enrollment():
+            obs["enrollment_stamp"] = stamp
         return f, obs
 
     def foreign_permits(self, direct=False, tunnel=None):

@@ -141,14 +141,14 @@ def main():
             os.environ.get("RUNNER_OS") == "macOS" and os.environ.get("GITHUB_RUN_ID") and
             os.geteuid() != 0 and not Path("/Library/NetGuard").exists(), "VM only")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-    from test_direct_mode import enabled
+    from flow_fixture import enrollment_fixture, fixed_service
     from netguard import launcher, paths
     tmp = Path(sys.argv[1]).resolve(strict=True)
     require(tmp.parent == Path(os.environ["RUNNER_TEMP"]).resolve() and
             tmp.name.startswith("ng-peer."), "expected private runner directory")
     case = unittest.TestCase()
     try:
-        service, _, probes, clock, *_ = enabled(case, require_claudeguard=False, exit_check="claude")
+        service, _, probes, clock, *_ = fixed_service(case)
         service.tick()
         require(service.write_status()["phase"] == "protected", "bad service fixture")
         root = Path(paths.STATE).parent
@@ -180,7 +180,6 @@ def main():
         service.tick()
         require(service.write_status()["phase"] == "protected", "release failed")
         run_peer(port, tmp, root, clock(), "after-release", "target allow", True)
-        from flow_fixture import enrollment_fixture
         target_root, at = enrollment_fixture(case)
         run_peer(port, tmp, target_root, at, "enrolled", "target allow", True)
         review = target_root / "status.json"
@@ -208,6 +207,11 @@ def main():
             marker.write_text("a" * 64 + "\n")
             marker.chmod(0o600)
         print("PASS fresh signed peer denied with either registration file missing, control allowed")
+        for name in ("strict.target", "strict.bound"):
+            (target_root / name).unlink()
+        run_peer(port, tmp, target_root, at, "both-missing", "target deny", True)
+        run_peer(port, tmp, target_root, at, "both-missing", "control allow", False)
+        print("PASS fresh signed peer denied with both files gone and ordinary grant, control allowed")
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from cli_relay import verify_relay
         verify_relay(case, tmp, client_env, arguments)

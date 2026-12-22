@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from fakes import make_service
-from netguard import cli, config, paths, policy, state, strict
+from netguard import cli, config, paths, policy, state, strict, util
 
 A = "203.0.113.10"
 B = "203.0.113.11"
@@ -20,6 +20,8 @@ class PublicationTests(unittest.TestCase):
         self.svc.reload_config()
         pr.egress_ip = pr.claude_ip = A
         self.svc.enable(out=lambda *_: None)
+        for name in ("target", "bound"):
+            util.write_text(strict.path(name), "a" * 64 + "\n", mode=0o600)
         self.svc.tick()
         target = patch.object(strict, "target", return_value=A)
         self.addCleanup(target.stop)

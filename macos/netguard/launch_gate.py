@@ -94,15 +94,15 @@ class Gate:
         """
         layer = status.get("strict") or {}
         live = strict.enrollment_stamp(self.root / "strict.target", self.owner)
+        # A clean first install and the loss of both enrollment files look
+        # identical. Neither is positive evidence for a controlled launch.
+        check(live, "指定出口登记缺失或不完整，无法通过 NetGuard 启动。")
         check(self.enrollment is None or self.enrollment == live,
               "本次会话的指定出口登记已变更，需重新核验。")
         review = status.get("egress_review") or {}
-        if (live is None and layer.get("target") == "" and layer.get("enrolled") is False
-                and layer.get("enrollment_stamp") is None and layer.get("mode") == "off"
-                and review.get("code") == "no_target" and review.get("matched") is False):
-            return None
         sample = status.get("observations") or {}
-        check(live and layer.get("enrolled") is True and layer.get("enrollment_stamp") == live
+        check(layer.get("enrolled") is True and layer.get("enrollment_stamp") == live
+              and sample.get("enrollment_stamp") == obs.get("enrollment_stamp") == live
               and layer.get("mode") in ("off", "active") and layer.get("target")
               and review.get("code") == "observed" and review.get("matched") is True
               and review["valid_until"] <= obs["checked_at"] + (

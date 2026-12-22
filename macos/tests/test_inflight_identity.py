@@ -10,12 +10,12 @@ from unittest import mock
 
 from netguard import config, paths, policy, probes, util
 from netguard.launch_gate import Gate, Refused
-from test_direct_mode import enabled
+from flow_fixture import fixed_service
 
 
 class InFlightIdentity(unittest.TestCase):
     def setUp(self):
-        self.service, _, self.p, self.clock, *_ = enabled(self, require_claudeguard=False, exit_check="claude")
+        self.service, _, self.p, self.clock, *_ = fixed_service(self)
         self.p.boot = int(self.clock()) - 200_000_000
         self.p.flclash_ports = lambda *args: [7890]
         self.service.tick()

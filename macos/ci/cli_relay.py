@@ -15,7 +15,7 @@ import threading
 import time
 from unittest import mock
 
-from test_direct_mode import enabled
+from flow_fixture import fixed_service
 from netguard import launcher, paths, tunnel
 from netguard.launch_gate import Gate, Refused
 from peer_shape import schema
@@ -433,7 +433,58 @@ def verify_relay(case, tmp, client_env, arguments):
             controls.callback(verify_service, case)
         controls.callback(pending_control, case)
         controls.callback(withdrawal_control, case)
+        controls.callback(registration_loss, case)
         verify_signed_relay(case, tmp, client_env, arguments)
+
+
+def registration_loss(case):
+    """Unregistered, still-green fixture must cut a tracked local TCP stream."""
+    service, _, probes, clock, *_ = fixed_service(case)
+    probes.cores[0].update(start=(int(clock()) - 60, 123))
+    probes.boot = int(clock()) - 300
+    probes.flclash_ports = lambda *_: [7890]
+    service.tick()
+    case.assertEqual(service.write_status()["egress_review"]["code"], "observed")
+    root = Path(paths.STATE).parent
+    case.assertNotEqual(root.resolve(), Path("/Library/NetGuard"))
+
+    def open_gate():
+        return Gate(True, root=root, owner=os.getuid(), clock=clock, factory=lambda _: probes)
+
+    old = open_gate()
+    with contextlib.closing(tunnel.Relay(old)) as relay:
+        relay.renew()
+        with socket.create_connection(("127.0.0.1", relay.port), timeout=2) as client:
+            with relay.listener.accept()[0] as local, relay.track(local):
+                local.sendall(b"T")
+                case.assertEqual(client.recv(1), b"T")
+                files = [root / name for name in ("strict.target", "strict.bound")]
+                originals = [file.read_bytes() for file in files]
+                for file in files:
+                    file.unlink()
+                ordinary = service.write_status()
+                case.assertTrue(ordinary["flow_authorized"])
+                case.assertEqual(ordinary["egress_review"]["code"], "no_target")
+                with case.assertRaises(Refused):
+                    relay.renew()
+                case.assertFalse(relay.live())
+                case.assertEqual(client.recv(1), b"")
+                with case.assertRaises(Refused):
+                    open_gate()
+                for file, data in zip(files, originals):
+                    file.write_bytes(data)
+                    file.chmod(0o600)
+                case.assertEqual(service.write_status()["egress_review"]["code"], "unavailable")
+                with case.assertRaises(Refused):
+                    open_gate()
+                service.tick()
+                case.assertEqual(service.write_status()["egress_review"]["code"], "observed")
+                open_gate().verify()
+                with case.assertRaises(Refused):
+                    old.verify()
+                relay.renew()
+                case.assertFalse(relay.live())
+    print("PASS missing pair revoked tracked TCP at recheck despite ordinary grant, fresh gate only")
 
 
 def verify_signed_relay(case, tmp, client_env, arguments):
@@ -463,8 +514,7 @@ def verify_signed_relay(case, tmp, client_env, arguments):
         proxy.listen(16)
         port = proxy.getsockname()[1]
         transport_controls(case, port)
-        service, _, probes, clock, *_ = enabled(case, require_claudeguard=False, exit_check="claude",
-                                               claude_cleanup="off")
+        service, _, probes, clock, *_ = fixed_service(case)
         probes.cores[0].update(pid=os.getpid(), start=(int(clock()) - 60, 123))
         probes.boot = int(clock()) - 300
         probes.flclash_ports = lambda *_: [port]

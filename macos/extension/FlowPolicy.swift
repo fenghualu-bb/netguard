@@ -40,6 +40,7 @@ struct FlowSnapshot: Decodable {
         let proxy_up, claude_egress_ok, egress_checked, egress_ok: Bool
         let tun, route, tun_binding, identity, policy_key, claude_egress: String
         let egress: String?
+        let enrollment_stamp: String?
         let checked_at: Double
         let path_changed, continuity_pending, probe_inconclusive, direct_unverified: Bool?
     }
@@ -73,15 +74,12 @@ struct FlowSnapshot: Decodable {
         let observations: Observation
         let pending: NeverPending?
 
-        func matches(_ marker: String?, now: Double) -> Bool {
+        func matches(_ marker: String, now: Double) -> Bool {
             guard strict.mode == "off", !egress_review.can_activate else { return false }
-            guard let marker else {
-                return !strict.enrolled && strict.target.isEmpty && strict.enrollment_stamp == nil
-                    && !egress_review.matched && egress_review.code == "no_target"
-            }
             // Only the daemon evaluates the private target. An allow-list grant
             // or a previous observation cannot replace that exact verdict.
             return strict.enrolled && !strict.target.isEmpty && strict.enrollment_stamp == marker
+                && observations.enrollment_stamp == marker
                 && exit_check == "both" && observations.egress_checked && observations.egress_ok
                 && observations.egress == observations.claude_egress
                 && egress_review.code == "observed" && egress_review.matched
@@ -101,12 +99,12 @@ struct FlowSnapshot: Decodable {
               status.killswitch_complete, status.wanted_killswitch, !status.claude_block,
               status.flow_authorized, status.verification_ttl == proof.ttl,
               status.observations == obs, status.updated_at >= g.last_check,
-              ["both", "claude"].contains(status.exit_check),
-              obs.egress_checked == (status.exit_check == "both"),
+              status.exit_check == "both", obs.egress_checked, obs.egress_ok,
+              obs.egress == obs.claude_egress,
               !obs.identity.isEmpty, !obs.tun_binding.isEmpty, !obs.policy_key.isEmpty,
               !obs.claude_egress.isEmpty, obs.path_changed != true, obs.continuity_pending != true,
               obs.probe_inconclusive != true, obs.direct_unverified != true,
-              obs.proxy_up, obs.claude_egress_ok, !obs.egress_checked || obs.egress_ok,
+              obs.proxy_up, obs.claude_egress_ok,
               obs.checked_at == proof.verified, g.last_verified == proof.verified,
               proof.verified <= g.last_check, obs.tun == obs.route,
               obs.tun.range(of: #"^utun[0-9]+$"#, options: .regularExpression) != nil
@@ -153,15 +151,11 @@ struct FlowStore {
         }
         var stamps = [String]()
         for name in ["strict.target", "strict.bound"] {
-            if fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-                if errno == ENOENT { continue }
-                return false
-            }
-            guard info.st_uid == owner, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+            guard fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_uid == owner, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
                   (info.st_mode & 0o077) == 0, info.st_size == 64 || info.st_size == 65 else { return false }
             stamps.append("\(info.st_dev)-\(info.st_ino)-\(ns(info.st_mtimespec))-\(ns(info.st_ctimespec))")
         }
-        if stamps.isEmpty { return status.matches(nil, now: now) }
         return stamps.count == 2 && status.matches(stamps.joined(separator: "/"), now: now)
     }
 

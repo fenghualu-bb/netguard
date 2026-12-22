@@ -115,6 +115,12 @@ def assess_snapshot(state, guard, cfg, *, target, now, status):
         if result["code"] == "no_target" and status.get("strict", {}).get("enrolled"):
             result = _result("unavailable", "指定出口登记异常", "未能核对两份登记文件与原白名单。",
                              "保持现有保护，核对原始登记，暂勿启动 Claude。")
+        if result["matched"]:
+            stamp = status["strict"].get("enrollment_stamp")
+            if (not stamp or stamp != guard["observations"].get("enrollment_stamp")
+                    or stamp != status["observations"].get("enrollment_stamp")):
+                result = _result("unavailable", "等待登记后的新核验", "本轮出口检测没有覆盖当前登记。",
+                                 "保持网络设置，等待后台重新核验两个出口。")
         ttl = status["verification_ttl"]
         origins = [status["updated_at"]]
         if result["matched"]:

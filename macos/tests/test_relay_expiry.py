@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest import mock
 
-from test_direct_mode import enabled
+from flow_fixture import fixed_service
 from netguard import launcher, paths, tunnel
 from netguard.launch_gate import Gate, Refused
 
@@ -376,8 +376,7 @@ class RelayExpiry(unittest.TestCase):
                 self.assert_revoked(relay)
 
     def test_real_gate_with_simulated_route_probe_and_fresh_daemon_grant(self):
-        svc, _, probe, now, *_ = enabled(self, require_claudeguard=False, exit_check="claude",
-                                        claude_cleanup="off")
+        svc, _, probe, now, *_ = fixed_service(self)
         probe.cores[0]["start"] = (int(now()) - 150, 123456)
         probe.boot = int(now()) - 300
         probe.flclash_ports = lambda *_: [7890]

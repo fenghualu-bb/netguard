@@ -9,9 +9,10 @@ enum FilterTests {
         checks += 1
     }
 
-    static func enrolled(root: String, time: Double) throws {
+    static func enrolled(root: String, time: Double, witness: Bool) throws {
         let dir = URL(fileURLWithPath: root)
-        let marker = dir.appendingPathComponent("strict.target")
+        let marker = dir.appendingPathComponent(witness ? "strict.bound" : "strict.target")
+        let other = dir.appendingPathComponent(witness ? "strict.target" : "strict.bound")
         let status = dir.appendingPathComponent("status.json")
         let state = dir.appendingPathComponent("state.json")
         let green = try Data(contentsOf: status)
@@ -43,6 +44,7 @@ enum FilterTests {
             ("egress_review", "matched", false), ("egress_review", "can_activate", true),
             ("observations", "identity", "different"), ("observations", "tun_binding", "other"),
             ("observations", "egress_checked", false), ("observations", "policy_key", "old"),
+            ("observations", "enrollment_stamp", "old"),
             ("observations", "egress", "203.0.113.11"), ("observations", "checked_at", time - 1)
         ] {
             var data = try JSONSerialization.jsonObject(with: green) as! [String: Any]
@@ -70,15 +72,24 @@ enum FilterTests {
             check(chmod(marker.path, 0o600) == 0)
         }))
         check(!allows())
+        try Data("invalid".utf8).write(to: marker)
+        check(!allows())
+        try Data(repeating: 97, count: 64).write(to: marker)
+        check(chmod(marker.path, 0o600) == 0 && !allows())
         try FileManager.default.removeItem(at: marker)
         check(!allows())
         let prior = try Data(contentsOf: dir.appendingPathComponent("before-marker"))
         try prior.write(to: status)
-        check(!allows())  // Witness alone vetoes even a replayed ordinary status.
+        check(!allows())  // Either file alone, even with a replayed ordinary status.
         try green.write(to: status)
         try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: state)
         check(!allows())
-        print("FlowGuard: \(checks) enrollment checks passed (synthetic, no live filter)")
+        try FileManager.default.removeItem(at: marker)
+        try FileManager.default.removeItem(at: other)
+        check(!allows())  // Both missing, last matching review.
+        try prior.write(to: status)
+        check(!allows())  // Both missing, ordinary allow-list grant.
+        print("FlowGuard: \(checks) enrollment checks passed (\(marker.lastPathComponent), no live filter)")
     }
 
     static func attributionChanges() {
@@ -173,8 +184,8 @@ enum FilterTests {
         let args = CommandLine.arguments
         let root = args[1]
         let time = Double(args[2])!
-        if args.count == 5, args[4] == "enrolled" {
-            try enrolled(root: root, time: time)
+        if args.count == 5, ["enrolled", "witness"].contains(args[4]) {
+            try enrolled(root: root, time: time, witness: args[4] == "witness")
             return
         }
         let app = URL(fileURLWithPath: args[3])
@@ -339,15 +350,6 @@ enum FilterTests {
         check(!permits())
         try green.write(to: status)
         check(permits())
-        for name in ["strict.target", "strict.bound"] {
-            let marker = dir.appendingPathComponent(name)
-            try Data("invalid".utf8).write(to: marker)
-            check(!permits())
-            try Data(repeating: 97, count: 64).write(to: marker)
-            check(chmod(marker.path, 0o600) == 0 && !permits())
-            try FileManager.default.removeItem(at: marker)
-        }
-        check(permits())
         try Data("broken".utf8).write(to: state)
         check(!permits())
         try Data(repeating: 32, count: 524289).write(to: state)
@@ -366,6 +368,6 @@ enum FilterTests {
         check(permits())
         try Data(contentsOf: cfg).write(to: cfg, options: .atomic)
         check(!permits())
-        print("FlowGuard: \(checks) checks passed (no registration, no live filter)")
+        print("FlowGuard: \(checks) checks passed (synthetic registration, no live filter)")
     }
 }

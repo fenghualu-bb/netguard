@@ -534,7 +534,7 @@ class Service:
         return policy.check_ordinary(self.cfg)
 
     def inspector(self):
-        return Inspector(self.cfg, self.probes, self.pf, self.clock)
+        return Inspector(self.cfg, self.probes, self.pf, self.clock, enrollment=strict.current_stamp)
 
     def observe(self, state, integ=None, require=False):
         return self.inspector().observe(state, integ, require)

@@ -58,6 +58,10 @@ def enrollment_stamp(filename, owner):
     return primary + "/" + witness if primary and witness else ""
 
 
+def current_stamp():
+    return enrollment_stamp(path("target"), os.geteuid())
+
+
 def _read_digest(name):
     """Private daemon read. Refuse unreadable files, aliases and concurrent replacements."""
     filename, owner = path(name), os.geteuid()
@@ -346,7 +350,7 @@ def _base(svc, st, guard):
         raise Refused("请保留现有隔离，待原防护通过解锁核验后再开启。")
 
 
-def _grant(svc, st, guard, address, started, previous):
+def _grant(svc, st, guard, address, started, previous, measured_stamp):
     rec = st["strict"]
     _base(svc, st, guard)
     if (not current(rec, svc.clock()) or mode(st) != "active" or address != target(svc.cfg)
@@ -357,6 +361,10 @@ def _grant(svc, st, guard, address, started, previous):
         raise Refused("固定路径在授权前变化")
     check = _integrity(svc, st)
     findings, obs = svc.inspector().observe(st, check, require=True, strict_pair=address)
+    # The legacy pair was measured before Inspector ran. Do not credit a
+    # replacement registration with a sample from the previous one.
+    if obs.get("enrollment_stamp") != measured_stamp:
+        obs.pop("enrollment_stamp", None)
     obs.update(checked_at=int(started), dns_block=True, egress_checked=True)
     if (findings or obs.get("tun") != pin["tun"] or obs["core"].get("gid") != st["core_gid"]
             or obs.get("flclash", {}).get("mode") != "global" or not current(rec, svc.clock())):
@@ -495,6 +503,7 @@ def sample(svc):
         address = target(svc.cfg)
         if address != rec["target"]:
             raise Refused("目标改变")
+        measured_stamp = current_stamp()
         start = svc.clock()
         mono = _lease_clock()
         pin = strict_probe.measure(svc.cfg, address, _pin(rec))
@@ -507,7 +516,7 @@ def sample(svc):
                     or _pin(latest) != pin or latest["since"] != rec["since"]):
                 raise Refused("核验结果过期")
             latest.update(since=start, mono=mono, generation=uuid.uuid4().hex)
-            _grant(svc, st, guard, address, start, rec)
+            _grant(svc, st, guard, address, start, rec, measured_stamp)
     except Exception:
         trip(svc, "固定出口、隧道或防护状态未通过核验", generation)
     return True

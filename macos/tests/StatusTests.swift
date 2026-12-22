@@ -97,14 +97,14 @@ struct StatusTests {
             "whitelist": ["203.0.113.0/24", "2001:db8::1"], "observations": proxy
         ]
         func expect(_ overall: Overall, _ changes: [String: Any] = [:], guardChanges: [String: Any] = [:],
-                    launchable: Bool? = nil) throws {
+                    launchable: Bool = false) throws {
             var fields = valid.merging(changes) { _, new in new }
             fields["guard"] = check.merging(guardChanges) { _, new in new }
             let data = try JSONSerialization.data(withJSONObject: fields)
             model.status = try JSONDecoder().decode(NGStatus.self, from: data)
             precondition(model.overall == overall, "expected \(overall), saw \(model.overall)")
             precondition(model.indicator != .ok && model.egressReview.tone != .ok)
-            precondition(model.canLaunchClaude == (launchable ?? (overall == .ok && model.status?.claude?.main_running != true)))
+            precondition(model.canLaunchClaude == launchable)
             if overall != .ok {
                 precondition(chainNodes(model.status, overall: overall).last?.tone != .ok)
                 precondition(!model.headline.contains("当前检查通过"))
@@ -122,7 +122,7 @@ struct StatusTests {
         func strict(_ fields: [String: Any]) -> [String: Any] {
             active.merging(fields) { _, v in v }
         }
-        // No registration preserves the original Claude-only path, including legacy status.
+        // Preserve visibility of ordinary guard health without authorizing a launch.
         try expect(.ok, ["strict": ["mode": "off", "target": ""]])
         try expect(.ok, ["strict": ["mode": "off", "target": "", "enrolled": false]])
         try expect(.warn, ["strict": strict(["mode": "off"])])
@@ -130,7 +130,7 @@ struct StatusTests {
         precondition(model.strictState == .off && model.status?.strictActions.isEmpty == true)
         try expect(.warn, ["strict": strict(["mode": "off", "available": false])])
         precondition(!model.strictConfigured && model.status?.strictActions.isEmpty == true)
-        let pair = proxy.merging(["egress_checked": true, "egress_ok": true, "egress": "203.0.113.8",
+        let pair = proxy.merging(["egress_checked": true, "egress_ok": true, "egress": "203.0.113.8", "enrollment_stamp": "1-2-3-4",
                                   "ordinary_whitelist_entry": "203.0.113.0/24"]) { _, new in new }
         let verified: [String: Any] = ["strict": active, "observations": pair, "dns_block": true]
         try expect(.warn, verified)
@@ -191,7 +191,13 @@ struct StatusTests {
         let registered = strict(["mode": "off", "enrolled": true, "enrollment_stamp": "1-2-3-4"])
         let preview: [String: Any] = ["strict": registered, "observations": pair, "exit_check": "both",
                                       "whitelist": ["203.0.113.0/24", "203.0.113.8"], "egress_review": observed]
-        try expect(.ok, preview)
+        try expect(.ok, preview, launchable: true)
+        precondition(model.status?.launchReady(at: now + 14) == true)
+        precondition(model.status?.launchReady(at: now + 15) == false)
+        try expect(.warn, preview.merging(["observations": pair.filter { $0.key != "enrollment_stamp" }]) { _, v in v })
+        try expect(.warn, preview.merging(["observations": pair.merging(["enrollment_stamp": "old"]) { _, v in v }]) { _, v in v })
+        try expect(.ok, preview.merging(["claude": ["main_running": true]]) { _, v in v })
+        try expect(.ok, preview, launchable: true)
         precondition(model.egressReview.code == .observed && model.summaryTitle == "出口抽查匹配，末端未验证")
         precondition(model.egressReview.nextStep == "核对上游出口。" && model.indicator == .warn)
         precondition(model.status?.strictActions == [] && model.badge == "出口待验证")
@@ -202,7 +208,7 @@ struct StatusTests {
         precondition(model.status?.review(at: now - 1).code == .unavailable)
         let legacy = preview.merging(["strict": strict(["available": false, "ttl": 7, "enrolled": true, "enrollment_stamp": "1-2-3-4"]), "dns_block": true,
                                       "verification_ttl": 7, "egress_review": observed.merging(["matched": true, "valid_until": now + 7]) { _, v in v }]) { _, v in v }
-        try expect(.ok, legacy)
+        try expect(.ok, legacy, launchable: true)
         precondition(model.strictState == .active && model.status?.strictActions == [.pause, .off])
         precondition(model.egressReview.code == .observed && model.status?.review(at: now + 7).code == .unavailable)
         precondition(model.badge == "旧规则运行中" && model.status?.ready(at: now + 7) == false)
@@ -250,7 +256,8 @@ struct StatusTests {
 
         let noTarget = observed.merging(["code": "no_target", "matched": false, "headline": "未登记"]) { _, v in v }
         try expect(.ok, ["strict": ["mode": "off", "target": "", "enrolled": false], "egress_review": noTarget])
-        precondition(!model.targetHold)
+        precondition(!model.targetHold && !model.canLaunchClaude && model.badge == "暂停启动")
+        precondition(chainNodes(model.status, overall: .ok).last?.detail == "暂停启动")
         try expect(.warn, preview.merging(["exit_check": "claude"]) { _, v in v })
         try expect(.warn, preview.merging(["strict": strict(["mode": "off", "enrolled": true])]) { _, v in v })
         for edit in [["enrollment_stamp": ""], ["enrollment_stamp": NSNull()], ["enrollment_stamp": 1],
@@ -299,9 +306,9 @@ struct StatusTests {
         try expect(.ok, ["direct": true, "direct_check": complete])
         precondition(model.status?.directSummary.tone == .ok)
         try expect(.warn, ["direct": true, "direct_check": complete.merging(["main_complete": 7]) { _, v in v }],
-                   launchable: true)
+                   launchable: false)
         precondition(model.status?.directSummary.text.contains("7/10") == true)
-        precondition(model.badge == "Claude 已授权" && model.summaryTitle.contains("7/10"))
+        precondition(model.badge == "暂停启动" && model.summaryTitle.contains("7/10"))
         precondition(model.exitVerdict.text == "白名单匹配" && model.exitVerdict.tone == .ok)
         let partial: [String: Any] = ["direct": true, "direct_check": complete.merging(["main_complete": 3]) { _, v in v }]
         try expect(.warn, partial.merging(["flow_authorized": false]) { _, v in v })
@@ -309,7 +316,7 @@ struct StatusTests {
         try expect(.stale, partial, guardChanges: ["last_verified": now - 31])
         precondition(model.partialCoverage == nil && model.badge == "状态未知")
         try expect(.warn, ["direct": true, "direct_check": complete.merging(["main_complete": 0]) { _, v in v }],
-                   launchable: true)
+                   launchable: false)
         precondition(model.partialCoverage == nil && model.exitVerdict.tone != .ok)
         try expect(.warn, ["direct": true, "direct_check": complete.merging(["primary": false]) { _, v in v }])
         try expect(.warn, ["direct": true, "direct_check": ["moved": [String]()]])
@@ -496,7 +503,7 @@ struct StatusTests {
         try expect(.bad, pending.merging(["killswitch_complete": false]) { _, v in v })
         precondition(!model.checkingContinuity && model.summaryTitle.contains("规则不完整"))
         try expect(.ok, mode)
-        precondition(!model.checkingContinuity && model.canLaunchClaude && model.exitVerdict.tone == .ok)
+        precondition(!model.checkingContinuity && !model.canLaunchClaude && model.exitVerdict.tone == .ok)
 
         var automatic = isolated
         automatic["flow_authorized"] = false

@@ -71,13 +71,14 @@ def activate_fixture(svc):
             # Recheck both observations with the actual narrowed PF policy.
             # An initial success under the base rules cannot prove these work.
             stage = "收紧后核对双出口"
+            measured_stamp = strict.current_stamp()
             post = svc.clock()
             post_mono = strict._lease_clock()
             if strict_probe.measure(svc.cfg, address, pin) != pin:
                 raise Refused("收紧规则后路径改变")
             rec.update(since=post, mono=post_mono)
             stage = "发布首次核验结果"
-            _grant(svc, st, guard, address, post, preflight)
+            _grant(svc, st, guard, address, post, preflight, measured_stamp)
             events.add("strict_on", "已启用高级防护，普通与 Claude 出口匹配同一固定目标")
         except Exception as exc:
             util.log("开启失败 %s (%s)" % (stage, type(exc).__name__), "strict")

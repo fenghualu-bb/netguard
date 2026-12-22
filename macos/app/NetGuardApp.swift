@@ -79,6 +79,7 @@ struct NGClaudeGuard: Decodable {
 
 struct NGObs: Decodable {
     var checked_at: Double?
+    var enrollment_stamp: String?
     var identity: String?
     var tun_binding: String?
     var path_changed: Bool?
@@ -498,6 +499,7 @@ struct NGStrict: Decodable {
     var ttl: Double?
     let requiresTarget: Bool
     let targetConsistent: Bool
+    let enrollmentStamp: String?
 
     private enum CodingKeys: String, CodingKey {
         case mode, reason, remaining, target, verified_at, available, ttl, enrolled, enrollment_stamp
@@ -517,6 +519,7 @@ struct NGStrict: Decodable {
         let enrolled = try? f.decode(Bool.self, forKey: .enrolled)
         let malformed = (f.contains(.enrolled) && enrolled == nil) || (f.contains(.target) && target == nil)
         let stamp = try? f.decode(String.self, forKey: .enrollment_stamp)
+        enrollmentStamp = stamp
         let hasStamp = f.contains(.enrollment_stamp) && (try? f.decodeNil(forKey: .enrollment_stamp)) != true
         requiresTarget = malformed || enrolled == true || hasStamp || target?.isEmpty == false || mode != "off"
         targetConsistent = !malformed && enrolled == true && target?.isEmpty == false
@@ -592,6 +595,7 @@ struct NGStatus: Decodable {
         guard baseReady(at: now), freshObservation(at: now), direct == false,
               let policy = strict, policy.targetConsistent, exit_check == "both",
               let o = observations, o.egress_checked == true, o.dns_pending != true,
+              o.enrollment_stamp == policy.enrollmentStamp,
               let checked = o.checked_at, let ttl = verification_ttl,
               ttl == (policy.mode == "active" ? 7 : 30), deadline <= checked + ttl,
               o.egress_why?.isEmpty != false, o.claude_egress_why?.isEmpty != false,
@@ -617,6 +621,13 @@ struct NGStatus: Decodable {
 
     func targetUnconfirmed(at now: Double) -> Bool {
         requiresTarget && review(at: now).code != .observed
+    }
+
+    // Legacy guard health remains useful for diagnosis and recovery. The
+    // controlled entry point always needs positive fixed-target evidence.
+    func launchReady(at now: Double) -> Bool {
+        ready(at: now) && review(at: now).code == .observed
+            && observations?.flclash?.mode == "global" && claude?.main_running != true
     }
 
     var strictConfigured: Bool { strict != nil && strict?.mode != "off" }
@@ -1112,7 +1123,7 @@ final class Model: ObservableObject {
         if overall == .bad { return "需要检查" }
         if case .paused = strictState { return "旧版限制暂停" }
         if targetHold { return egressReview.code == .mismatch ? "出口不符" : "暂停启动" }
-        if partialCoverage != nil { return "Claude 已授权" }
+        if partialCoverage != nil || (overall == .ok && egressReview.code != .observed) { return "暂停启动" }
         if overall == .ok { return strictState == .active ? "旧规则运行中" : "出口待验证" }
         return overall.word
     }
@@ -1283,8 +1294,7 @@ final class Model: ObservableObject {
     }
 
     var launchAvailable: Bool {
-        status?.ready(at: Date().timeIntervalSince1970) == true
-            && status?.observations?.flclash?.mode == "global" && status?.claude?.main_running != true
+        status?.launchReady(at: Date().timeIntervalSince1970) == true
     }
 
     var canLaunchClaude: Bool { !busy && launchAvailable }
@@ -2162,12 +2172,8 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
         claude = (s?.flow_authorized == false ? "新连接未授权" : "授权状态未知", .warn)
     } else if !exitOK || cgStatus.tone == .warn {
         claude = ("出口待核验", .warn)
-    } else if s?.ready(at: Date().timeIntervalSince1970) == true {
-        if s?.requiresTarget == true {
-            claude = ("出口抽查匹配", .warn)
-        } else {
-            claude = s?.directPending == true ? ("已授权 · 部分待核", .warn) : ("新连接已授权", .ok)
-        }
+    } else if s?.ready(at: now) == true {
+        claude = s?.review(at: now).code == .observed ? ("出口抽查匹配", .warn) : ("暂停启动", .warn)
     } else {
         claude = ("待确认", .warn)
     }
@@ -2614,7 +2620,7 @@ struct EgressReviewCard: View {
             Text(review.detail).font(.callout).fixedSize(horizontal: false, vertical: true)
             Text(review.nextStep).font(.callout).foregroundStyle(quietText)
                 .fixedSize(horizontal: false, vertical: true)
-            if model.targetHold {
+            if model.targetHold || (model.status?.phase == "protected" && review.code != .observed) {
                 Text("NetGuard 已暂停启动 Claude，等待普通和 Claude 出口同时匹配登记地址。")
                     .font(.callout).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true)
             }
