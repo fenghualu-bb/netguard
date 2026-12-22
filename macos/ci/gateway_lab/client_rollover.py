@@ -125,7 +125,14 @@ def rotate(user, pf, gate, fresh, replace):
             require(str(exc).endswith("stale endpoint"), "unexpected stale decision")
         else:
             require(False, "old port reauthorized")
-        replace(fresh)
+        from client_verdict import recover_local
+        try:
+            replace(fresh)
+        except SystemExit as exc:
+            require(str(exc).endswith("new TLS pair required"), "unexpected restart decision")
+        else:
+            require(False, "restarted without new evidence")
+        recover_local(replace, fresh)
         control(user, pf, fresh, True, "ng_vm_gate")
         control(user, pf, replacement, False, "ng_vm_tcp4")
         control(user, pf, replacement, True, "ng_vm_tcp4", ordinary=True)

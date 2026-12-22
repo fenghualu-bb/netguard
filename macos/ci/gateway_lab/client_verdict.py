@@ -7,10 +7,39 @@ from pathlib import Path
 import select
 import socket
 import tempfile
+import time
 
 from channel import Denied, Receiver, fixture_tls
 from client_fence import LOOP, control, guest, require
 from client_session import ClientGroup, ClientScope
+
+
+class AdmissionReceipt:
+    """Single-use permission for one fixture listener, never for an upstream."""
+    def __init__(self, gate, start):
+        self.listener = gate
+        self.address = gate.getsockname()
+        self.started = start
+
+    def consume(self, gate):
+        owner, self.listener = self.listener, None
+        now = (time.monotonic(), time.time())
+        deltas = [current - start for current, start in zip(now, self.started)]
+        require(owner is gate and self.address == gate.getsockname()
+                and all(0 <= d < 5 for d in deltas) and abs(deltas[0] - deltas[1]) < 1,
+                "stale or mismatched receipt")
+
+
+def recover_local(replace, gate):
+    """Even a supervised restart must run two new TLS sessions first."""
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
+        server, tls = fixture_tls(Path(folder))
+    with Receiver(server, LOOP) as a:
+        verifier = LocalAdmission(replace, tls, sealed=True)
+        require(verifier.check((a, a), gate), "new local pair rejected")
+        require(len(a.events) == 4 and len({e[0] for e in a.events}) == 2 and not a.completed
+                and all(tag == "trace" for _, _, tag in a.events), "not two independent sessions")
+        print("PASS two fresh TLS sessions before local listener admission", flush=True)
 
 
 def cut_live(conn, challenge, pf, replace):
@@ -45,17 +74,18 @@ def cut_live(conn, challenge, pf, replace):
 
 
 class LocalAdmission:
-    def __init__(self, replace, tls):
+    def __init__(self, replace, tls, *, sealed=False):
         self._replace = replace
         self._group = ClientGroup(LOOP)
         self._scope = ClientScope(self._group, tls, self._dial)
         self._destination = iter(())
-        self.sealed = False
+        self.sealed = sealed
 
     def _dial(self):
         return socket.create_connection(next(self._destination).address, timeout=2)
 
     def check(self, sites, gate):
+        start = (time.monotonic(), time.time())
         self._destination = iter(sites)
         try:
             self._scope.recover()
@@ -67,7 +97,7 @@ class LocalAdmission:
                 return False
             raise
         if self.sealed:
-            self._replace(gate)
+            self._replace(gate, receipt=AdmissionReceipt(gate, start))
             self.sealed = False
         return True
 

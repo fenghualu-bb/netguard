@@ -100,7 +100,7 @@ def isolated(port, forbidden):
         pass
     else:
         require(False, "registered group")
-    text = rules(port, forbidden)
+    text = rules(port, forbidden, closed=True)
     pf.check_syntax(text)
     initial = None
     token = None
@@ -113,11 +113,12 @@ def isolated(port, forbidden):
             require(pf.enabled() and pfrules.token_in_references(token, pf.references()) and
                     pf.main_rules() == base and pfrules.fingerprint(pf.anchor_rules()) == initial,
                     "changed PF policy or token")
-        used, active, pending = {port}, port, None
+        used, active, pending = set(), None, None
 
-        def replace(next_gate, *, source=None, report=None):
+        def replace(next_gate, *, source=None, report=None, receipt=None):
             nonlocal initial, active, pending
             verify()
+            next_active, next_pending = active, pending
             if report is not None:
                 # Only an existing two-byte test verdict can travel. No SYN,
                 # no new web socket and no other local service may enter.
@@ -137,21 +138,26 @@ def isolated(port, forbidden):
                     # A previous generation's retired port stays under
                     # default deny. Attribute hits only to this exact pair.
                     require(pending is None or active != pending[1], "duplicate pending tuple")
-                    pending = (source, active)
-                replacement = rules(active, forbidden, closed=True, pending=pending)
-                active = None
+                    next_pending = (source, active)
+                replacement = rules(active, forbidden, closed=True, pending=next_pending)
+                next_active = None
             else:
                 from client_offline import listing
+                from client_verdict import AdmissionReceipt
                 require(active is None and next_gate.getsockname()[0] == LOOP, "new live local endpoint required")
                 candidate = next_gate.getsockname()[1]
                 listing(candidate, True)
                 require(candidate not in used, "stale endpoint")
+                require(type(receipt) is AdmissionReceipt, "new TLS pair required")
+                receipt.consume(next_gate)
                 replacement = rules(candidate, forbidden, pending=pending)
-                used.add(candidate)
-                active = candidate
+                next_active = candidate
             pf.load(replacement)
             initial = pfrules.fingerprint(pf.anchor_rules())
             verify()
+            active, pending = next_active, next_pending
+            if next_gate is not None:
+                used.add(next_active)
 
         verify()
         yield pf, verify, replace
@@ -355,13 +361,24 @@ def experiment(user):
         directory.chmod(0o711)
         with util.StateLock(directory / "lock"), listener() as gate, listener() as other, \
                 isolated(gate.getsockname()[1], other.getsockname()[1]) as (pf, verify, replace):
+            from client_verdict import exercise, recover_local
+            control(user, pf, gate, False, "ng_vm_sealed")
+            control(user, pf, gate, True, "ng_vm_sealed", ordinary=True)
+            try:
+                replace(gate)
+            except SystemExit as exc:
+                require(str(exc).endswith("new TLS pair required"), "unexpected initial decision")
+            else:
+                require(False, "opened before first pair")
+            control(user, pf, gate, False, "ng_vm_sealed")
+            print("PASS initial rules sealed, missing evidence refused, ordinary control unaffected", flush=True)
+            recover_local(replace, gate)
             controls(user, pf, gate, other)
             verify()
             from client_link import verify_link
             verify_link(user, pf, identity, command, GID)
             verify()
             from client_rollover import rotate
-            from client_verdict import exercise
             with listener() as checked, listener() as fresh:
                 exercise(user, pf, gate, checked, replace)
                 verify()
@@ -369,6 +386,11 @@ def experiment(user):
                 verify()
                 if ROLE != "fence-probe":
                     applications(user, pf, verify, replace, fresh, other, directory)
+                else:
+                    from client_watch import run
+                    replace(None)
+                    run(user, pf, replace, other)
+                    verify()
 
 
 def main():
