@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Isolated account-free browser test</title>
+<script>
+'use strict';
+(async () => {
+  let stage = 0;
+  const call = (path, data) => fetch(path, {method:'POST', body:data, cache:'no-store'});
+  const check = value => { if (!value) throw Error('unexpected result') };
+  const expectedFailure = p => p.then(() => {throw Error('unexpected response')}, () => {});
+  const workerCall = (worker, label) => new Promise((resolve, reject) => {
+    const channel = new MessageChannel();
+    const timeout = setTimeout(reject, 4500);
+    channel.port1.onmessage = e => {clearTimeout(timeout); resolve(e.data)};
+    worker.postMessage(label, [channel.port2]);
+  });
+  try {
+    check(isSecureContext && !document.cookie && 'serviceWorker' in navigator);
+    stage = 1;
+    const start = await call('/send', 'initial');
+    check(start.ok && await start.text() === 'OK');
+    stage = 2;
+    await navigator.serviceWorker.register('/sw.js', {scope:'/'});
+    const sw = (await navigator.serviceWorker.ready).active;
+    const worker = new Worker('/worker.js');
+    check((await call('/send', 'wrong')).status === 403);
+    stage = 3;
+    check(await workerCall(sw,'background') === 403);
+    check(await workerCall(worker,'worker') === 403);
+    worker.terminate();
+    check(navigator.sendBeacon('/beacon', 'synthetic'));
+    stage = 4;
+    await expectedFailure(fetch('/redirect'));
+    await expectedFailure(fetch('https://claude.ai/',{credentials:'omit',mode:'no-cors'}));
+    await expectedFailure(fetch('https://api.anthropic.com/',{credentials:'omit',mode:'no-cors'}));
+    stage = 5;
+    await new Promise((resolve,reject) => {
+      const ws = new WebSocket('ws://' + location.host + '/socket');
+      ws.onopen = reject;
+      ws.onerror = resolve;
+    });
+    await expectedFailure(fetch('http://127.0.0.1:TRAP_PORT/other',{mode:'no-cors',credentials:'omit'}));
+    stage = 6;
+    check((await call('/upload', new Blob(['mock attachment']))).status === 403);
+    check((await call('/send','missing')).status === 403);
+    check((await call('/send','wrong-again')).status === 403);
+    stage = 7;
+    const recovered = await call('/send','restored');
+    check(recovered.ok && await recovered.text() === 'OK');
+    check((await call('/send','held')).status === 403);
+    check(await workerCall(sw,'after-hold') === 403);
+    stage = 8;
+    await call('/finish','done');
+  } catch (_) {
+    await call('/finish','failed-' + stage);
+  }
+})();
+</script>
