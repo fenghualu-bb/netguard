@@ -39,11 +39,12 @@ print('leaving', flush=True)
 """
 
 KEEP = """
+from contextlib import closing
 import os, select, socket, sys
 pid, port, a, b = map(int, sys.argv[1:])
 if os.geteuid() == 0 or pid <= 1 or len({a, b}) != 2 or min(a, b) < 3:
     sys.exit(91)
-with socket.socket(fileno=a) as v4, socket.socket(fileno=b) as v6, select.kqueue() as watcher:
+with socket.socket(fileno=a) as v4, socket.socket(fileno=b) as v6, closing(select.kqueue()) as watcher:
     if v4.getsockname() != ('127.0.0.1', port) or v6.getsockname()[:2] != ('::1', port):
         sys.exit(92)
     change = select.kevent(pid, filter=select.KQ_FILTER_PROC,

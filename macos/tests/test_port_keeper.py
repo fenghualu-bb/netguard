@@ -167,7 +167,9 @@ class CustodyTests(unittest.TestCase):
         api = self.patch(keeper, "select")
         api.KQ_FILTER_PROC, api.KQ_EV_ADD, api.KQ_EV_ONESHOT = -5, 1, 16
         api.KQ_EV_ERROR, api.KQ_NOTE_EXIT = 0x4000, 0x80000000
-        queue = api.kqueue.return_value.__enter__.return_value
+        # Darwin's system Python has close() but no context-manager protocol.
+        queue = mock.Mock(spec_set=["control", "close"])
+        api.kqueue.return_value = queue
         factory = self.patch(keeper.socket, "socket")
         self.patch(keeper.os, "getpid", return_value=43)
         result = mock.Mock(ident=42, filter=-5, flags=0, fflags=api.KQ_NOTE_EXIT)
@@ -181,6 +183,7 @@ class CustodyTests(unittest.TestCase):
             v6.getsockname.return_value = ("::1", 49151 if mode == "alias" else 49152)
             v6.getsockopt.return_value = int(mode != "missing")
             factory.side_effect = [v4, v6, ack]
+            queue.reset_mock()
             queue.control.side_effect = [[result] if mode == "registration" else [],
                                          [] if mode == "exit-error" else [result]]
             with self.subTest(mode=mode):
@@ -194,6 +197,7 @@ class CustodyTests(unittest.TestCase):
                     ack.sendall.assert_called_once_with(b"K")
                 else:
                     ack.sendall.assert_not_called()
+                queue.close.assert_called_once_with()
                 for sock in (v4, v6):
                     sock.accept.assert_not_called()
                     sock.recv.assert_not_called()

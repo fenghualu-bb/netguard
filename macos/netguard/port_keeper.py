@@ -4,6 +4,7 @@ The waiting child has no listener. The independent keeper has no proxy
 configuration, does no forwarding, and owns no permission to start the CLI.
 No daemon, public control endpoint, PID file or persistent state.
 """
+from contextlib import closing
 import math
 import os
 import select
@@ -49,7 +50,7 @@ def _wait(parent, fd, deadline, command):
 
 def _keep(pid, port, a, b):
     _require(pid > 1 and pid != os.getpid() and min(a, b) >= 3 and a != b and 0 < port <= 65535)
-    with socket.socket(fileno=a) as v4, socket.socket(fileno=b) as v6, select.kqueue() as watcher:
+    with socket.socket(fileno=a) as v4, socket.socket(fileno=b) as v6, closing(select.kqueue()) as watcher:
         _require(v4.family == socket.AF_INET and v4.type == socket.SOCK_STREAM
                  and v4.getsockname() == ("127.0.0.1", port)
                  and v6.family == socket.AF_INET6 and v6.type == socket.SOCK_STREAM
