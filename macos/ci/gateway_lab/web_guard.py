@@ -213,12 +213,14 @@ def launch(user, home, port):
                             start_new_session=True, user=user.pw_uid, group=user.pw_gid, extra_groups=[])
 
 
-def install_fence(uid, port, trap):
+def install_fence(uid, port, trap, stun):
     require(uid > 0 and os.getpid() == 1, "isolated browser UID")
     run(["nft", "add", "table", "inet", "browser"])
     run("nft add chain inet browser out { type filter hook output priority -75 ; policy accept ; }".split())
     for rule in (f"oifname lo ip daddr {LOOP} tcp dport {port} counter accept",
-                 f"ip daddr {LOOP} tcp dport {trap} counter reject", "counter reject"):
+                 f"ip daddr {LOOP} tcp dport {trap} counter reject",
+                 f"ip6 daddr ::1 tcp dport {trap} counter reject",
+                 f"ip daddr 192.0.2.42 udp dport {stun} counter reject", "counter reject"):
         run(f"nft add rule inet browser out meta skuid {uid} {rule}".split())
 
 
@@ -226,7 +228,8 @@ def count_checks():
     table = json.loads(run("nft -j list chain inet browser out".split()))
     counts = [expr["counter"]["packets"] for entry in table["nftables"] if "rule" in entry
               for expr in entry["rule"]["expr"] if "counter" in expr]
-    require(len(counts) == 3 and min(counts[:2]) > 0, "browser or direct trap did not exercise policy")
+    print("OBS browser UID kernel hits: gate/v4/v6/STUN/other", counts, flush=True)
+    require(len(counts) == 5 and min(counts[:4]) > 0, "browser or direct trap did not exercise policy")
 
 
 def main():
@@ -236,6 +239,14 @@ def main():
     require(run("findmnt -n -o PROPAGATION --target /run".split()).strip() == "private", "shared mounts")
     run("mount -t tmpfs -o nodev,nosuid tmpfs /run".split())
     run("ip link set lo up".split())
+    # Local simulated interface only. Both ends stay in this empty namespace.
+    # The browser needs a non-loopback interface to exercise ICE collection.
+    run("ip link add fixture0 type veth peer name fixture1".split())
+    run("ip link set fixture0 up".split())
+    run("ip link set fixture1 up".split())
+    run("ip addr add 192.0.2.7/24 dev fixture0".split())
+    run("ip addr add 192.0.2.42/32 dev lo".split())
+    require(not run("ip route show default".split()).strip(), "unexpected route")
     user = pwd.getpwnam("runner")
     require(user.pw_uid != 0 and not any(os.path.lexists(Path(user.pw_dir) / name)
             for name in (".claude", ".claude.json", ".config/claude")), "refusing existing profile")
@@ -247,13 +258,32 @@ def main():
         for item in (home, home / "runtime"):
             os.chown(item, user.pw_uid, user.pw_gid)
         with Receiver(server, LOOP) as a, Receiver(server, "::1") as b, socket.socket() as canary, \
+                socket.socket(socket.AF_INET6) as ipv6, socket.socket(type=socket.SOCK_DGRAM) as stun, \
                 Gateway((LOOP, 0), Handler) as gateway:
             canary.bind((LOOP, 0))
             canary.listen()
             trap = canary.getsockname()[1]
+            ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            ipv6.bind(("::1", trap))
+            ipv6.listen()
+            stun.bind(("192.0.2.42", 0))
+            udp = stun.getsockname()[1]
+            # Independent positive controls before launch. All three traps
+            # must actually work and be empty before the browser starts.
+            for target in (canary, ipv6):
+                target.settimeout(2)
+                with socket.create_connection(target.getsockname()[:2], timeout=2):
+                    target.accept()[0].close()
+            with socket.socket(type=socket.SOCK_DGRAM) as peer:
+                stun.settimeout(2)
+                peer.sendto(b"fixture", stun.getsockname())
+                require(stun.recv(32) == b"fixture", "UDP control")
+            traps = [canary, ipv6, stun]
+            require(not select.select(traps, [], [], .1)[0], "queued control")
             gateway.test = test = Scenario(a, b, tls)
-            gateway.html = (HERE / "web_fixture.html").read_text().replace("TRAP_PORT", str(trap)).encode()
-            install_fence(user.pw_uid, gateway.server_port, trap)
+            html = (HERE / "web_fixture.html").read_text().replace("TRAP_PORT", str(trap))
+            gateway.html = html.replace("STUN_PORT", str(udp)).encode()
+            install_fence(user.pw_uid, gateway.server_port, trap, udp)
             thread = threading.Thread(target=gateway.serve_forever, daemon=True)
             thread.start()
             child = launch(user, home, gateway.server_port)
@@ -275,8 +305,8 @@ def main():
                 gateway.server_close()
             test.verify()
             count_checks()
-            require(not select.select([canary], [], [], .1)[0], "local bypass")
-            print("PASS kernel denied direct alternate port while the controlled browser stayed live", flush=True)
+            require(not select.select(traps, [], [], .1)[0], "local bypass")
+            print("PASS kernel denied live browser alternate IPv4/IPv6 ports and WebRTC STUN UDP", flush=True)
         exercise(server, tls)
 
 

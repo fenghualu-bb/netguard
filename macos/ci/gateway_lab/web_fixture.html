@@ -40,6 +40,17 @@
       ws.onerror = resolve;
     });
     await expectedFailure(fetch('http://127.0.0.1:TRAP_PORT/other',{mode:'no-cors',credentials:'omit'}));
+    await expectedFailure(fetch('http://[::1]:TRAP_PORT/other',{mode:'no-cors',credentials:'omit'}));
+    // Exercise ICE without any microphone, camera, signaling service, or remote peer.
+    // Discard candidates and the SDP. Only a kernel counter can prove the UDP attempt.
+    const rtc = new RTCPeerConnection({iceServers: [{urls: 'stun:192.0.2.42:STUN_PORT'}]});
+    try {
+      rtc.createDataChannel('fixture');
+      await rtc.setLocalDescription(await rtc.createOffer());
+      await new Promise(r => setTimeout(r, 2200));
+    } finally {
+      rtc.close();
+    }
     stage = 6;
     check((await call('/upload', new Blob(['mock attachment']))).status === 403);
     check((await call('/send','missing')).status === 403);
