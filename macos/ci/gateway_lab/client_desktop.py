@@ -44,6 +44,29 @@ def check(first, port, source, tmp, root, now, verdict):
     require(first == owner(port, source), "peer changed after decision")
 
 
+@contextlib.contextmanager
+def stream_policy(first, port, source, tmp, root, now):
+    command = [str(tmp / "decision"), str(first[0]), str(root), str(now), "--stream"]
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0, close_fds=True)
+
+    def step(code, response):
+        require(first == owner(port, source), "stream peer changed before check")
+        require(proc.stdin.write(code) == 1 and select.select([proc.stdout], [], [], 5)[0]
+                and proc.stdout.read(1) == response, "unexpected stream verdict")
+        require(first == owner(port, source), "stream peer changed after check")
+
+    try:
+        yield step
+        require(proc.wait(timeout=3) == 0 and not proc.stdout.read(1), "stream control failure")
+    finally:
+        proc.stdin.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=3)
+        proc.stdout.close()
+
+
 def exercise(proc, gate, tmp, case):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
     from flow_fixture import fixed_service, fixture_writer
@@ -91,21 +114,29 @@ def exercise(proc, gate, tmp, case):
             svc.tick()
             require(svc.write_status()["phase"] == "protected", "stale fixture")
             check(identity, port, source, tmp, root, clock(), "allow")
-            files = [root / "status.json", root / "state.json"]
-            old = [p.read_bytes() for p in files]
-            writer = svc.fixture_writer
-            probes.egress_ip = "203.0.113.11"
-            require(svc.fast_egress_due() and not svc._fast_finding and old == [f.read_bytes() for f in files],
-                    "missing independent quick veto")
-            check(identity, port, source, tmp, root, clock(), "deny")
-            probes.egress_ip = "203.0.113.10"
-            svc.tick()
-            require(svc.write_status()["egress_review"]["code"] == "observed", "missing quick recovery")
-            check(identity, port, source, tmp, root, clock(), "allow")
-            for f, data in zip(files, old):
-                f.write_bytes(data)
-            check(identity, port, source, tmp, root, clock(), "deny")
-            require(writer.poll() is None, "unexpected fixture exit")
+            with stream_policy(identity, port, source, tmp, root, clock()) as step:
+                files = [root / "status.json", root / "state.json"]
+                old = [p.read_bytes() for p in files]
+                writer = svc.fixture_writer
+                step(b"1", b"A")
+                probes.egress_ip = "203.0.113.11"
+                require(svc.fast_egress_due() and not svc._fast_finding and old == [f.read_bytes() for f in files],
+                        "missing independent quick veto")
+                check(identity, port, source, tmp, root, clock(), "deny")
+                probes.egress_ip = "203.0.113.10"
+                svc.tick()
+                require(svc.write_status()["egress_review"]["code"] == "observed", "missing quick recovery")
+                check(identity, port, source, tmp, root, clock(), "allow")
+                # No callback crossed the negative interval. The original stream
+                # must be denied even while a new one is accepted.
+                step(b"2", b"D")
+                for f, data in zip(files, old):
+                    f.write_bytes(data)
+                check(identity, port, source, tmp, root, clock(), "deny")
+                step(b"3", b"D")
+                require(writer.poll() is None, "unexpected fixture exit")
+            print("PASS signed Desktop source with synthetic outbound counts, old stream refused after recovery, "
+                  "new stream allowed until replay. No NE callbacks.", flush=True)
             print("PASS signed Desktop receiver, stale healthy files and their replay denied with same writer",
                   flush=True)
             probes.claude_ip = probes.egress_ip = "203.0.113.11"
@@ -164,7 +195,7 @@ def run(tmp):
     subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                     "-DNETGUARD_FILTER_TESTS", "-target", "x86_64-apple-macos13.0", "-o", str(tmp / "decision"),
                     "ci/ProbeDecision.swift", "WatchLease.swift", "extension/FlowPolicy.swift", "extension/Identity.swift",
-                    "-framework", "Security"], cwd=mac, check=True, timeout=90)
+                    "extension/StreamPolicy.swift", "-framework", "Security"], cwd=mac, check=True, timeout=90)
     verify_signature(BUNDLE, False)
     env = {k: os.environ[k] for k in ("USER", "HOME", "LOGNAME", "TMPDIR", "PATH", "LANG")}
     case = unittest.TestCase()

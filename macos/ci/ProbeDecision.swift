@@ -21,9 +21,40 @@ enum ProbeDecision {
         return withUnsafeBytes(of: audit) { Data($0) }
     }
 
+    // Hold one policy instance across a complete loss and revalidation.
+    // The peer is real. All offsets and lengths here are synthetic.
+    static func exerciseStream(pid: pid_t, audit: Data, store: FlowStore, now: Double) {
+        let policy = StreamPolicy()
+        let source = FlowOrigin(process: audit, app: nil)
+        let first = UUID(), second = UUID()
+        func read() -> FlowBinding? {
+            store.binding(now: now, uptime: 600, interfaceExists: { $0 == "utun5" })
+        }
+        func start(_ id: UUID, _ count: Int) -> Bool {
+            policy.open(id, origin: source, outbound: true, supported: true, denyOnly: false,
+                        read: read) == .inspect &&
+                policy.chunk(id, origin: source, offset: 0, length: count, read: read)
+        }
+        func requireStep(_ command: Int32, _ reply: Int32, _ check: () -> Bool) {
+            guard getchar() == command, token(pid: pid) == audit, ClaudeIdentity.lookup(audit) == true,
+                  check(), token(pid: pid) == audit, putchar(reply) == reply, fflush(stdout) == 0
+            else { exit(4) }
+        }
+        requireStep(49, 65) { start(first, 32) }
+        requireStep(50, 68) {
+            !policy.chunk(first, origin: source, offset: 32, length: 8, read: read) &&
+                start(second, 16) &&
+                !policy.chunk(first, origin: source, offset: 32, length: 8, read: read)
+        }
+        requireStep(51, 68) {
+            read() == nil && !policy.chunk(second, origin: source, offset: 16, length: 8, read: read)
+        }
+    }
+
     static func main() {
         let args = CommandLine.arguments
-        guard args.count == 4, let pid = Int32(args[1]), pid > 1,
+        let stream = args.count == 5 && args[4] == "--stream"
+        guard args.count == 4 || stream, let pid = Int32(args[1]), pid > 1,
               let now = Double(args[3]), let audit = token(pid: pid) else {
             print("missing-audit-token")
             exit(2)
@@ -33,6 +64,11 @@ enum ProbeDecision {
             exit(3)
         }
         let store = FlowStore(testRoot: args[2], owner: getuid())
+        if stream {
+            guard matched else { exit(3) }
+            exerciseStream(pid: pid, audit: audit, store: store, now: now)
+            return
+        }
         let denied = FlowClassifier().shouldDrop(outbound: true, process: audit, app: nil) {
             store.permits(now: now, uptime: 600, interfaceExists: { $0 == "utun5" })
         }

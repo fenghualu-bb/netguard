@@ -124,6 +124,19 @@ struct FlowSnapshot: Decodable {
     }
 }
 
+// Continuity is only a veto. A binding has no permission of its own and is
+// never reconstructed from a client, URL, data buffer or previous verdict.
+struct FlowBinding {
+    let watcher, enrollment, config, identity, tunnel, policy: String
+    let verified, checked, updated: Double
+
+    func follows(_ prior: FlowBinding) -> Bool {
+        watcher == prior.watcher && enrollment == prior.enrollment && config == prior.config &&
+            identity == prior.identity && tunnel == prior.tunnel && policy == prior.policy &&
+            verified >= prior.verified && checked >= prior.checked && updated >= prior.updated
+    }
+}
+
 struct FlowStore {
     private let root: String
     private let owner: uid_t
@@ -160,7 +173,9 @@ struct FlowStore {
         return stamps.count == 2 && status.matches(stamps.joined(separator: "/"), now: now)
     }
 
-    func permits() -> Bool {
+    func permits() -> Bool { binding() != nil }
+
+    func binding() -> FlowBinding? {
         func sample() -> (Double, Double) {
             (Date().timeIntervalSince1970, ProcessInfo.processInfo.systemUptime)
         }
@@ -170,18 +185,23 @@ struct FlowStore {
     #if NETGUARD_FILTER_TESTS
     func permits(now: Double, uptime: Double = 600, interfaceExists: (String) -> Bool,
                  finish: (() -> (Double, Double))? = nil) -> Bool {
+        binding(now: now, uptime: uptime, interfaceExists: interfaceExists, finish: finish) != nil
+    }
+
+    func binding(now: Double, uptime: Double = 600, interfaceExists: (String) -> Bool,
+                 finish: (() -> (Double, Double))? = nil) -> FlowBinding? {
         evaluate(start: (now, uptime), finish: finish ?? { (now, uptime) }, interfaceExists: interfaceExists)
     }
     #endif
 
     private func evaluate(start: (Double, Double), finish: () -> (Double, Double),
-                          interfaceExists: (String) -> Bool) -> Bool {
+                          interfaceExists: (String) -> Bool) -> FlowBinding? {
         let (now, uptime) = start
         let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
         let dir = open(root, flags | O_DIRECTORY)
-        guard dir >= 0 else { return false }
+        guard dir >= 0 else { return nil }
         defer { close(dir) }
-        guard let opened = trusted(dir, type: S_IFDIR) else { return false }
+        guard let opened = trusted(dir, type: S_IFDIR) else { return nil }
 
         var files: [(String, stat)] = []
         func decode<T: Decodable>(_ name: String) -> T? {
@@ -201,15 +221,15 @@ struct FlowStore {
         // Read state last: a newly committed lockdown vetoes an older green status.
         guard let status: FlowSnapshot.Status = decode("status.json"),
               matchesEnrollment(status, in: dir, now: now),
-              let snapshot: FlowSnapshot = decode("state.json") else { return false }
+              let snapshot: FlowSnapshot = decode("state.json") else { return nil }
         let fd = openat(dir, "config.json", flags)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
-        guard let cfg = trusted(fd, type: S_IFREG), cfg.st_size > 0 else { return false }
+        guard let cfg = trusted(fd, type: S_IFREG), cfg.st_size > 0 else { return nil }
         let ns = String(format: "%lld%09ld", Int64(cfg.st_mtimespec.tv_sec), cfg.st_mtimespec.tv_nsec)
         let stamp = "\(ns):\(cfg.st_size):\(cfg.st_ino)"
         guard snapshot.permits(status, config: stamp, now: now, uptime: uptime, interfaceExists: interfaceExists),
-              matchesEnrollment(status, in: dir, now: now) else { return false }
+              matchesEnrollment(status, in: dir, now: now) else { return nil }
         files.insert(("config.json", cfg), at: 0)
         for (name, old) in files {
             var live = stat()
@@ -217,18 +237,23 @@ struct FlowStore {
                   live.st_dev == old.st_dev, live.st_ino == old.st_ino,
                   live.st_size == old.st_size, live.st_nlink == 1,
                   live.st_ctimespec.tv_sec == old.st_ctimespec.tv_sec,
-                  live.st_ctimespec.tv_nsec == old.st_ctimespec.tv_nsec else { return false }
+                  live.st_ctimespec.tv_nsec == old.st_ctimespec.tv_nsec else { return nil }
         }
         // An open directory descriptor can still refer to an old installation
         // after a rename. File comparisons within that directory cannot see it.
+        let obs = status.observations
         var live = stat()
         guard lstat(root, &live) == 0, (live.st_mode & S_IFMT) == S_IFDIR,
               live.st_uid == owner, (live.st_mode & 0o022) == 0,
               live.st_dev == opened.st_dev, live.st_ino == opened.st_ino,
-              WatchLease.active(status.observations.watch_stamp, in: dir, owner: owner) else { return false }
+              let watcher = obs.watch_stamp, let marker = obs.enrollment_stamp,
+              WatchLease.active(watcher, in: dir, owner: owner) else { return nil }
         let (end, finalUptime) = finish()
         let elapsed = finalUptime - uptime
-        guard end >= now, elapsed >= 0, abs((end - now) - elapsed) < 0.25 else { return false }
-        return snapshot.current(status, now: end, uptime: finalUptime)
+        guard end >= now, elapsed >= 0, abs((end - now) - elapsed) < 0.25,
+              snapshot.current(status, now: end, uptime: finalUptime) else { return nil }
+        return FlowBinding(watcher: watcher, enrollment: marker, config: stamp, identity: obs.identity,
+                           tunnel: obs.tun_binding, policy: obs.policy_key, verified: obs.checked_at,
+                           checked: snapshot.guard.last_check, updated: status.updated_at)
     }
 }

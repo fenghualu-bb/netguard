@@ -27,7 +27,8 @@ sed "s/TEAM_PREFIX/$TEAM/g" Provider.plist >"$EXT/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" "$EXT/Contents/Info.plist" >&2
 flags=(-O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0")
 xcrun swiftc "${flags[@]}" -module-name NetGuardFilter -o "$EXT/Contents/MacOS/NetGuardFilter" \
-    Provider.swift FlowPolicy.swift ../WatchLease.swift Identity.swift -framework NetworkExtension -framework Security -lbsm
+    Provider.swift FlowPolicy.swift ../WatchLease.swift Identity.swift StreamPolicy.swift \
+    -framework NetworkExtension -framework Security -lbsm
 xcrun swiftc "${flags[@]}" -module-name FlowGuard -o "$APP/Contents/MacOS/FlowGuard" \
     Host.swift FlowPolicy.swift ../WatchLease.swift -framework SystemExtensions -framework AppKit -framework NetworkExtension
 

@@ -9,7 +9,7 @@
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSSystemExtensionUsageDescription</key>
-    <string>根据签名识别 Claude，阻止未通过出口核验的新连接。</string>
+    <string>根据签名识别 Claude，检查新连接和 TCP 后续发送的出口授权。</string>
     <key>NetworkExtension</key>
     <dict>
         <key>NEMachServiceName</key><string>TEAM_PREFIX.com.netguard.flowguard.filter</string>

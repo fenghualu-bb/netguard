@@ -181,6 +181,122 @@ enum FilterTests {
         check(!drop(subject, nil))
     }
 
+    static func streamChecks(root: String, time: Double) {
+        let start = checks
+        let store = FlowStore(testRoot: root, owner: getuid())
+        func fresh() -> FlowBinding? {
+            store.binding(now: time, interfaceExists: { $0 == "utun5" })
+        }
+        let green = fresh()!
+        let token = Data(repeating: 1, count: MemoryLayout<audit_token_t>.size)
+        let process = FlowOrigin(process: token, app: nil)
+        let other = FlowOrigin(process: Data(repeating: 2, count: token.count), app: nil)
+        var claim = ClaudeIdentity.Claim.target
+        var now = 600.0
+        let identities = FlowClassifier(resolve: { $0 == token ? claim : .other })
+        let model = StreamPolicy(identities: identities, clock: { now })
+        func admit(_ id: UUID, _ source: FlowOrigin = process, out: Bool = true, tcp: Bool = true,
+                   deny: Bool = false, read: () -> FlowBinding? = { green }) -> StreamPolicy.Decision {
+            model.open(id, origin: source, outbound: out, supported: tcp, denyOnly: deny, read: read)
+        }
+        func send(_ id: UUID, _ offset: Int, _ length: Int, _ source: FlowOrigin = process,
+                  read: () -> FlowBinding? = { green }) -> Bool {
+            model.chunk(id, origin: source, offset: offset, length: length, read: read)
+        }
+        func unused() -> FlowBinding? { preconditionFailure("unexpected grant read") }
+        check(UInt(bitPattern: FilterDataProvider.peek) == UInt.max)
+        for family in [AF_INET, AF_INET6] {
+            check(FilterDataProvider.supports(family: family, type: SOCK_STREAM, proto: IPPROTO_TCP))
+            check(!FilterDataProvider.supports(family: family, type: SOCK_STREAM, proto: 0))
+            check(!FilterDataProvider.supports(family: family, type: SOCK_DGRAM, proto: IPPROTO_UDP))
+        }
+        check(!FilterDataProvider.supports(family: AF_UNIX, type: SOCK_STREAM, proto: IPPROTO_TCP))
+        check(admit(UUID(), other, read: unused) == .bypass)
+        check(admit(UUID(), other, tcp: false, deny: true, read: unused) == .bypass)
+        check(admit(UUID(), out: false, read: unused) == .bypass)
+        check(admit(UUID(), tcp: false, read: unused) == .drop)
+        check(admit(UUID(), deny: true, read: unused) == .drop)
+        check(admit(UUID(), read: { nil }) == .drop)
+        let live = UUID()
+        check(admit(live, read: fresh) == .inspect)
+        for n in 0..<128 { check(send(live, n * 1024, 1024, read: fresh)) }
+        check(model.finish(live, origin: process, read: fresh))
+        check(!send(live, 128 * 1024, 1, read: unused))
+        check(!model.finish(live, origin: process, read: unused))
+
+        let fields = [green.watcher, green.enrollment, green.config, green.identity, green.tunnel, green.policy]
+        for index in fields.indices {
+            var f = fields
+            f[index] += "-replaced"
+            let changed = FlowBinding(watcher: f[0], enrollment: f[1], config: f[2], identity: f[3],
+                                      tunnel: f[4], policy: f[5], verified: green.verified,
+                                      checked: green.checked, updated: green.updated)
+            let id = UUID()
+            check(admit(id) == .inspect)
+            check(send(id, 0, 8))
+            check(!send(id, 8, 1, read: { changed }))
+            check(!send(id, 8, 1, read: unused))
+        }
+        func renewed(_ v: Double, _ c: Double, _ u: Double) -> FlowBinding {
+            FlowBinding(watcher: green.watcher, enrollment: green.enrollment, config: green.config,
+                        identity: green.identity, tunnel: green.tunnel, policy: green.policy,
+                        verified: time + v, checked: time + c, updated: time + u)
+        }
+        for old in [green, renewed(1, 4, 6), renewed(2, 3, 6), renewed(2, 4, 5)] {
+            let id = UUID()
+            check(admit(id) == .inspect)
+            check(send(id, 0, 1, read: { renewed(2, 4, 6) }))
+            check(!send(id, 1, 1, read: { old }))
+            check(!send(id, 1, 1, read: unused))
+        }
+        for (offset, length) in [(-1, 2), (0, 1), (4, 5), (9, 1), (8, 0), (8, -1), (8, Int.max)] {
+            let id = UUID()
+            check(admit(id) == .inspect && send(id, 0, 8))
+            check(!send(id, offset, length, read: unused))
+            check(!send(id, 8, 1, read: unused))
+        }
+        let id = UUID()
+        check(admit(id) == .inspect && !send(id, 0, 1, read: { nil }))
+        check(!send(id, 0, 1, read: unused))
+        check(admit(id) == .inspect && !model.finish(id, origin: process, read: { nil }))
+        check(admit(id) == .inspect && !send(id, 0, 1, other, read: unused))
+        check(admit(id) == .inspect && admit(id, read: unused) == .drop)
+        check(!send(id, 0, 1, read: unused))
+        for ref in [ClaudeIdentity.Claim.unknown, .other, .disputed] {
+            check(admit(id) == .inspect)
+            claim = ref
+            check(!send(id, 0, 1, read: unused))
+            claim = .target
+            check(!send(id, 0, 1, read: unused))
+        }
+        check(admit(id, read: { model.reset(); return green }) == .drop)
+        check(admit(id, read: { model.cancel(id); return green }) == .drop)
+        check(admit(id, read: { check(!send(id, 0, 1, read: unused)); return green }) == .drop)
+        check(admit(id) == .inspect)
+        check(!send(id, 0, 1, read: { model.cancel(id); return green }))
+        check(admit(id) == .inspect)
+        check(!send(id, 0, 1, read: { check(!send(id, 0, 1, read: unused)); return green }))
+        check(admit(id) == .inspect)
+        now -= 1
+        check(!send(id, 0, 1))
+        now = .nan
+        check(admit(id) == .drop)
+        now = 600
+        let full = (0..<512).map { _ in UUID() }
+        check(full.allSatisfy { admit($0) == .inspect })
+        check(admit(id) == .drop)
+        check(admit(id, other, read: unused) == .bypass)
+        now += 299
+        check(send(full[0], 0, 1) && admit(id) == .drop)
+        now += 1
+        check(admit(id) == .inspect)
+        check(send(full[0], 1, 1))
+        check(!send(full[1], 0, 1, read: unused))
+        model.reset()
+        check(!send(id, 0, 1, read: unused))
+        print("FlowGuard: \(checks - start) outbound checks included (synthetic callbacks, no live filter)")
+    }
+
     static func main() throws {
         let args = CommandLine.arguments
         let root = args[1]
@@ -196,6 +312,7 @@ enum FilterTests {
             try enrolled(root: root, time: time, witness: args[4] == "witness")
             return
         }
+        streamChecks(root: root, time: time)
         let app = URL(fileURLWithPath: args[3])
         let nested = app.appendingPathComponent("Contents/Library/SystemExtensions/" +
                                                 FilterControl.providerID + ".systemextension")

@@ -54,10 +54,10 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.title = "NetGuard · 应用级保护（测试版）"
         window.isReleasedWhenClosed = false
-        let title = NSTextField(labelWithString: "Claude 新连接保护")
+        let title = NSTextField(labelWithString: "Claude 出站保护")
         title.font = .systemFont(ofSize: 23, weight: .semibold)
         let details = NSTextField(wrappingLabelWithString:
-            "仅针对签名匹配的桌面版、Helper 和原生 Claude Code。出口未核验时阻止新连接。其他应用和已建立的连接仍由原有防护处理。")
+            "仅针对签名匹配的桌面版、Helper 和原生 Claude Code。请求逐段复核 TCP 发送，拒绝其他协议。系统实际拦截仍待验收。")
         details.textColor = .secondaryLabelColor
         status.font = .systemFont(ofSize: 14, weight: .medium)
         buttons = [NSButton(title: "检查状态", target: self, action: #selector(check)),
@@ -132,7 +132,7 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
 
     @objc private func activate() {
         guard store.permits() else { finish("请等待新版 NetGuard 完成出口核验，未请求启用。"); return }
-        guard confirm("申请启用 Claude 新连接保护？", detail: "系统将请求批准扩展和网络过滤。仅在隔离测试机上使用。") else { return }
+        guard confirm("申请启用 Claude 出站保护？", detail: "系统将请求批准扩展和网络过滤。仅在隔离测试机上使用。") else { return }
         denyOnly = false
         withOwnedFilter { manager in
             guard !manager.isEnabled else { self.check(); return }
@@ -202,7 +202,7 @@ final class FilterHost: NSObject, NSApplicationDelegate, OSSystemExtensionReques
             }
             if manager.isEnabled { self.check(); return }
             manager.providerConfiguration = FilterControl.makeConfig(denyOnly: self.denyOnly)
-            manager.localizedDescription = "NetGuard · Claude 新连接保护"
+            manager.localizedDescription = "NetGuard · Claude 出站保护"
             manager.grade = .firewall
             manager.isEnabled = true
             manager.saveToPreferences { error in

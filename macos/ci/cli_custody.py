@@ -10,7 +10,6 @@ import signal
 import subprocess
 import sys
 import time
-from unittest import mock
 
 GUEST = dict(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS",
              GITHUB_EVENT_NAME="push", GITHUB_REPOSITORY="fenghualu-bb/netguard",
@@ -55,19 +54,70 @@ def hosted():
             and all(os.environ.get(k) == v for k, v in GUEST.items()))
 
 
+class Events:
+    """Read one bounded fixture event. Never log bytes from the child."""
+    def __init__(self, pipe, mode):
+        self.fd = pipe.fileno()
+        self.mode = mode
+        self.pending = bytearray()
+        self.stage = "python"
+
+    def read(self, deadline):
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("custody timeout: " + self.mode + " " + self.stage)
+            end = self.pending.find(b"\n")
+            if end >= 0:
+                if not 0 < end < 32:
+                    raise AssertionError("invalid custody frame")
+                answer = bytes(self.pending[:end])
+                del self.pending[:end + 1]
+                return answer
+            if len(self.pending) >= 32:
+                raise AssertionError("oversize custody frame")
+            if not select.select([self.fd], [], [], remaining)[0]:
+                raise AssertionError("custody timeout: " + self.mode + " " + self.stage)
+            chunk = os.read(self.fd, 128)
+            if not chunk:
+                if self.pending:
+                    raise AssertionError("truncated custody frame")
+                return b""
+            self.pending.extend(chunk)
+
+    def startup(self):
+        # All milestones share the original seven seconds. A progress
+        # message can never reset or extend the deadline.
+        deadline = time.monotonic() + 7
+        for phase in ("imports", "reserve", "preflight", "release"):
+            if self.mode == "setup" and phase == "release":
+                break
+            if self.read(deadline) != phase.encode("ascii"):
+                raise AssertionError("custody startup: " + self.mode + " " + self.stage)
+            self.stage = phase
+        line = self.read(deadline)
+        self.stage = "running"
+        return line.split()
+
+
 def supervise(mode):
+    print("imports", flush=True)
+    from unittest import mock
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from netguard import launcher, port_keeper, tunnel
     from netguard.launch_gate import Refused
+    print("reserve", flush=True)
     gate = mock.Mock()
     relay, custody = tunnel.Relay(gate), port_keeper.Custody()
 
     def preflight(_gate, *, arm):
+        print("preflight", flush=True)
         arm(time.time() + tunnel.LIVE_TTL)
         if mode == "setup":
             print("armed", relay.port, flush=True)
             time.sleep(12)
             raise Refused("fixture timed out")
+        print("release", flush=True)
 
     def verify():
         if mode == "holder" and select.select([0], [], [], 0)[0]:
@@ -77,7 +127,7 @@ def supervise(mode):
                 custody.keeper.wait(timeout=3)
 
     gate.verify.side_effect = verify
-    args = ["-IB", "-c", TARGET, str(os.getpid()), mode]
+    args = ["-ISB", "-c", TARGET, str(os.getpid()), mode]
     with mock.patch.object(tunnel, "Relay", return_value=relay), \
             mock.patch.object(port_keeper, "Custody", return_value=custody):
         try:
@@ -94,19 +144,20 @@ def verify_custody(case, tmp, address_held):
     env = dict(GUEST, GITHUB_RUN_ID=os.environ["GITHUB_RUN_ID"], HOME=str(tmp),
                TMPDIR=str(tmp), PATH="/usr/bin:/bin", LANG="en_US.UTF-8")
     for mode in ("normal", "setup", "killed", "holder"):
-        cmd = [sys.executable, "-IB", str(Path(__file__).resolve()), mode]
+        cmd = [sys.executable, "-ISB", str(Path(__file__).resolve()), mode]
         proc = subprocess.Popen(cmd, cwd=tmp, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, bufsize=0, start_new_session=True)
 
+        events = Events(proc.stdout, mode)
+
         def read():
-            case.assertTrue(select.select([proc.stdout], [], [], 7)[0], mode)
-            return proc.stdout.readline(32).strip()
+            return events.read(time.monotonic() + 7)
 
         def held():
             return [address_held(port, addr) for addr in ("127.0.0.1", "::1")]
 
         try:
-            line = read().split()
+            line = events.startup()
             case.assertTrue(len(line) == 2 and line[0] == (b"armed" if mode == "setup" else b"exec")
                             and line[1].isdigit(), mode)
             port = int(line[1])
