@@ -23,7 +23,8 @@ def must_deny(call, reason):
 
 def exercise(server, tls):
     now = [100]
-    group = ClientGroup("127.0.0.1", clock=lambda: now[0])
+    offset = [0]
+    group = ClientGroup("127.0.0.1", clock=lambda: now[0], wall=lambda: now[0] + offset[0])
     with Receiver(server, "127.0.0.1") as a, Receiver(server, "::1") as b:
         sites = [a, a, a]
         writers = [ClientScope(group, tls, lambda i=i: socket.create_connection(sites[i].address, timeout=2))
@@ -75,7 +76,9 @@ def exercise(server, tls):
             task.join(3)
         require(responded.wait(1), "server lost the accepted operation")
         first.recover()
-        local_only(lambda: send(third, secrets.token_hex(16), b"{}"), "paused")
+        withheld = secrets.token_hex(16)
+        local_only(lambda: send(third, withheld, b"{}"), "paused")
+        local_only(lambda: send(first, withheld, b"{}"), "duplicate")
         local_only(lambda: send(first, original, b"{}"), "duplicate")
         sites[1] = a
         second.recover()
@@ -90,6 +93,14 @@ def exercise(server, tls):
         local_only(lambda: send(third, secrets.token_hex(16), b"{}"), "clock")
         now[0] += 1
         local_only(lambda: send(third, secrets.token_hex(16), b"{}"), "paused")
+        for shift in (90, -30, None, float("nan")):
+            first.recover()
+            second.recover()
+            offset[0] = shift
+            local_only(lambda: send(first, secrets.token_hex(16), b"{}"), "clock")
+            offset[0] = 0
+            local_only(lambda: send(second, secrets.token_hex(16), b"{}"), "paused")
+        print("PASS simulated sleep, clock rollback, missing and invalid time revoked sibling leases", flush=True)
         group.revoke(hold=True)
         for writer in writers:
             local_only(writer.recover, "paused")

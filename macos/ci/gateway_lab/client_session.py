@@ -18,22 +18,32 @@ def continuous_clock():
 
 class ClientGroup:
     """Share denials across local writers, never an approval or a payload."""
-    def __init__(self, address, *, clock=continuous_clock):
+    def __init__(self, address, *, clock=continuous_clock, wall=time.time):
         self._target = str(ipaddress.IPv4Address(address))
-        self._clock = clock
+        self._clock, self._wall = clock, wall
         self._lock = threading.RLock()
         self._epoch = 0
         self._hold = False
-        self._last = 0
+        self._last = None
         self._active = set()
         self._spent = set()
 
     def _now(self):
-        now = self._clock()
-        if type(now) not in (int, float) or not math.isfinite(now) or now < self._last:
+        # Some monotonic clocks pause during sleep. Neither a clock jump
+        # nor an unavailable source may preserve any writer's previous lease.
+        try:
+            now, wall = self._clock(), self._wall()
+            valid = all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in (now, wall))
+            if valid and self._last is not None:
+                mono_delta, wall_delta = now - self._last[0], wall - self._last[1]
+                valid = min(mono_delta, wall_delta) >= 0 and abs(mono_delta - wall_delta) < 1.0
+        except Exception:
+            valid = False
+        if not valid:
+            self._last = None
             self.revoke()
             raise Denied("clock")
-        self._last = now
+        self._last = (now, wall)
         return now
 
     def revoke(self, *, hold=False, expected=None):
@@ -93,14 +103,7 @@ class ClientScope:
 
         try:
             with g._lock:
-                if g._hold or (not checking and self._ready_epoch != g._epoch):
-                    raise Denied("paused")
-                epoch = g._epoch
-                start = g._now()
-                if checking:
-                    self._ready_epoch = None
-                    deadline = start + 4
-                else:
+                if not checking:
                     # One local operation ID throughout cancellation, channel
                     # failure and recovery. Never recycle IDs or retain bodies.
                     if type(transaction) is not str or not re.fullmatch("[0-9a-f]{32}", transaction):
@@ -111,6 +114,14 @@ class ClientScope:
                         g.revoke(hold=True)
                         raise Denied("capacity")
                     g._spent.add(transaction)
+                if g._hold or (not checking and self._ready_epoch != g._epoch):
+                    raise Denied("paused")
+                epoch = g._epoch
+                start = g._now()
+                if checking:
+                    self._ready_epoch = None
+                    deadline = start + 4
+                else:
                     deadline = self._ready_until
                     if start >= deadline:
                         g.revoke(expected=epoch)
