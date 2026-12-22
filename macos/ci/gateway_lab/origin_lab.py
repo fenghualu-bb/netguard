@@ -299,8 +299,10 @@ def exercise_channel(client, gw, sink):
     try:
         with tempfile.TemporaryDirectory(dir="/run") as folder:
             server, client_ctx = fixture_tls(Path(folder))
-            with fence(client), Relay(gw) as relay, helper(sink, receiver, server) as observer, \
-                    helper(client, client_worker, client_ctx) as sender:
-                cases(sender, observer, relay, client, sink)
+            with fence(client), Relay(gw) as relay, helper(sink, receiver, server) as observer:
+                with helper(client, client_worker, client_ctx) as sender:
+                    cases(sender, observer, relay, client, sink)
+                from broker_lab import exercise
+                exercise(client, sink, observer, relay, client_ctx)
     finally:
         gw.cmd("ip route del " + route)
