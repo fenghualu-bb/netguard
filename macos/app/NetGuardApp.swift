@@ -453,7 +453,7 @@ struct EgressReview: Decodable {
     var tone: Tone { code == .mismatch ? .bad : .warn }
 
     private enum CodingKeys: String, CodingKey {
-        case code, headline, detail, nextStep = "next_step", validUntil = "valid_until", canActivate = "can_activate"
+        case code, headline, detail, matched, nextStep = "next_step", validUntil = "valid_until", canActivate = "can_activate"
     }
 
     // A damaged or unfamiliar report must not hide existing isolation or local recovery controls.
@@ -461,6 +461,7 @@ struct EgressReview: Decodable {
         guard let fields = try? decoder.container(keyedBy: CodingKeys.self),
               (try? fields.decode(Bool.self, forKey: .canActivate)) == false,
               let code = try? fields.decode(Code.self, forKey: .code),
+              !fields.contains(.matched) || (try? fields.decode(Bool.self, forKey: .matched)) == (code == .observed),
               let headline = try? fields.decode(String.self, forKey: .headline), !headline.isEmpty,
               let detail = try? fields.decode(String.self, forKey: .detail), !detail.isEmpty,
               let next = try? fields.decode(String.self, forKey: .nextStep), !next.isEmpty else {
@@ -553,20 +554,29 @@ struct NGStatus: Decodable {
     var strict: NGStrict?
     private var egressReview: EgressReview?
 
-    func review(at now: Double) -> EgressReview {
+    private func currentReport(at now: Double) -> EgressReview {
         guard let review = egressReview else { return .missing }
-        guard let stamp = updatedAt, stamp > 0, stamp <= now, now - stamp < 30 else { return .expired }
-        if let deadline = review.validUntil, deadline > 0, now >= deadline { return .expired }
+        guard let stamp = updatedAt, stamp > 0, stamp <= now, now - stamp < 30,
+              let deadline = review.validUntil, deadline > now, deadline <= now + 30
+        else { return .expired }
         guard review.code == .observed else { return review }
-        guard let deadline = review.validUntil, deadline.isFinite, deadline > now,
-              ready(at: now), freshObservation(at: now), direct == false,
+        var ipv4 = in_addr()
+        guard baseReady(at: now), freshObservation(at: now), direct == false,
               let o = observations, o.egress_checked == true,
-              let ordinary = o.egress, !ordinary.isEmpty, ordinary == o.claude_egress,
-              whitelist?.contains(ordinary) == true
+              o.egress_why?.isEmpty != false, o.claude_egress_why?.isEmpty != false,
+              let ordinary = o.egress, ordinary == o.claude_egress,
+              whitelist?.contains(ordinary) == true, inet_pton(AF_INET, ordinary, &ipv4) == 1
         else { return .expired }
         return review
     }
 
+    func review(at now: Double) -> EgressReview {
+        let report = currentReport(at: now)
+        if report.code == .observed && strictConfigured && strictState(at: now) != .active { return .expired }
+        return report
+    }
+
+    var hasObservedReview: Bool { egressReview?.code == .observed }
     var strictConfigured: Bool { strict != nil && strict?.mode != "off" }
 
     func strictState(at now: Double) -> StrictState {
@@ -580,9 +590,12 @@ struct NGStatus: Decodable {
             let left = remaining - Int(now - stamp)
             return left > 0 ? .paused(left) : .unknown
         case "active":
+            // New daemons disable activation even for a surviving, verified legacy session.
+            // Only accept that combination with a fresh, independently checked report.
+            let live = policy.available == true || (policy.available == false && currentReport(at: now).code == .observed)
             guard baseReady(at: now), direct == false, dnsBlock == true, observations?.flclash?.mode == "global",
                   observations?.egress_checked == true, observations?.egress == observations?.claude_egress,
-                  policy.available == true, policy.target?.isEmpty == false,
+                  live, policy.target?.isEmpty == false,
                   let proof = policy.verified_at, let ttl = policy.ttl, ttl > 0, ttl <= 30,
                   proof == guardInfo?.last_verified, now - proof < ttl else { return .unknown }
             return .active
@@ -928,16 +941,12 @@ final class Model: ObservableObject {
         guard monitor else { return }
         lastCleanupSeen = UserDefaults.standard.double(forKey: "lastCleanupSeen")
         reload()
-        // Refresh the legacy countdown once a second. Local expiry also applies
-        // between daemon polls while the menu is tracking.
+        // Recheck time-sensitive reports and the legacy countdown while the menu is tracking.
         var ticks = 0
         let poll = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             ticks = (ticks + 1) % 3
-            if ticks == 0 || self?.strictConfigured == true {
+            if ticks == 0 || self?.strictConfigured == true || self?.status?.hasObservedReview == true {
                 self?.reload()
-            } else {
-                self?.objectWillChange.send()
-                self?.didReload()
             }
         }
         RunLoop.main.add(poll, forMode: .common)

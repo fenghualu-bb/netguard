@@ -37,7 +37,7 @@ def _list(values):
     return "{ " + ", ".join(values) + " }"
 
 
-def _strict_tail(cfg, strict, gid):
+def _strict_tail(cfg, strict, gid, *, tunnel=True):
     """Replace *all* normal permits. Single IPv4 tunnel and upstream only.
 
     No physical LAN, UDP or DNS exceptions. IPv6 stays blocked outside lo0.
@@ -77,9 +77,8 @@ def _strict_tail(cfg, strict, gid):
             or any(not ip.is_global or ip.is_multicast or ip.is_reserved
                    or any(ip in net for net in excluded) for ip in peers)):
         raise PFError("高级防护入口地址不符合要求")
-    return [
-        'block return out all label "ng_block_all"',
-        'pass out on %s inet from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v4"]),
+    permits = ['pass out on %s inet from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v4"])] if tunnel else []
+    return ['block return out all label "ng_block_all"'] + permits + [
         'pass out on %s inet proto tcp from %s to %s port = %d user 0 group %d flags any no state label "ng_strict_peer"'
         % (interface, src, _list([str(ip) for ip in sorted(peers)]), port, gid),
         "",
@@ -549,3 +548,42 @@ class PF:
         out["complete"] = bool(not out["read_error"] and out["pf_enabled"] and out["main_anchor_ref"]
                                and out["rules_match"] and out.get("table_match", True))
         return out
+
+def candidate_rules(cfg, admission, now_ns, *, interface, transport=None, helper_gid=None, lease=None):
+    """Render only. No daemon or CLI path applies these experimental rules.
+
+    The verification process must own a dedicated identity and have no client
+    listener. A general purpose shared SOCKS daemon is NOT a verification agent.
+    Only insert the negotiated DHCP server when its lease is bound to this path.
+    """
+    from .admission import Stage
+    stage = admission.stage(now_ns)
+    if stage is Stage.UNKNOWN:
+        return render(cfg, 0, 1, strict={"mode": "blocked"})
+    if not isinstance(interface, str) or not re.fullmatch(r"en[0-9]{1,6}", interface):
+        raise PFError("Invalid link interface")
+    lines = ['pass out quick on lo0 all no state label "ng_loopback"']
+    if stage is Stage.CONNECT:
+        lines.append('block return out all label "ng_block_all"')
+    else:
+        if (type(helper_gid) is not int or not isinstance(transport, dict)
+                or transport.get("mode") != "active" or transport.get("interface") != interface
+                or transport.get("path") != admission.path):
+            raise PFError("No transport bound to this path")
+        lines.extend(_strict_tail(cfg, transport, helper_gid, tunnel=stage is Stage.OPEN))
+    # Keep only DHCP client traffic on the one physical link. No generic DNS,
+    # public IPv6, private subnet, forwarding, or arbitrary UDP exceptions.
+    lines.append('pass out on %s inet proto udp from { 0.0.0.0, (%s) } port = 68 '
+                 'to 255.255.255.255 port = 67 no state label "ng_link_dhcp"' % (interface, interface))
+    if lease is not None:
+        try:
+            server = ipaddress.IPv4Address(lease["server"])
+            if (lease["path"] != admission.path or str(server) != lease["server"]
+                    or server.is_unspecified or server.is_loopback or server.is_multicast or server.is_reserved
+                    or type(lease["deadline_ns"]) is not int or now_ns >= lease["deadline_ns"]):
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            raise PFError("Invalid DHCP lease")
+        lines.append('pass out on %s inet proto udp from (%s) port = 68 to %s port = 67 '
+                     'no state label "ng_link_renew"' % (interface, interface, server))
+    return "\n".join(lines) + "\n"

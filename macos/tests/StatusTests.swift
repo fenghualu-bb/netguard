@@ -192,19 +192,30 @@ struct StatusTests {
         precondition(model.status?.review(at: now + 14).code == .observed)
         precondition(model.status?.review(at: now + 15).code == .unavailable)
         precondition(model.status?.review(at: now - 1).code == .unavailable)
+        let legacy = preview.merging(["strict": strict(["available": false, "ttl": 7]), "dns_block": true,
+                                      "verification_ttl": 7, "egress_review": observed.merging(["matched": true, "valid_until": now + 7]) { _, v in v }]) { _, v in v }
+        try expect(.ok, legacy)
+        precondition(model.strictState == .active && model.status?.strictActions == [.pause, .off])
+        precondition(model.egressReview.code == .observed && model.status?.review(at: now + 7).code == .unavailable)
+        try expect(.stale, legacy.merging(["dns_block": false]) { _, v in v })
+        precondition(model.egressReview.code == .unavailable && model.status?.strictActions == [.pause, .off])
         model.status = nil
         precondition(model.egressReview.code == .unavailable && model.indicator == .stale)
         for field in observed.keys {
             try expect(.ok, preview.merging(["egress_review": observed.filter { $0.key != field }]) { _, v in v })
             precondition(model.egressReview.code == .unavailable && model.status?.strictActions == [])
         }
-        for edit in [["valid_until": now], ["valid_until": "future"], ["can_activate": true],
-                     ["code": "future"]] as [[String: Any]] {
+        for edit in [["valid_until": now], ["valid_until": now + 600], ["valid_until": "future"],
+                     ["can_activate": true], ["matched": false], ["code": "future"]] as [[String: Any]] {
             let report = observed.merging(edit) { _, v in v }
             try expect(.ok, preview.merging(["egress_review": report]) { _, v in v })
             precondition(model.egressReview.code == .unavailable && model.status?.strictActions == [])
         }
+        let v6Pair = pair.merging(["egress": "2001:db8::1", "claude_egress": "2001:db8::1",
+                                   "ordinary_whitelist_entry": "2001:db8::1", "claude_whitelist_entry": "2001:db8::1"]) { _, v in v }
         for edit in [["observations": mismatch], ["observations": proxy],
+                     ["observations": pair.merging(["egress_why": "超时"]) { _, v in v }],
+                     ["observations": v6Pair, "whitelist": ["2001:db8::1"]],
                      ["whitelist": ["203.0.113.0/24"]]] as [[String: Any]] {
             try expect(.ok, preview.merging(edit) { _, v in v })
             precondition(model.egressReview.code == .unavailable)

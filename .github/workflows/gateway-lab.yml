@@ -1,0 +1,33 @@
+name: Isolated fixed egress lab
+on:
+  push:
+    branches: [codex/single-egress-independent-20261222]
+    paths:
+      - "macos/ci/gateway_lab/**"
+      - ".github/workflows/gateway-lab.yml"
+permissions:
+  contents: read
+jobs:
+  gateway:
+    if: >-
+      github.repository == 'fenghualu-bb/netguard' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/single-egress-independent-20261222'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Run forwarding tests in an empty network and PID namespace
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_REPOSITORY" = fenghualu-bb/netguard
+          test "$GITHUB_REF" = refs/heads/codex/single-egress-independent-20261222
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_RUN_ID,RUNNER_ENVIRONMENT,RUNNER_OS \
+            /usr/bin/unshare --net --mount --pid --fork --kill-child --mount-proc \
+            /usr/bin/python3 -IB macos/ci/gateway_lab/lab.py

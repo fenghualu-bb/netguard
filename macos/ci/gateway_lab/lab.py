@@ -1,0 +1,343 @@
+"""Hosted Linux VM only. Every link terminates inside this temporary namespace tree."""
+import ipaddress
+import json
+import os
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+
+CLIENT, LAN = "192.0.2.2", "192.0.2.1"
+A, B, SINK = "198.51.100.1", "198.51.100.2", "198.51.100.6"
+ALT, BACK = "198.51.100.9", "198.51.100.10"
+SITE, SECOND, SITES = "203.0.113.1", "203.0.113.2", "203.0.113.0/24"
+CLIENT6, LAN6 = "2001:db8:1::2", "2001:db8:1::1"
+WAN6, SITE6 = "2001:db8:2::1", "2001:db8:2::2"
+PORT = 24443
+TCP, UDP = socket.SOCK_STREAM, socket.SOCK_DGRAM
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def check_environment():
+    expected = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="push",
+                    GITHUB_REPOSITORY="fenghualu-bb/netguard",
+                    GITHUB_REF="refs/heads/codex/single-egress-independent-20261222",
+                    RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Linux")
+    require(all(os.environ.get(k) == v for k, v in expected.items())
+            and os.environ.get("GITHUB_RUN_ID", "").isdigit()
+            and sys.platform == "linux" and os.geteuid() == 0
+            and not sys.flags.optimize, "requires the dedicated GitHub-hosted job")
+    require(socket.if_nameindex() == [(1, "lo")], "refusing a non-empty network namespace")
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        reply = self.client_address[0].encode() + b"\n"
+        if isinstance(self.request, tuple):
+            data, sock = self.request
+            sock.sendto(reply, self.client_address)
+        else:
+            with self.request.makefile("rb") as incoming:
+                for _ in incoming:
+                    self.request.sendall(reply)
+
+
+def serve():
+    # Bind each literal address: a wildcard UDP socket would reply from the
+    # router-facing address, which a connected client must reject.
+    for family, host in [(socket.AF_INET, SITE), (socket.AF_INET, SECOND), (socket.AF_INET6, SITE6)]:
+        for cls in (socketserver.ThreadingTCPServer, socketserver.ThreadingUDPServer):
+            class Server(cls):
+                address_family = family
+
+            server = Server((host, PORT), Echo, bind_and_activate=False)
+            if family == socket.AF_INET6:
+                server.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            server.socket.bind((host, PORT))
+            server.server_activate()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def capture(raw, packets):
+    # Independently observe the receiver's wire, including SYN and UDP packets
+    # that have no return path. Ignore TCP housekeeping from completed tests.
+    while True:
+        frame = raw.recv(65535)
+        kind = frame[12:14]
+        if kind == b"\x08\x00":
+            src, dst = frame[26:30], frame[30:34]
+            proto, offset = frame[23], 14 + (frame[14] & 15) * 4
+            end = 14 + int.from_bytes(frame[16:18], "big")
+        elif kind == b"\x86\xdd":
+            src, dst = frame[22:38], frame[38:54]
+            proto, offset = frame[20], 54
+            end = 54 + int.from_bytes(frame[18:20], "big")
+        else:
+            continue
+        if str(ipaddress.ip_address(dst)) not in (SITE, SECOND, SITE6):
+            continue
+        if proto == 6 and not (frame[offset + 13] & 2):
+            if offset + (frame[offset + 12] >> 4) * 4 >= end:
+                continue
+        if proto in (6, 17):
+            packets.append(str(ipaddress.ip_address(src)))
+
+
+def probe(kind, dst, bind, sessions, keep):
+    # Reuse the actual socket on demand. Never silently reconnect a broken flow.
+    key = (kind, dst)
+    sock = sessions.get(key) if keep else None
+    new = sock is None
+    if new:
+        family = socket.AF_INET6 if ":" in dst else socket.AF_INET
+        sock = socket.socket(family, kind)
+        sock.settimeout(.55)
+        if bind:
+            sock.bind((bind, 0))
+    try:
+        if new:
+            sock.connect((dst, PORT))
+        sock.sendall(b"probe\n")
+        if kind == UDP:
+            data = sock.recv(128)
+        else:
+            with sock.makefile("rb") as reader:
+                data = reader.readline(128)
+        if keep and new:
+            sessions[key] = sock
+        return data.decode().strip()
+    except OSError:
+        return ""
+    finally:
+        if not keep:
+            sock.close()
+
+
+def worker():
+    require(os.getppid() == 1 and os.stat("/proc/1/ns/net").st_ino != os.stat("/proc/self/ns/net").st_ino,
+            "worker must be inside a separate network namespace")
+    sessions, packets = {}, []
+    print("ready", flush=True)
+    for line in sys.stdin:
+        op, *args = json.loads(line)
+        if op == "serve":
+            raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+            monitor = threading.Thread(target=capture, args=(raw, packets), daemon=True)
+            monitor.start()
+            serve()
+            result = True
+        elif op == "packets":
+            require(monitor.is_alive(), "wire monitor stopped")
+            result = packets[:]
+        elif op == "probe":
+            kind, dst, bind, keep = args
+            require(dst in (SITE, SECOND, SITE6) and bind in (None, A), "invalid test endpoint")
+            result = probe(kind, dst, bind, sessions, keep)
+        elif op == "reset":
+            for s in sessions.values():
+                if s.type == TCP:
+                    # Do not replay a test payload after the later re-arm.
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                s.close()
+            sessions.clear()
+            result = True
+        else:
+            raise RuntimeError("unknown command")
+        print(json.dumps(result), flush=True)
+
+
+def run(argv):
+    return subprocess.run(argv, check=True, stdout=subprocess.PIPE,
+                          text=True, timeout=5).stdout
+
+
+class Node:
+    def __init__(self):
+        self.child = subprocess.Popen(["unshare", "--net", sys.executable, "-IB", __file__, "worker"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.pid = str(self.child.pid)
+        require(self.child.stdout.readline().strip() == "ready", "worker failed")
+        self.cmd("ip link set lo up")
+
+    def cmd(self, command):
+        return run(["nsenter", "--net=/proc/" + self.pid + "/ns/net", "--"] + command.split())
+
+    def call(self, *args):
+        self.child.stdin.write(json.dumps(args) + "\n")
+        self.child.stdin.flush()
+        return json.loads(self.child.stdout.readline())
+
+
+def link(left, first, right, second):
+    run(["ip", "link", "add", first, "type", "veth", "peer", "name", second])
+    for host, dev in ((left, first), (right, second)):
+        run(["ip", "link", "set", dev, "netns", host.pid])
+        host.cmd("ip link set " + dev + " up")
+
+
+def topology(client, gateway, sink):
+    link(client, "mac0", gateway, "lan0")
+    link(gateway, "wan0", sink, "site0")
+    link(gateway, "wan1", sink, "site1")
+    for node, dev, ip in ((client, "mac0", CLIENT + "/30"), (gateway, "lan0", LAN + "/30"),
+                          (gateway, "wan0", B + "/29"), (gateway, "wan0", A + "/32"),
+                          (sink, "site0", SINK + "/29"), (gateway, "wan1", ALT + "/30"),
+                          (sink, "site1", BACK + "/30"), (sink, "lo", SITE + "/32"),
+                          (sink, "lo", SECOND + "/32")):
+        node.cmd(f"ip addr add {ip} dev {dev}")
+    for node, dev, addr in ((client, "mac0", CLIENT6), (gateway, "lan0", LAN6),
+                            (gateway, "wan0", WAN6), (sink, "site0", SITE6)):
+        node.cmd(f"ip -6 addr add {addr}/64 dev {dev} nodad")
+    client.cmd(f"ip route add {SITES} via {LAN}")
+    client.cmd(f"ip -6 route add {SITE6}/128 via {LAN6}")
+    sink.cmd(f"ip -6 route add {CLIENT6}/128 via {WAN6}")
+    # A working alternate route is deliberately present in the main table.
+    gateway.cmd(f"ip route add {SITES} via {BACK} dev wan1")
+    gateway.cmd("sysctl -qw net.ipv4.ip_forward=1")
+    gateway.cmd("sysctl -qw net.ipv6.conf.all.forwarding=1")
+    # Replies arrive on wan0 even though the main table prefers wan1.
+    for dev in ("all", "wan0"):
+        gateway.cmd(f"sysctl -qw net.ipv4.conf.{dev}.rp_filter=0")
+    sink.call("serve")
+
+
+class Gateway:
+    """Policy prototype for the dedicated lab router. No host commands."""
+
+    def __init__(self, node):
+        self.node = node
+        self.run = cmd = node.cmd
+        cmd("iptables -P FORWARD DROP")
+        cmd("ip6tables -P FORWARD DROP")
+        # The terminal rule prevents fallback to the main table after A disappears.
+        cmd("ip rule add pref 100 iif lan0 lookup 100")
+        cmd("ip rule add pref 101 iif lan0 prohibit")
+        cmd(f"ip rule add pref 102 from {A}/32 lookup 100")
+        cmd(f"ip rule add pref 103 from {A}/32 prohibit")
+        cmd(f"iptables -t nat -A POSTROUTING -o wan0 -s {CLIENT} -d {SITES} -j SNAT --to-source {A}")
+        # Validate the source on the wire *after* conntrack and all SNAT rules.
+        # Only lab ARP and A may reach the selected uplink. IPv6 is denied too.
+        cmd("tc qdisc add dev wan0 clsact")
+        cmd("tc filter add dev wan0 egress pref 5 protocol arp matchall action pass")
+        cmd(f"tc filter add dev wan0 egress pref 10 protocol ip flower skip_hw src_ip {A}/32 action pass")
+        cmd("tc filter add dev wan0 egress pref 100 protocol all matchall action drop")
+        cmd("iptables -N LAB_FORWARD")
+        for proto in ("tcp", "udp"):
+            cmd(f"iptables -A LAB_FORWARD -i lan0 -o wan0 -s {CLIENT} -d {SITES} -p {proto} "
+                f"--dport {PORT} -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT")
+            cmd(f"iptables -A LAB_FORWARD -i wan0 -o lan0 -s {SITES} -d {CLIENT} -p {proto} "
+                f"--sport {PORT} -m conntrack --ctstate ESTABLISHED -j ACCEPT")
+
+    def verify_and_open(self):
+        # A route with an explicit preferred source is invalidated by Linux
+        # when that source disappears. Re-adding the address alone cannot arm it.
+        cmd = self.run
+        addrs = json.loads(cmd("ip -j -4 address show dev wan0"))
+        require(any(i["local"] == A for dev in addrs for i in dev["addr_info"]), "A missing on wan0")
+        cmd(f"ip route replace table 100 {SITES} via {SINK} dev wan0 onlink src {A}")
+        for dst in (SITE, SECOND):
+            for kind in (TCP, UDP):
+                require(self.node.call("probe", kind, dst, A, False) == A, "gateway self-check failed")
+        cmd("iptables -A FORWARD -j LAB_FORWARD")
+
+    def close(self):
+        self.run("iptables -D FORWARD -j LAB_FORWARD")
+
+
+def exercise(client, gw, sink):
+    def both(dst, want, keep=False):
+        time.sleep(.05)
+        start = len(sink.call("packets"))
+        for kind in (TCP, UDP):
+            seen = client.call("probe", kind, dst, None, keep)
+            require(seen == want, f"probe {kind} to {dst}: expected {want!r}, got {seen!r}")
+        time.sleep(.08)
+        arrivals = sink.call("packets")[start:]
+        if want:
+            require(len(arrivals) >= 2 and set(arrivals) == {want}, "missing or incorrect wire source")
+        else:
+            require(not arrivals, "packet escaped despite missing client reply")
+
+    # A successful control rules out an unusable IPv6 fixture.
+    both(SITE6, CLIENT6)
+    for kind in (TCP, UDP):
+        require(gw.call("probe", kind, SECOND, None, False) == ALT, "alternate uplink control failed")
+    print("PASS IPv6 and alternate uplink reachable before applying the policy", flush=True)
+    fence = Gateway(gw)
+    fence.verify_and_open()
+    both(SITE, A, keep=True)
+    both(SITE, A, keep=True)
+    both(SECOND, A)
+    both(SITE6, "")
+    print("PASS new and established TCP/UDP show A, IPv6 blocked", flush=True)
+
+    # Same WAN, different destination policy. This rule actually handles fresh
+    # flows, while the final egress classifier must still reject the rewrite.
+    for dst in (SECOND, SITES):
+        rule = f"POSTROUTING -o wan0 -s {CLIENT} -d {dst} -j SNAT --to-source {B}"
+        gw.cmd("iptables -t nat -I " + rule)
+        both(SECOND, "")
+        counts = gw.cmd("iptables -t nat -nvxL POSTROUTING").splitlines()
+        hits = [int(row.split()[0]) for row in counts if row.split() and row.split()[0].isdigit()]
+        require(hits and hits[0] >= 2, "the alternate SNAT was not actually exercised")
+        if dst == SECOND:
+            both(SITE, A)
+        gw.cmd("iptables -t nat -D " + rule)
+    print("PASS per-destination and blanket SNAT to B cannot escape", flush=True)
+
+    # Inject a more specific path via the second uplink. It has working L2 and
+    # L3 and would bypass the wan0 classifier without the FORWARD restriction.
+    split = f"table 100 {SECOND}/32 via {BACK} dev wan1 onlink"
+    gw.cmd("ip route add " + split)
+    both(SECOND, "")
+    gw.cmd("ip route del " + split)
+    both(SECOND, A)
+    print("PASS alternate uplink route denied, normal route works", flush=True)
+
+    # Never flush conntrack. These are the same sockets used before the fault.
+    both(SITE, A, keep=True)
+    gw.cmd(f"ip addr del {A}/32 dev wan0")
+    both(SITE, "", keep=True)
+    both(SECOND, "")
+    routes = json.loads(gw.cmd("ip -j -4 route show table all"))
+    require(not any(str(r.get("table")) == "100" and r.get("dst") == SITES for r in routes),
+            "source route survived removal of A")
+    client.call("reset")
+    print("PASS removal of A stops live conntrack flows and new TCP/UDP", flush=True)
+
+    gw.cmd(f"ip addr add {A}/32 dev wan0")
+    both(SECOND, "")
+    fence.close()
+    fence.verify_and_open()
+    both(SITE, A)
+    both(SECOND, A)
+    both(SITE6, "")
+    print("PASS address restoration alone stays closed, recheck restores A only", flush=True)
+
+
+def main():
+    check_environment()
+    if sys.argv[1:] == ["worker"]:
+        worker()
+        return
+    require(os.getpid() == 1 and not sys.argv[1:], "requires a new private PID namespace")
+    # Keep xtables locks local as well. unshare has made mount propagation private.
+    require(run(["findmnt", "-n", "-o", "PROPAGATION", "--target", "/run"]).strip() == "private",
+            "refusing shared mount propagation")
+    run(["mount", "-t", "tmpfs", "-o", "nodev,noexec,nosuid", "tmpfs", "/run"])
+    client, gw, sink = Node(), Node(), Node()
+    topology(client, gw, sink)
+    exercise(client, gw, sink)
+    # Exiting PID 1 also destroys all remaining child network namespaces.
+
+
+if __name__ == "__main__":
+    main()

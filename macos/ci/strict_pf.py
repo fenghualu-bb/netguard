@@ -35,6 +35,7 @@ def main():
             "Only for a disposable macOS runner")
     sys.path.insert(0, "/Library/NetGuard/lib")
     from netguard import config, pfrules, util
+    from netguard.admission import Admission, Path, Proof
 
     runner, gid = os.environ["SUDO_USER"], int(sys.argv[1])
     require(gid > 0 and runner != "root", "missing fixture identity")
@@ -87,7 +88,7 @@ def main():
             require(r.returncode == 1 and r.stdout.startswith("FAIL "), "expected a denied connection")
 
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(25)
+        signal.alarm(37)
         # Same uid/gid as the fixture's setuid core, only in this child process.
         os.setgid(gid)
         with util.StateLock(timeout=3):
@@ -108,6 +109,48 @@ def main():
                     blocked("existing UDP", lambda: udp.send(b"ng"))
                     blocked("existing TCP", lambda: tcp.send(b"ng"))
                     print("PASS strict closed: pre-existing TCP and UDP states removed, packets denied")
+                # Synthetic proof, real PF/utun, no global route or lease changes.
+                # Verify that the independent bootstrap cannot carry ordinary
+                # application traffic before admission or after a path switch.
+                current = Path("guest", 1, "test-link", "203.0.113.8")
+                def candidate(a, instant):
+                    text = pfrules.candidate_rules(
+                        cfg, a, instant, interface=interface, helper_gid=gid,
+                        transport=dict(active, path=a.path),
+                        lease=dict(path=a.path, server="192.0.2.1", deadline_ns=100))
+                    pf.load(text)
+                    applied = pf.anchor_rules()
+                    require("ng_link_dhcp" in applied and "ng_link_renew" in applied
+                            and "ng_block_all" in applied, "missing bootstrap guards")
+                    return applied
+
+                link = Admission(current, confirmed=True)
+                require("ng_strict_peer" not in candidate(link, 1), "link-only allowed the upstream")
+                blocked("ordinary before lease", lambda: assert_refused("", peer, 443))
+                checking = link.revoke(2, link=True, confirmed=True)
+                require("ng_strict_tun" not in candidate(checking, 2), "probe stage allowed business")
+                blocked("ordinary during probe", lambda: assert_refused("", peer, 443))
+                with socket.create_connection((peer, 443), timeout=3) as reconnect:
+                    require(reconnect.getsockname()[0] == source, "isolated reconnect failed")
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as app:
+                    app.connect(("198.18.0.2", 51234))
+                    def business(data, passes):
+                        if passes:
+                            app.send(data)
+                        else:
+                            blocked("lease boundary", lambda: app.send(data))
+                        wait_for_payload(tun, data, passes)
+                    business(b"before-proof", False)
+                    proof = Proof(checking.path, 3, 8, True, (current.target,) * 2)
+                    admitted = checking.receive(proof, 3)
+                    require("ng_strict_tun" in candidate(admitted, 4), "new grant unavailable")
+                    business(b"valid-lease", True)
+                    require("ng_strict_tun" not in candidate(admitted, 8), "expired grant re-used")
+                    business(b"expired-lease", False)
+                    changed = admitted.revoke(9, identity="new", link=True, confirmed=True)
+                    require("ng_strict_tun" not in candidate(changed.receive(proof, 9), 9), "late result")
+                    business(b"after-switch", False)
+                print("PASS staged reconnect: link rules loaded, helper only, real utun opened after proof, held socket revoked")
                 install(dict(active, source_ip="192.0.2.123"))
                 blocked("wrong physical source", lambda: assert_refused("-core", peer, 443))
                 install(active)
