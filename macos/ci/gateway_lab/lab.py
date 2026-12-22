@@ -237,6 +237,17 @@ class Gateway:
         cmd(f"iptables -t nat -A POSTROUTING -o wan0 -s {CLIENT} -d {SITES} -j SNAT --to-source {A}")
         # Validate the source on the wire *after* conntrack and all SNAT rules.
         # Only lab ARP and A may reach the selected uplink. IPv6 is denied too.
+        # Explicit SNAT can continue translating a live socket to an address
+        # the interface no longer owns. Validate AFTER the srcnat hook, even
+        # when conntrack and cached policy routes still point at the old A.
+        cmd("nft add table ip ng_guest")
+        cmd("nft add set ip ng_guest revoked { type ipv4_addr ; flags dynamic ; size 1 ; }")
+        cmd("nft add chain ip ng_guest wire { type filter hook postrouting priority 110 ; policy accept ; }")
+        cmd("nft add rule ip ng_guest wire oifname wan0 ip saddr @revoked counter drop")
+        cmd(f"nft add rule ip ng_guest wire oifname wan0 ip saddr {A} fib saddr . oif type local accept")
+        # Latch detected loss until the controller runs while forwarding is closed.
+        cmd(f"nft add rule ip ng_guest wire oifname wan0 ip saddr {A} add @revoked {{ ip saddr }} counter drop")
+        cmd("nft add rule ip ng_guest wire oifname wan0 counter drop")
         cmd("tc qdisc add dev wan0 clsact")
         cmd("tc filter add dev wan0 egress pref 5 protocol arp matchall action pass")
         cmd(f"tc filter add dev wan0 egress pref 10 protocol ip flower skip_hw src_ip {A}/32 action pass")
@@ -249,11 +260,13 @@ class Gateway:
                 f"--sport {PORT} -m conntrack --ctstate ESTABLISHED -j ACCEPT")
 
     def verify_and_open(self):
-        # A route with an explicit preferred source is invalidated by Linux
-        # when that source disappears. Re-adding the address alone cannot arm it.
+        # The route and SNAT are not proof of address ownership. Only start a
+        # new probe epoch while application traffic is still closed.
         cmd = self.run
         addrs = json.loads(cmd("ip -j -4 address show dev wan0"))
         require(any(i["local"] == A for dev in addrs for i in dev["addr_info"]), "A missing on wan0")
+        require("-j LAB_FORWARD" not in cmd("iptables -S FORWARD"), "forwarding during verification")
+        cmd("nft flush set ip ng_guest revoked")
         cmd(f"ip route replace table 100 {SITES} via {SINK} dev wan0 onlink src {A}")
         for dst in (SITE, SECOND):
             for kind in (TCP, UDP):
@@ -320,8 +333,10 @@ def exercise(client, gw, sink):
     both(SITE, "", keep=True)
     both(SECOND, "")
     routes = json.loads(gw.cmd("ip -j -4 route show table all"))
-    require(not any(str(r.get("table")) == "100" and r.get("dst") == SITES for r in routes),
-            "source route survived removal of A")
+    # Some kernels retain the preferred-source route. In that case only
+    # the dedicated source check and its negative latch can prove closure.
+    if any(str(r.get("table")) == "100" and r.get("dst") == SITES for r in routes):
+        require(A in gw.cmd("nft list set ip ng_guest revoked"), "loss not latched on surviving route")
     client.call("reset")
     print("PASS removal of A stops live conntrack flows and new TCP/UDP", flush=True)
 
