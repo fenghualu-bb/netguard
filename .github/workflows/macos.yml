@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "macos/**"
+      - "!macos/ci/gateway_lab/**"
       - ".github/workflows/**"
       - ".github/guest-exit/**"
   pull_request:

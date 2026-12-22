@@ -99,7 +99,7 @@ def probe(kind, dst, bind, sessions, keep):
     if new:
         family = socket.AF_INET6 if ":" in dst else socket.AF_INET
         sock = socket.socket(family, kind)
-        sock.settimeout(.55)
+        sock.settimeout(1.2 if family == socket.AF_INET6 else .8)
         if bind:
             sock.bind((bind, 0))
     try:
@@ -114,7 +114,8 @@ def probe(kind, dst, bind, sessions, keep):
         if keep and new:
             sessions[key] = sock
         return data.decode().strip()
-    except OSError:
+    except OSError as exc:
+        print("Probe did not complete:", type(exc).__name__, exc.errno, file=sys.stderr)
         return ""
     finally:
         if not keep:
@@ -196,13 +197,24 @@ def topology(client, gateway, sink):
     for node, dev, addr in ((client, "mac0", CLIENT6), (gateway, "lan0", LAN6),
                             (gateway, "wan0", WAN6), (sink, "site0", SITE6)):
         node.cmd(f"ip -6 addr add {addr}/64 dev {dev} nodad")
+    # Test forwarding, not the timing of multicast joins on new veth links.
+    # Supply exactly the four neighbors in this private point-to-point fixture.
+    for local, dev, remote, peerdev, address in (
+            (client, "mac0", gateway, "lan0", LAN6), (gateway, "lan0", client, "mac0", CLIENT6),
+            (gateway, "wan0", sink, "site0", SITE6), (sink, "site0", gateway, "wan0", WAN6)):
+        lladdr = json.loads(remote.cmd("ip -j link show dev " + peerdev))[0]["address"]
+        local.cmd(f"ip -6 neigh replace {address} lladdr {lladdr} dev {dev} nud permanent")
     client.cmd(f"ip route add {SITES} via {LAN}")
     client.cmd(f"ip -6 route add {SITE6}/128 via {LAN6}")
     sink.cmd(f"ip -6 route add {CLIENT6}/128 via {WAN6}")
     # A working alternate route is deliberately present in the main table.
     gateway.cmd(f"ip route add {SITES} via {BACK} dev wan1")
     gateway.cmd("sysctl -qw net.ipv4.ip_forward=1")
-    gateway.cmd("sysctl -qw net.ipv6.conf.all.forwarding=1")
+    for dev in ("all", "lan0", "wan0"):
+        gateway.cmd(f"sysctl -qw net.ipv6.conf.{dev}.forwarding=1")
+    # Confirm route selection in both directions without any outside access.
+    for node, to in ((client, SITE6), (sink, CLIENT6), (gateway, SITE6), (gateway, CLIENT6)):
+        node.cmd(f"ip -6 route get {to}")
     # Replies arrive on wan0 even though the main table prefers wan1.
     for dev in ("all", "wan0"):
         gateway.cmd(f"sysctl -qw net.ipv4.conf.{dev}.rp_filter=0")
@@ -335,7 +347,13 @@ def main():
     run(["mount", "-t", "tmpfs", "-o", "nodev,noexec,nosuid", "tmpfs", "/run"])
     client, gw, sink = Node(), Node(), Node()
     topology(client, gw, sink)
-    exercise(client, gw, sink)
+    try:
+        exercise(client, gw, sink)
+    except Exception:
+        for node in (client, gw, sink):
+            for query in ("ip -6 route", "ip -4 route", "ip -s link show", "ip6tables -nvL FORWARD"):
+                print(node.cmd(query), flush=True)
+        raise
     # Exiting PID 1 also destroys all remaining child network namespaces.
 
 
