@@ -4,6 +4,8 @@ on:
     branches: [codex/single-egress-independent-20261222]
     paths:
       - "macos/ci/gateway_lab/**"
+      - "macos/netguard/admission.py"
+      - "macos/netguard/policy.py"
       - ".github/workflows/gateway-lab.yml"
 permissions:
   contents: read

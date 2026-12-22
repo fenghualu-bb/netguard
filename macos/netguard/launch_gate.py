@@ -6,7 +6,7 @@ import stat
 import threading
 import time
 
-from . import config, control, direct, policy, probes, state, util
+from . import config, control, direct, policy, probes, state, strict, util
 from .inspection import Inspector
 
 
@@ -83,6 +83,30 @@ class Gate:
         with self.lock:
             return self._verify()
 
+    def _check_enrollment(self, status, obs):
+        """Only narrow an existing grant. Never infer a target from a probe.
+
+        Only the daemon reads the private digest. Bind its explicit verdict
+        to the current root-owned file and the grant's exact sample. This
+        check cannot pin an opaque upstream or protect other launch paths.
+        """
+        layer = status.get("strict") or {}
+        live = strict.enrollment_stamp(self.root / "strict.target", self.owner)
+        if (live is None and not layer.get("target") and layer.get("enrolled", False) is False
+                and layer.get("enrollment_stamp") is None and layer.get("mode", "off") == "off"):
+            return
+        review = status.get("egress_review") or {}
+        sample = status.get("observations") or {}
+        check(live and layer.get("enrolled") is True and layer.get("enrollment_stamp") == live
+              and layer.get("mode") in ("off", "active") and layer.get("target")
+              and review.get("code") == "observed" and review.get("matched") is True
+              and status.get("exit_check") == "both" and status.get("flow_authorized") is True
+              and obs.get("egress_checked") is True and obs.get("egress_ok") is True
+              and obs.get("egress") == obs.get("claude_egress")
+              and all(obs.get(k) == sample.get(k) for k in
+                      ("egress", "claude_egress", "checked_at", "policy_key", "identity", "tun_binding")),
+              "尚未确认本轮两个出口都匹配登记目标，拒绝通过 NetGuard 启动。")
+
     def _verify(self):
         """Read status before state. A newer restrictive commit wins over a green display."""
         status, _ = read(self.root, "status.json", self.owner)
@@ -130,6 +154,7 @@ class Gate:
         check(bool(obs.get("tun_binding")), "等待后台核实当前 TUN 网卡身份。")
         binding = (obs["identity"], obs["tun"], obs["claude_egress"], obs["tun_binding"])
         check(self.binding is None or binding == self.binding, "代理、隧道或出口已变化，请重新核验后启动。")
+        self._check_enrollment(status, obs)
         self.binding = binding
         self.last_verified = verified
         return obs

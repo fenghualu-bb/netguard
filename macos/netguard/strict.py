@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import time
 import uuid
 
@@ -32,12 +33,33 @@ def required():
     return os.path.lexists(path("required"))
 
 
+def enrollment_stamp(filename, owner):
+    """Public metadata only. None means absent, an empty string means unsafe."""
+    try:
+        info = os.lstat(filename)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o077
+            or info.st_nlink != 1 or info.st_size not in (64, 65)):
+        return ""
+    return "%d-%d-%d-%d" % (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def target(cfg, digest=None):
     """Match only the pre-enrolled literal, never learn a new IP during recovery."""
     if digest is None:
         try:
-            with open(path("target"), encoding="ascii") as stream:
-                digest = stream.read(66).strip()
+            before = enrollment_stamp(path("target"), os.geteuid())
+            if not before:
+                return None
+            fd = os.open(path("target"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                raw = stream.read(66).decode("ascii")
+            if before != enrollment_stamp(path("target"), os.geteuid()):
+                return None
+            digest = raw[:-1] if raw.endswith("\n") else raw
         except (OSError, ValueError):
             return None
     if not re.fullmatch("[0-9a-f]{64}", digest):
@@ -110,17 +132,21 @@ def status(svc, st, guard, now):
     if not isinstance(rec, dict):
         rec = {}
     name = mode(st)
+    stamp = enrollment_stamp(path("target"), os.geteuid())
     address = target(svc.cfg)
+    enrolled = stamp is not None or bool(address)
     available = False
     reason = rec.get("reason") or ""
     if name == "off":
-        reason = "末端未验证，保持原策略" if address else "尚未登记指定出口"
+        reason = ("末端未验证，保持原策略" if address else
+                  "登记文件异常，请核对" if enrolled else "尚未登记指定出口")
     remaining = 0
     if name in ("active", "paused") and (not current(rec, now) or not alive(now)):
         name, reason = "blocked", "核验或暂停已过期，等待核实阻断"
     if name == "paused":
         remaining = max(0, int(PAUSE - (now - rec["since"])))
     return dict(mode=name, reason=reason, remaining=remaining, ttl=TTL,
+                enrolled=enrolled, enrollment_stamp=stamp,
                 verified_at=int(rec.get("since", 0)) if name == "active" else 0,
                 target=("•••." + address.split(".")[-1]) if address else "", available=available)
 

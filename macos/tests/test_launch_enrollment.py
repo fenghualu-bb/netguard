@@ -1,0 +1,98 @@
+"""A legacy allow-list can only lose launch privileges. No live services."""
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from fakes import make_service
+from netguard import config, paths, strict, util
+from netguard.launch_gate import Gate, Refused
+
+A = "203.0.113.10"
+B = "203.0.113.11"
+
+
+class EnrolledLaunch(unittest.TestCase):
+    def setUp(self):
+        self.s, _, self.p, self.now, *_ = make_service(
+            self, whitelist=[A, B], require_claudeguard=False, exit_check="both", proxy_down="block")
+        self.root = Path(paths.STATE).parent
+        self.marker = self.root / "strict.target"
+        self.p.boot = int(self.now()) - 200_000_000
+        self.p.flclash_ports = lambda *args: [7890]
+        config.save(self.s.cfg)
+        self.s.reload_config()
+        self.s.enable(out=lambda *_: None)
+        self.s.tick()
+        self.s.write_status()
+        self.gate = self.make(True)
+        util.write_text(str(self.marker), "a" * 64 + "\n", mode=0o600)
+
+    def make(self, code):
+        return Gate(code, root=self.root, owner=os.getuid(), clock=self.now, factory=lambda _: self.p)
+
+    def publish(self, expected=A):
+        # Documentation IPs are deliberately not enrollable on a real system.
+        with patch.object(strict, "target", return_value=expected):
+            return self.s.write_status()
+
+    def denied(self):
+        for code in (False, True):
+            with self.assertRaises(Refused):
+                self.make(code)
+        with self.assertRaises(Refused):
+            self.gate.verify()
+
+    def test_new_marker_precedes_publication_and_replacement_voids_old_result(self):
+        self.denied()
+        status = self.publish()
+        self.assertTrue(status["strict"]["enrolled"])
+        self.assertEqual(status["egress_review"]["code"], "observed")
+        self.make(False)
+        self.make(True)
+        util.write_text(str(self.marker), "b" * 64 + "\n", mode=0o600)
+        self.denied()
+
+    def test_wrong_target_also_denied_with_legacy_grant_and_both_exits_whitelisted(self):
+        status = self.publish(B)
+        self.assertTrue(status["flow_authorized"])
+        self.assertEqual(status["egress_review"]["code"], "mismatch")
+        self.denied()
+
+    def test_display_only_ordinary_exit_cannot_authorize_even_when_equal(self):
+        config.save(dict(self.s.cfg, exit_check="claude"))
+        self.s.reload_config()
+        self.now.advance(10)
+        self.s.tick()
+        status = self.publish()
+        self.assertTrue(status["flow_authorized"])
+        self.assertEqual(status["observations"]["egress"], A)
+        self.assertEqual(status["egress_review"]["code"], "unavailable")
+        self.denied()
+
+    def test_damaged_enrollment_never_becomes_absent(self):
+        self.marker.write_text("corrupt")
+        status = self.s.write_status()
+        self.assertTrue(status["strict"]["enrolled"])
+        self.assertEqual(status["strict"]["target"], "")
+        self.denied()
+        self.marker.unlink()
+        self.marker.symlink_to(self.root / "state.json")
+        self.assertIsNone(strict.target(self.s.cfg))
+        self.denied()
+
+    def test_damaged_review_or_mixed_generations_cannot_launch(self):
+        status = self.publish()
+        for patch_data in (dict(egress_review=None),
+                           dict(egress_review=dict(status["egress_review"], valid_until=self.now())),
+                           dict(strict=dict(status["strict"], enrolled=False)),
+                           dict(observations=dict(status["observations"], identity="different")),
+                           dict(exit_check="claude")):
+            util.write_json(paths.STATUS, dict(status, **patch_data))
+            self.denied()
+        util.write_json(paths.STATUS, status)
+        self.now.advance(10)
+        self.s.tick()
+        self.denied()
+        self.publish()
+        self.gate.verify()

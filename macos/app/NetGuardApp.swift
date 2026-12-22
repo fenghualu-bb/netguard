@@ -461,7 +461,7 @@ struct EgressReview: Decodable {
         guard let fields = try? decoder.container(keyedBy: CodingKeys.self),
               (try? fields.decode(Bool.self, forKey: .canActivate)) == false,
               let code = try? fields.decode(Code.self, forKey: .code),
-              !fields.contains(.matched) || (try? fields.decode(Bool.self, forKey: .matched)) == (code == .observed),
+              (try? fields.decode(Bool.self, forKey: .matched)) == (code == .observed),
               let headline = try? fields.decode(String.self, forKey: .headline), !headline.isEmpty,
               let detail = try? fields.decode(String.self, forKey: .detail), !detail.isEmpty,
               let next = try? fields.decode(String.self, forKey: .nextStep), !next.isEmpty else {
@@ -487,7 +487,7 @@ struct EgressReview: Decodable {
     static let expired = EgressReview("出口抽查待更新", "当前没有有效的出口抽查结果，无法确认整机公网出口。")
 }
 
-/// Legacy policy only. The backend owns the target and the timer.
+/// The backend owns enrollment and any surviving legacy policy timer.
 struct NGStrict: Decodable {
     var mode: String?
     var reason: String?
@@ -496,6 +496,32 @@ struct NGStrict: Decodable {
     var verified_at: Double?
     var available: Bool?
     var ttl: Double?
+    let requiresTarget: Bool
+    let targetConsistent: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, reason, remaining, target, verified_at, available, ttl, enrolled, enrollment_stamp
+    }
+
+    init(from decoder: Decoder) throws {
+        let f = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try f.decodeIfPresent(String.self, forKey: .mode)
+        reason = try f.decodeIfPresent(String.self, forKey: .reason)
+        remaining = try f.decodeIfPresent(Int.self, forKey: .remaining)
+        verified_at = try f.decodeIfPresent(Double.self, forKey: .verified_at)
+        available = try f.decodeIfPresent(Bool.self, forKey: .available)
+        ttl = try f.decodeIfPresent(Double.self, forKey: .ttl)
+        // Older daemons only supplied the masked target. A malformed registration
+        // disables launch without taking away offline recovery for a legacy policy.
+        target = try? f.decode(String.self, forKey: .target)
+        let enrolled = try? f.decode(Bool.self, forKey: .enrolled)
+        let malformed = (f.contains(.enrolled) && enrolled == nil) || (f.contains(.target) && target == nil)
+        let stamp = try? f.decode(String.self, forKey: .enrollment_stamp)
+        let hasStamp = f.contains(.enrollment_stamp) && (try? f.decodeNil(forKey: .enrollment_stamp)) != true
+        requiresTarget = malformed || enrolled == true || hasStamp || target?.isEmpty == false || mode != "off"
+        targetConsistent = !malformed && enrolled == true && target?.isEmpty == false
+            && stamp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
 }
 
 enum StrictState: Equatable {
@@ -561,11 +587,18 @@ struct NGStatus: Decodable {
         else { return .expired }
         guard review.code == .observed else { return review }
         var ipv4 = in_addr()
+        // Full target equality is checked by the daemon and checked again at launch.
+        // The masked address can only disprove a match, never establish it.
         guard baseReady(at: now), freshObservation(at: now), direct == false,
-              let o = observations, o.egress_checked == true,
+              let policy = strict, policy.targetConsistent, exit_check == "both",
+              let o = observations, o.egress_checked == true, o.dns_pending != true,
+              let checked = o.checked_at, let ttl = verification_ttl,
+              ttl == (policy.mode == "active" ? 7 : 30), deadline <= checked + ttl,
               o.egress_why?.isEmpty != false, o.claude_egress_why?.isEmpty != false,
               let ordinary = o.egress, ordinary == o.claude_egress,
-              whitelist?.contains(ordinary) == true, inet_pton(AF_INET, ordinary, &ipv4) == 1
+              whitelist?.contains(ordinary) == true, !ordinary.utf8.contains(0),
+              inet_pton(AF_INET, ordinary, &ipv4) == 1,
+              let suffix = ordinary.split(separator: ".").last, policy.target == "•••." + suffix
         else { return .expired }
         return review
     }
@@ -577,6 +610,15 @@ struct NGStatus: Decodable {
     }
 
     var hasObservedReview: Bool { egressReview?.code == .observed }
+    var requiresTarget: Bool {
+        strict?.requiresTarget == true || (strict == nil && egressReview != nil)
+            || hasObservedReview || egressReview?.code == .mismatch
+    }
+
+    func targetUnconfirmed(at now: Double) -> Bool {
+        requiresTarget && review(at: now).code != .observed
+    }
+
     var strictConfigured: Bool { strict != nil && strict?.mode != "off" }
 
     func strictState(at now: Double) -> StrictState {
@@ -612,6 +654,7 @@ struct NGStatus: Decodable {
         }
     }
 
+    var exit_check: String?
     var status_version: Int?
     var flow_authorized: Bool?
     var phase: String?
@@ -690,7 +733,8 @@ struct NGStatus: Decodable {
     }
 
     func ready(at now: Double) -> Bool {
-        strictConfigured ? strictState(at: now) == .active : baseReady(at: now)
+        guard baseReady(at: now), !targetUnconfirmed(at: now) else { return false }
+        return !strictConfigured || strictState(at: now) == .active
     }
 
     private func baseReady(at now: Double) -> Bool {
@@ -777,7 +821,7 @@ struct NGStatus: Decodable {
     var continuityPending: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case status_version, flow_authorized, strict
+        case status_version, flow_authorized, strict, exit_check
         case egressReview = "egress_review"
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
@@ -1042,11 +1086,16 @@ final class Model: ObservableObject {
     var strictConfigured: Bool { status?.strictConfigured == true }
     var egressReview: EgressReview { status?.review(at: Date().timeIntervalSince1970) ?? .missing }
 
-    // The daemon's Claude authorization remains independent of whole-device evidence.
-    // A successful local check alone never earns a green shield.
+    var targetHold: Bool {
+        guard let s = status, s.phase == "protected", s.guardInfo?.lockdown == false,
+              s.claudeBlock == false else { return false }
+        return s.targetUnconfirmed(at: Date().timeIntervalSince1970)
+    }
+
+    // The local launch check never establishes whole-device enforcement.
     var indicator: Overall {
-        guard overall == .ok else { return overall }
-        return egressReview.code == .mismatch ? .bad : .warn
+        if overall == .warn && targetHold && egressReview.code == .mismatch { return .bad }
+        return overall == .ok ? .warn : overall
     }
 
     var badge: String {
@@ -1062,8 +1111,9 @@ final class Model: ObservableObject {
         }
         if overall == .bad { return "需要检查" }
         if case .paused = strictState { return "旧版限制暂停" }
+        if targetHold { return egressReview.code == .mismatch ? "出口不符" : "暂停启动" }
         if partialCoverage != nil { return "Claude 已授权" }
-        if overall == .ok { return egressReview.code == .mismatch ? "出口不符" : "出口待验证" }
+        if overall == .ok { return strictState == .active ? "旧规则运行中" : "出口待验证" }
         return overall.word
     }
 
@@ -1084,6 +1134,7 @@ final class Model: ObservableObject {
         if !ok { return ("不在白名单", .bad) }
         if strictState == .blocked { return ("阻断待确认", .neutral) }
         if s.claudeBlock == true || s.guardInfo?.lockdown == true { return ("检测匹配 · 仍隔离", .neutral) }
+        if targetHold { return egressReview.code == .mismatch ? ("指定出口不符", .bad) : ("指定出口待核验", .warn) }
         return exitMatchConfirmed ? ("白名单匹配", .ok) : ("匹配 · 待完整核验", .neutral)
     }
 
@@ -1171,6 +1222,7 @@ final class Model: ObservableObject {
         let f = s.guardInfo?.last_findings ?? []
         if !f.isEmpty { return "有异常：" + f.joined(separator: "；") }
         if case .paused = strictState { return strictState.message }
+        if targetHold { return egressReview.headline + " · NetGuard 暂停启动 Claude" }
         if let issue = s.authorizationIssue { return issue }
         if s.directPending { return s.directSummary.text }
         if let issue = exitIssues(s.observations).first { return issue }
@@ -1204,6 +1256,7 @@ final class Model: ObservableObject {
             if status?.claudeBlock == true { return "Claude 已隔离" }
             if status?.guardInfo?.enabled == false { return "自动防护已关闭" }
             if status?.phase == "unverified" { return "等待重新核验" }
+            if targetHold { return egressReview.headline + " · 暂停启动" }
             if let issue = status?.authorizationIssue { return issue }
             if let coverage = partialCoverage { return "主站域名已核验 \(coverage) · 其余待复查" }
             if status?.directPending == true { return status?.directSummary.text ?? "主站地址待核验" }
@@ -2082,6 +2135,7 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let strict = s?.strictState(at: now) ?? .unavailable
     let exitOK = overall != .stale && strict != .blocked && strict != .unknown
         && s?.phase != "degraded" && exits != nil && s?.exitsVerified == true
+        && s?.targetUnconfirmed(at: now) != true
     let claudeOnly = o?.ordinaryChecked == false
     let shownExit = claudeOnly ? exits?.claude_egress : exits?.egress
     let shownWhy = claudeOnly ? exits?.claude_egress_why : exits?.egress_why
@@ -2102,14 +2156,18 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
         claude = ("主站地址异常", .bad)
     } else if !proxyOK {
         claude = ("代理待核实", .warn)
-    } else if reviewing || retrying {
+    } else if reviewing || retrying || s?.targetUnconfirmed(at: now) == true {
         claude = ("暂停启动", .warn)
     } else if s?.phase == "protected" && s?.flow_authorized != true {
         claude = (s?.flow_authorized == false ? "新连接未授权" : "授权状态未知", .warn)
     } else if !exitOK || cgStatus.tone == .warn {
         claude = ("出口待核验", .warn)
     } else if s?.ready(at: Date().timeIntervalSince1970) == true {
-        claude = s?.directPending == true ? ("已授权 · 部分待核", .warn) : ("新连接已授权", .ok)
+        if s?.requiresTarget == true {
+            claude = ("出口抽查匹配", .warn)
+        } else {
+            claude = s?.directPending == true ? ("已授权 · 部分待核", .warn) : ("新连接已授权", .ok)
+        }
     } else {
         claude = ("待确认", .warn)
     }
@@ -2548,7 +2606,7 @@ struct EgressReviewCard: View {
             HStack(spacing: 8) {
                 SectionHeading(title: "单一出口预检", icon: "globe")
                 Spacer(minLength: 0)
-                Text("仅供查看").font(.caption).foregroundStyle(quietText)
+                Text("预检不接管网络").font(.caption).foregroundStyle(quietText)
             }
             Label(review.headline, systemImage: review.tone.symbol)
                 .font(.callout.weight(.semibold)).foregroundStyle(review.tone.color)
@@ -2556,6 +2614,10 @@ struct EgressReviewCard: View {
             Text(review.detail).font(.callout).fixedSize(horizontal: false, vertical: true)
             Text(review.nextStep).font(.callout).foregroundStyle(quietText)
                 .fixedSize(horizontal: false, vertical: true)
+            if model.targetHold {
+                Text("NetGuard 已暂停启动 Claude，等待普通和 Claude 出口同时匹配登记地址。")
+                    .font(.callout).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true)
+            }
             if let target = policy?.target, !target.isEmpty {
                 HStack(spacing: 8) {
                     Text("指定出口").foregroundStyle(quietText)
@@ -3672,7 +3734,7 @@ struct MenuHeader: View {
     }
 
     private func exitLine(_ title: String, _ ip: String?, _ ok: Bool?, _ why: String?) -> some View {
-        let t: Tone = ip == nil ? .warn : tone(ok)
+        let t: Tone = ip == nil || (model.targetHold && ok == true) ? .warn : tone(ok)
         return HStack(spacing: 6) {
             Text(title).font(.caption).foregroundStyle(quietText)
             Spacer(minLength: 6)

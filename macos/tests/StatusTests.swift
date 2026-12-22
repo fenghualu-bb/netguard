@@ -117,20 +117,24 @@ struct StatusTests {
         precondition(model.strictState == .unavailable && model.status?.strictActions.isEmpty == true)
         precondition(model.egressReview.code == .unavailable && model.summaryTitle == "单一出口未验证")
         precondition(StrictAction(rawValue: "on") == nil)
-        let active: [String: Any] = ["mode": "active", "available": true, "target": "203.0.113.*",
+        let active: [String: Any] = ["mode": "active", "available": true, "target": "•••.8",
                                      "verified_at": now, "ttl": 8, "remaining": 0]
         func strict(_ fields: [String: Any]) -> [String: Any] {
             active.merging(fields) { _, v in v }
         }
-        try expect(.ok, ["strict": strict(["mode": "off"])])
+        // No registration preserves the original Claude-only path, including legacy status.
+        try expect(.ok, ["strict": ["mode": "off", "target": ""]])
+        try expect(.ok, ["strict": ["mode": "off", "target": "", "enrolled": false]])
+        try expect(.warn, ["strict": strict(["mode": "off"])])
+        precondition(model.targetHold && !model.canLaunchClaude)
         precondition(model.strictState == .off && model.status?.strictActions.isEmpty == true)
-        try expect(.ok, ["strict": strict(["mode": "off", "available": false])])
+        try expect(.warn, ["strict": strict(["mode": "off", "available": false])])
         precondition(!model.strictConfigured && model.status?.strictActions.isEmpty == true)
         let pair = proxy.merging(["egress_checked": true, "egress_ok": true, "egress": "203.0.113.8",
                                   "ordinary_whitelist_entry": "203.0.113.0/24"]) { _, new in new }
         let verified: [String: Any] = ["strict": active, "observations": pair, "dns_block": true]
-        try expect(.ok, verified)
-        precondition(model.strictState == .active && model.summaryTitle == "单一出口未验证")
+        try expect(.warn, verified)
+        precondition(model.strictState == .active && model.summaryTitle.contains("暂停启动"))
         precondition(model.strictState.tone != .ok)
         precondition(model.status?.strictActions == [.pause, .off])
         precondition(model.status?.strictState(at: now + 7.99) == .active)
@@ -179,36 +183,41 @@ struct StatusTests {
             precondition(action.warning.contains("其他代理出口") && action.warning.contains("无法重新开启"))
         }
 
-        // The review is informational. It can never create a strict activation action.
+        // A current matching review is necessary for launch after registration.
+        // It never authorizes whole-device enforcement or creates an activation action.
         let observed: [String: Any] = ["code": "observed", "headline": "两次检测均匹配指定地址",
                                        "detail": "仅代表本轮抽查。", "next_step": "核对上游出口。",
-                                       "can_activate": false, "valid_until": now + 15]
-        let preview: [String: Any] = ["strict": strict(["mode": "off"]), "observations": pair,
+                                       "matched": true, "can_activate": false, "valid_until": now + 15]
+        let registered = strict(["mode": "off", "enrolled": true, "enrollment_stamp": "1-2-3-4"])
+        let preview: [String: Any] = ["strict": registered, "observations": pair, "exit_check": "both",
                                       "whitelist": ["203.0.113.0/24", "203.0.113.8"], "egress_review": observed]
         try expect(.ok, preview)
         precondition(model.egressReview.code == .observed && model.summaryTitle == "出口抽查匹配，末端未验证")
         precondition(model.egressReview.nextStep == "核对上游出口。" && model.indicator == .warn)
         precondition(model.status?.strictActions == [] && model.badge == "出口待验证")
         precondition(model.status?.review(at: now + 14).code == .observed)
+        precondition(model.status?.ready(at: now + 14) == true)
         precondition(model.status?.review(at: now + 15).code == .unavailable)
+        precondition(model.status?.ready(at: now + 15) == false)
         precondition(model.status?.review(at: now - 1).code == .unavailable)
-        let legacy = preview.merging(["strict": strict(["available": false, "ttl": 7]), "dns_block": true,
+        let legacy = preview.merging(["strict": strict(["available": false, "ttl": 7, "enrolled": true, "enrollment_stamp": "1-2-3-4"]), "dns_block": true,
                                       "verification_ttl": 7, "egress_review": observed.merging(["matched": true, "valid_until": now + 7]) { _, v in v }]) { _, v in v }
         try expect(.ok, legacy)
         precondition(model.strictState == .active && model.status?.strictActions == [.pause, .off])
         precondition(model.egressReview.code == .observed && model.status?.review(at: now + 7).code == .unavailable)
+        precondition(model.badge == "旧规则运行中" && model.status?.ready(at: now + 7) == false)
         try expect(.stale, legacy.merging(["dns_block": false]) { _, v in v })
         precondition(model.egressReview.code == .unavailable && model.status?.strictActions == [.pause, .off])
         model.status = nil
         precondition(model.egressReview.code == .unavailable && model.indicator == .stale)
         for field in observed.keys {
-            try expect(.ok, preview.merging(["egress_review": observed.filter { $0.key != field }]) { _, v in v })
+            try expect(.warn, preview.merging(["egress_review": observed.filter { $0.key != field }]) { _, v in v })
             precondition(model.egressReview.code == .unavailable && model.status?.strictActions == [])
         }
         for edit in [["valid_until": now], ["valid_until": now + 600], ["valid_until": "future"],
                      ["can_activate": true], ["matched": false], ["code": "future"]] as [[String: Any]] {
             let report = observed.merging(edit) { _, v in v }
-            try expect(.ok, preview.merging(["egress_review": report]) { _, v in v })
+            try expect(.warn, preview.merging(["egress_review": report]) { _, v in v })
             precondition(model.egressReview.code == .unavailable && model.status?.strictActions == [])
         }
         let v6Pair = pair.merging(["egress": "2001:db8::1", "claude_egress": "2001:db8::1",
@@ -217,7 +226,7 @@ struct StatusTests {
                      ["observations": pair.merging(["egress_why": "超时"]) { _, v in v }],
                      ["observations": v6Pair, "whitelist": ["2001:db8::1"]],
                      ["whitelist": ["203.0.113.0/24"]]] as [[String: Any]] {
-            try expect(.ok, preview.merging(edit) { _, v in v })
+            try expect(.warn, preview.merging(edit) { _, v in v })
             precondition(model.egressReview.code == .unavailable)
         }
         try expect(.warn, preview.merging(["flow_authorized": false]) { _, v in v })
@@ -230,12 +239,40 @@ struct StatusTests {
         try expect(.bad, ["strict": blocked, "egress_review": "malformed"])
         precondition(model.egressReview.code == .unavailable && model.status?.strictActions == [.pause, .off])
         for code in ["mismatch", "unavailable", "no_target", "isolated", "unconfirmed"] {
-            let report = observed.merging(["code": code, "headline": "核验未完成"]) { _, v in v }
-            try expect(.ok, preview.merging(["egress_review": report]) { _, v in v })
+            let report = observed.merging(["code": code, "matched": false, "headline": "核验未完成"]) { _, v in v }
+            try expect(.warn, preview.merging(["egress_review": report]) { _, v in v })
             precondition(model.status?.strictActions == [] && model.egressReview.code.rawValue == code)
-            precondition(model.summaryTitle == "核验未完成")
+            precondition(model.summaryTitle == "核验未完成 · 暂停启动")
+            precondition(!model.badge.contains("已授权") && model.exitVerdict.tone != .ok)
+            precondition(chainNodes(model.status, overall: .warn).last?.detail == "暂停启动")
             precondition(model.indicator == (code == "mismatch" ? .bad : .warn))
         }
+
+        let noTarget = observed.merging(["code": "no_target", "matched": false, "headline": "未登记"]) { _, v in v }
+        try expect(.ok, ["strict": ["mode": "off", "target": "", "enrolled": false], "egress_review": noTarget])
+        precondition(!model.targetHold)
+        try expect(.warn, preview.merging(["exit_check": "claude"]) { _, v in v })
+        try expect(.warn, preview.merging(["strict": strict(["mode": "off", "enrolled": true])]) { _, v in v })
+        for edit in [["enrollment_stamp": ""], ["enrollment_stamp": NSNull()], ["enrollment_stamp": 1],
+                     ["enrolled": true, "target": ""], ["enrolled": false, "target": "•••.8"],
+                     ["enrolled": NSNull()], ["enrolled": "true"], ["enrolled": true, "target": NSNull()],
+                     ["target": "•••.9"]] as [[String: Any]] {
+            let registration = registered.merging(edit) { _, v in v }
+            try expect(.warn, preview.merging(["strict": registration]) { _, v in v })
+            precondition(model.targetHold && model.egressReview.code == .unavailable)
+        }
+        try expect(.bad, ["strict": blocked.merging(["enrolled": "broken"]) { _, v in v }])
+        precondition(model.status?.strictActions == [.pause, .off])
+
+        // Even two identical, individually allowed addresses can be the wrong target.
+        let other = pair.merging(["egress": "203.0.113.9", "claude_egress": "203.0.113.9"]) { _, v in v }
+        let allowedOther = preview.merging(["observations": other,
+            "whitelist": ["203.0.113.0/24", "203.0.113.8", "203.0.113.9"]]) { _, v in v }
+        try expect(.warn, allowedOther)
+        precondition(model.targetHold && model.egressReview.code == .unavailable)
+        let wrongTarget = observed.merging(["code": "mismatch", "matched": false, "headline": "出口不符"]) { _, v in v }
+        try expect(.warn, allowedOther.merging(["egress_review": wrongTarget]) { _, v in v })
+        precondition(model.badge == "出口不符" && model.indicator == .bad && model.exitVerdict.tone == .bad)
 
         let dual: [String: Any] = ["egress_checked": true, "egress_ok": true, "egress": "2001:db8:0:0:0:0:0:1",
                                    "ordinary_whitelist_entry": "2001:db8::1"]
