@@ -6,7 +6,6 @@ in, terminates TLS, reads a browser profile or exports candidate addresses.
 """
 import base64
 import contextlib
-import errno
 import hashlib
 import os
 from pathlib import Path
@@ -21,7 +20,7 @@ import tempfile
 import time
 
 LOOP = "127.0.0.1"
-APP = Path("/Applications/Google Chrome.app")
+APP = Path(os.environ["NG_CHROME_DIR"]) / "Google Chrome.app"
 BINARY = APP / "Contents/MacOS/Google Chrome"
 SIGNED = ('anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV" '
           'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
@@ -84,9 +83,11 @@ def require(value, reason):
 def signed(path):
     rule = SIGNED + (' and identifier "com.google.Chrome"' if path == APP else "")
     result = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + rule, str(path)],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=30)
-    require(result.returncode == 0, "unsigned Chrome guest binary")
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    if result.returncode:
+        print("OBS Chrome signing main/requirement/resources/invalid", path == APP,
+              *(key in result.stderr.lower() for key in (b"requirement", b"resource", b"invalid")), flush=True)
+    require(result.returncode == 0, "cannot confirm Chrome guest signature")
 
 
 def guest(tmp):
@@ -98,6 +99,9 @@ def guest(tmp):
             and sys.flags.isolated and not sys.flags.optimize and os.geteuid() == os.getuid() == 0,
             "dedicated hosted guest only")
     runner = pwd.getpwnam("runner")
+    require(APP.parent.parent == Path("/private/tmp") and APP.parent.name.startswith("ngchrome-")
+            and APP.parent.stat().st_uid == runner.pw_uid and stat.S_IMODE(APP.parent.stat().st_mode) == 0o700,
+            "unrecognized Chrome fixture")
     require(runner.pw_uid > 0 and not tmp.is_symlink() and tmp.is_dir()
             and tmp.stat().st_uid == runner.pw_uid and stat.S_IMODE(tmp.stat().st_mode) == 0o700
             and BINARY.resolve(strict=True) == BINARY and os.access(BINARY, os.X_OK),
@@ -160,20 +164,15 @@ def reply(code, body=b""):
 
 
 def verify_offline(proc, gate, conn, headers, traps):
+    from client_offline import unplug
+
     key = [h.split(b":", 1)[1].strip() for h in headers if h.lower().startswith(b"sec-websocket-key:")]
     require(len(key) == 1 and len(base64.b64decode(key[0], validate=True)) == 16
             and any(h.lower() == b"upgrade: websocket" for h in headers), "missing result socket")
     # RFC 6455 opening handshake for a single fixed two-byte result, with
     # neither a negotiated extension nor a browser debugging connection.
     accept = base64.b64encode(hashlib.sha1(key[0] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
-    addr = gate.getsockname()
-    gate.close()
-    with socket.socket() as reserve:
-        reserve.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        reserve.bind(addr)
-        with socket.socket() as probe:
-            probe.settimeout(2)
-            require(probe.connect_ex(addr) == errno.ECONNREFUSED, "Chrome fixture still listening")
+    with unplug(gate, traps[0]):
         conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
                      b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         require(select.select([conn] + traps, [], [], 25)[0] == [conn], "bypass or no completion signal")

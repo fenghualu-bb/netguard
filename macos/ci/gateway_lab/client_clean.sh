@@ -18,7 +18,9 @@ fi
 for name in .claude .claude.json .anthropic .config/claude 'Library/Application Support/Claude'; do
     if [ -e "$HOME/$name" ] || [ -L "$HOME/$name" ]; then exit 2; fi
 done
-if [ "$script" = fence ]; then
+if [ "$1" = fence-chrome ]; then
+    set -- "$1" /bin/bash macos/ci/gateway_lab/client_google.sh
+elif [ "$script" = fence ]; then
     set -- "$1" /usr/bin/python3 -IB macos/ci/gateway_lab/client_fence.py
 else
     set -- "$1" /bin/bash "macos/ci/test-$script.sh" --guard-only
