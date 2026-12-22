@@ -164,12 +164,25 @@ def refused_peer_control(case):
             for flags in ("-anv", "-anvlW"):
                 result = tunnel.util.run(["/usr/sbin/netstat", flags, "-p", "tcp"], timeout=2)
                 case.assertTrue(result.returncode == 0 and not result.stderr)
+                if not result.stdout and tunnel.platform.mac_ver()[0].split(".")[0] == "27":
+                    print("OBS macOS 27 empty TCP inventory", flags, flush=True)
+                    continue
                 for left, right in ((a, b), (b, a)):
                     if tunnel.owner(result.stdout, left, right) != os.getpid():
                         print("OBS rejected accepted fixture", flags,
                               schema(result.stdout, left, right, os.getpid()), flush=True)
                         case.fail("accepted loopback identity was not confirmed")
+            files = tunnel.util.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(os.getpid()),
+                                     "-iTCP", "-sTCP:ESTABLISHED", "-Fpfn"], timeout=2)
+            case.assertTrue(files.returncode == 0 and not files.stderr)
+            for left, right in ((a, b), (b, a)):
+                if not tunnel.tcp_inventory.descriptor_match(files.stdout, os.getpid(), left, right):
+                    print("OBS fixture descriptor categories",
+                          [s[:1] if s[:1] in ("p", "n", "f") else "?" for s in files.stdout.splitlines()][:16],
+                          flush=True)
+                    case.fail("expected connected descriptor missing")
             confirm(sock, os.getpid())
+            confirm(peer, os.getpid())
             accepted.append(peer)
             return confirm(sock, pid)
 
@@ -179,7 +192,8 @@ def refused_peer_control(case):
         wrong.verify.assert_not_called()
         case.assertEqual(len(accepted), 1)
         case.assertEqual(accepted[0].recv(32), b"")
-    print("PASS both TCP layouts in both directions, wrong expected PID received zero CONNECT bytes", flush=True)
+    print("PASS exact descriptor and production peer checks both directions, wrong PID received zero CONNECT bytes",
+          flush=True)
 
 
 def measured_check(gate, port):
@@ -400,6 +414,11 @@ def verify_relay(case, tmp, client_env, arguments):
         print("PASS native Claude Code sent a TLS POST to a local mock through the restricted relay")
         print("PASS active tunnel closed in %.3fs on fixture lockdown despite stalled route probe" % dropped[0])
         print("PASS stale green UI could not reauthorize a locked session")
+    if (os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REPOSITORY") ==
+            "fenghualu-bb/netguard" and os.environ.get("GITHUB_REF") ==
+            "refs/heads/codex/single-egress-independent-20261222"):
+        from peer_service import verify_service
+        verify_service(case)
 
 
 def transport_controls(case, port):

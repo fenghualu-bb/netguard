@@ -23,6 +23,30 @@ class Connection(NamedTuple):
     tx: int
 
 
+def descriptor_match(fields, expected, local, remote):
+    """Consume lsof -Fpfn for one PID, restricted to established TCP sockets.
+
+    Require one complete numeric fd record for this exact direction. Never
+    take a PID from an application name or combine multiple process records.
+    """
+    if (type(expected) is not int or expected <= 0 or not isinstance(fields, str)
+            or not fields.endswith("\n") or len(fields) > 1048576):
+        return False
+    lines = fields[:-1].split("\n")
+    if len(lines) < 3 or len(lines) % 2 != 1 or lines[0] != "p%d" % expected:
+        return False
+    seen = set()
+    count = 0
+    name = "n127.0.0.1:%d->127.0.0.1:%d" % (local, remote)
+    for fd, record in zip(lines[1::2], lines[2::2]):
+        if (not re.fullmatch(r"f(?:0|[1-9][0-9]{0,9})", fd) or fd in seen
+                or not re.fullmatch(r"n[^\s\x00]+->[^\s\x00]+", record)):
+            return False
+        seen.add(fd)
+        count += record == name
+    return count == 1
+
+
 def _layout(header):
     if header[:12] != _PREFIX or header[12:13] not in (["pid"], ["process:pid"]):
         raise ValueError("unknown TCP inventory")

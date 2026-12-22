@@ -2,6 +2,7 @@
 import contextlib
 import http.client
 import math
+import platform
 import re
 import select
 import socket
@@ -35,8 +36,19 @@ def confirm_peer(conn, expected):
     local, foreign = conn.getsockname(), conn.getpeername()
     check(local[0] == foreign[0] == LOCAL and type(expected) is int and expected > 0, "连接身份无效。")
     rows = util.run(["/usr/sbin/netstat", "-anv", "-p", "tcp"], timeout=2)
-    check(rows.returncode == 0 and not rows.stderr and owner(rows.stdout, foreign[1], local[1]) == expected,
-          "无法确认本地连接归属，拒绝转发。")
+    failure = "无法确认本地连接归属，拒绝转发。"
+    check(rows.returncode == 0 and not rows.stderr and isinstance(rows.stdout, str), failure)
+    if rows.stdout:
+        check(owner(rows.stdout, foreign[1], local[1]) == expected, failure)
+    else:
+        # The macOS 27 guest returned success but no inventory or header.
+        # An error, conflicting row, partial output or unknown schema is final.
+        check(platform.mac_ver()[0].split(".")[0] == "27", failure)
+        files = util.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(expected), "-iTCP",
+                          "-sTCP:ESTABLISHED", "-Fpfn"], timeout=2)
+        check(files.returncode == 0 and not files.stderr and tcp_inventory.descriptor_match(
+            files.stdout, expected, foreign[1], local[1]), failure)
+    check(conn.getsockname() == local and conn.getpeername() == foreign, failure)
 
 
 def _remaining(budget):

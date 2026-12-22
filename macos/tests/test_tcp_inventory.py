@@ -11,9 +11,62 @@ HEADER = ("Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txb
 ROW = ("tcp4 0 0 127.0.0.1.3128 127.0.0.1.48031 ESTABLISHED 30 50 1024 1024 "
        "Test Core:345 00002 00000000 0000000000001aaa 00000000 00000000 1 1 000000\n")
 PAIR = ("127.0.0.1.3128", "127.0.0.1.48031")
+FILES = "p345\nf7\nn127.0.0.1:3128->127.0.0.1:48031\n"
+REVERSE = "f8\nn127.0.0.1:48031->127.0.0.1:3128\n"
 
 
 class TCPInventory(unittest.TestCase):
+    def test_exact_process_one_descriptor_and_one_direction(self):
+        match = tcp_inventory.descriptor_match
+        self.assertTrue(match(FILES + REVERSE, 345, 3128, 48031))
+        self.assertTrue(match(FILES + REVERSE, 345, 48031, 3128))
+        self.assertFalse(match(FILES, 345, 48031, 3128))
+        self.assertFalse(match(FILES, 346, 3128, 48031))
+        for data in (None, "", FILES[:-1], FILES.replace("f7\n", ""), FILES.replace("p345", "p0345"),
+                     FILES + REVERSE.replace("f8", "f7"), FILES + "p123\n" + REVERSE,
+                     FILES.replace("48031", "48031 (ESTABLISHED)"), FILES + "f4\n",
+                     FILES + FILES[5:].replace("f7", "f3"), FILES.replace("f7", "f-1"),
+                     FILES.replace("127.0.0.1:", "127.0.0.2:"), FILES + "\n"):
+            self.assertFalse(match(data, 345, 3128, 48031))
+
+    def test_empty_table_on_27_requires_exact_established_fd(self):
+        sock = Mock()
+        sock.getpeername.return_value = (tunnel.LOCAL, 3128)
+        sock.getsockname.return_value = (tunnel.LOCAL, 48031)
+        empty = subprocess.CompletedProcess([], 0, "", "")
+        proof = subprocess.CompletedProcess([], 0, FILES, "")
+        with patch.object(tunnel.platform, "mac_ver", return_value=("27.0.1", (), "")), \
+                patch.object(tunnel.util, "run", side_effect=[empty, proof]) as run:
+            tunnel.confirm_peer(sock, 345)
+            run.assert_called_with(["/usr/sbin/lsof", "-nP", "-a", "-p", "345", "-iTCP",
+                                    "-sTCP:ESTABLISHED", "-Fpfn"], timeout=2)
+        for status, fields, err in ((0, "", ""), (0, FILES, "partial"), (1, FILES, ""),
+                                    (0, FILES.replace("p345", "p987"), "")):
+            with patch.object(tunnel.platform, "mac_ver", return_value=("27.0", (), "")), \
+                    patch.object(tunnel.util, "run", side_effect=[empty, subprocess.CompletedProcess(
+                        [], status, fields, err)]), self.assertRaises(Refused):
+                tunnel.confirm_peer(sock, 345)
+        sock.getpeername.side_effect = [(tunnel.LOCAL, 3128), (tunnel.LOCAL, 3129)]
+        with patch.object(tunnel.platform, "mac_ver", return_value=("27.0", (), "")), \
+                patch.object(tunnel.util, "run", side_effect=[empty, proof]), self.assertRaises(Refused):
+            tunnel.confirm_peer(sock, 345)
+
+    def test_no_alternative_after_an_error_or_disagreement(self):
+        sock = Mock()
+        sock.getpeername.return_value = (tunnel.LOCAL, 3128)
+        sock.getsockname.return_value = (tunnel.LOCAL, 48031)
+        for version, status, data, err in (
+                ("26", 0, "", ""), ("", 0, "", ""), ("27", 1, "", ""), ("27", 0, "", "warning"),
+                ("27", 0, HEADER, ""), ("27", 0, " ", ""), ("27", 0, "unsupported\n", ""),
+                ("27", 0, HEADER + ROW + ROW, ""), ("27", 0, HEADER + ROW.replace("345 ", "987 "), "")):
+            with patch.object(tunnel.platform, "mac_ver", return_value=(version, (), "")), \
+                    patch.object(tunnel.util, "run", return_value=subprocess.CompletedProcess(
+                        [], status, data, err)) as run, self.assertRaises(Refused):
+                try:
+                    tunnel.confirm_peer(sock, 345)
+                finally:
+                    run.assert_called_once()
+
     def test_exact_owner_with_spaces_or_hidden_name(self):
         for label in ("Test Core:345", "Test 12 Core:345", "Test  345:345", ":345"):
             table = HEADER + ROW.replace("Test Core:345", label)
