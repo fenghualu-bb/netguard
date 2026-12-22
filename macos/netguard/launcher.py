@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -29,11 +30,53 @@ def executable(code):
     return path
 
 
+def image_stamp(path, code):
+    """Detect routine updates across codesign, route checks and slow launch setup.
+
+    The root directory inode alone does not change on an in-place update.
+    This is a veto on stale preflight, not an atomic signed execution primitive.
+    """
+    records = []
+    invalid = "无法确认启动程序和辅助程序版本。"
+
+    def record(item, directory=False):
+        info = item.lstat()
+        check(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode), invalid)
+        records.append((item, info.st_dev, info.st_ino, info.st_size, info.st_mode,
+                        info.st_ctime_ns, info.st_mtime_ns))
+
+    def bundle(root):
+        contents = root / "Contents"
+        macos = contents / "MacOS"
+        record(root, True)
+        record(contents, True)
+        record(contents / "Info.plist")
+        record(macos, True)
+        record(macos / root.stem)
+
+    try:
+        if code:
+            record(path)
+        else:
+            bundle(path)
+            frameworks = path / "Contents/Frameworks"
+            record(frameworks, True)
+            for item in sorted(frameworks.iterdir()):
+                if item.name.startswith("Claude Helper") and item.suffix == ".app":
+                    bundle(item)
+        return tuple(records)
+    except OSError:
+        raise Refused(invalid) from None
+
+
 def verify_signature(path, code):
+    before = image_stamp(path, code)
     identifier = "com.anthropic.claude-code" if code else "com.anthropic.claudefordesktop"
     result = util.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + REQUIREMENT % identifier,
                        str(path)], timeout=30)
     check(result.returncode == 0, "无法确认 Anthropic 原版签名。请保留已有的启动包装器，不要覆盖它。")
+    check(image_stamp(path, code) == before, "签名检查期间程序已变化，请重试。")
+    return before
 
 
 def desktop_running(gate):
@@ -170,15 +213,19 @@ def prepare(gate, code):
         check(str(APP) in gate.cfg["claude_app_paths"], "标准桌面版未加入当前保护范围。")
         check_desktop_idle(gate)
     path = executable(code)
-    before = path.stat()
-    verify_signature(path, code)
+    signed = verify_signature(path, code)
+
+    def check_image():
+        check(executable(code) == path and image_stamp(path, code) == signed,
+              "核验期间程序已变化，请重试。")
+
     gate.refresh()
     before_launch = tunnel.check_exit(gate)
-    check(os.path.samestat(before, executable(code).stat()), "核验期间程序已变化，请重试。")
+    check_image()
     if not code:
         gate.refresh()
         check_desktop_idle(gate)
-    return path, before_launch
+    return path, lambda current: before_launch(current, check_image=check_image)
 
 
 def main(target, args):

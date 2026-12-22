@@ -13,7 +13,7 @@ import stat
 import threading
 import time
 
-from . import config, paths, policy, probes, procs, quick, util
+from . import config, paths, policy, probes, procs, quick, tcp_inventory, util
 from .inspection import Inspector
 
 BUDGET = 4.0
@@ -95,24 +95,12 @@ def _profile(probe):
 
 def _peers(table, pid, physical, ports):
     """Only confirmed bidirectional sockets may bootstrap firewall permissions."""
-    owner = None
     seen, live, sources = set(), set(), set()
-    for line in table.splitlines():
-        row = line.split()
-        if not row:
+    for conn in tcp_inventory.established(table):
+        if conn.pid != pid:
             continue
-        if row[0] == "Proto":
-            # 'Local Address' and 'Foreign Address' each occupy a single field.
-            owner = next(row.index(k) - 2 for k in ("process:pid", "pid") if k in row)
-            rx, tx = row.index("rxbytes") - 2, row.index("txbytes") - 2
-            continue
-        if not row[0].startswith("tcp") or row[5:6] != ["ESTABLISHED"]:
-            continue
-        _require(owner is not None and owner >= 6 and len(row) > owner)
-        if row[owner].rsplit(":", 1)[-1] != str(pid):
-            continue
-        src = row[3].rsplit(".", 1)[0]
-        dest, raw_port = row[4].rsplit(".", 1)
+        src = conn.local.rsplit(".", 1)[0]
+        dest, raw_port = conn.remote.rsplit(".", 1)
         port = int(raw_port)
         if ipaddress.ip_address(src).is_loopback:
             continue
@@ -120,11 +108,11 @@ def _peers(table, pid, physical, ports):
             # Old DoH sockets may remain ESTABLISHED after PF revocation.
             # Never include any such endpoint in the candidate permissions.
             continue
-        _require(row[0] == "tcp4" and physical.get(src) and _source(src) and _public(dest)
+        _require(conn.family == "tcp4" and physical.get(src) and _source(src) and _public(dest)
                  and 1024 < port <= 65535 and port not in (5353, 5355) and port in ports)
         pair = dest, port
         seen.add(pair)
-        if int(row[rx]) > 0 and int(row[tx]) > 0:
+        if conn.rx > 0 and conn.tx > 0:
             live.add(pair)
         sources.add((physical[src], src))
     _require(0 < len(seen) <= 8 and len(sources) == 1 and len({port for _, port in seen}) == 1)

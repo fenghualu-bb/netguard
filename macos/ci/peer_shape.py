@@ -3,7 +3,7 @@
 LOOP = "127.0.0.1"
 HEADERS = frozenset(("Proto Recv-Q Send-Q Local Foreign Address (state) State rxbytes txbytes "
                      "rhiwat shiwat pid process:pid epid eprocess:epid process eprocess "
-                     "PID Process flags options rtime").split())
+                     "PID Process flags options rtime state gencnt flags1 usecnt rtncnt fltrs").split())
 
 
 def schema(table, remote, local, expected):

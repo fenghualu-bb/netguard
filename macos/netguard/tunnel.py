@@ -9,7 +9,7 @@ import ssl
 import threading
 import time
 
-from . import claude, exit_proof, util
+from . import claude, exit_proof, tcp_inventory, util
 from .launch_gate import check, Refused
 
 LOCAL = "127.0.0.1"
@@ -23,28 +23,19 @@ SUSPEND_GAP = 0.25
 
 def owner(table, local, foreign):
     """Match the exact connected socket, never the listener or a process name."""
-    column = None
-    result = []
-    for line in table.splitlines():
-        row = line.split()
-        if not row:
-            continue
-        if row[0] == "Proto":
-            # Local Address and Foreign Address take one field each in the data.
-            column = next((row.index(key) - 2 for key in ("process:pid", "pid") if key in row), None)
-        if (column is None or len(row) <= column or column < 6 or row[0] != "tcp4"
-                or row[3:6] != [LOCAL + "." + str(local), LOCAL + "." + str(foreign), "ESTABLISHED"]):
-            continue
-        pid = row[column].rsplit(":", 1)[-1]
-        result.append(int(pid) if pid.isdigit() else None)
-    return result[0] if len(result) == 1 else None
+    pair = (LOCAL + "." + str(local), LOCAL + "." + str(foreign))
+    try:
+        peer, = tcp_inventory.established(table, pair)
+    except ValueError:
+        return None
+    return peer.pid if peer.family == "tcp4" and peer.pid > 0 else None
 
 
 def confirm_peer(conn, expected):
     local, foreign = conn.getsockname(), conn.getpeername()
     check(local[0] == foreign[0] == LOCAL and type(expected) is int and expected > 0, "连接身份无效。")
     rows = util.run(["/usr/sbin/netstat", "-anv", "-p", "tcp"], timeout=2)
-    check(rows.returncode == 0 and owner(rows.stdout, foreign[1], local[1]) == expected,
+    check(rows.returncode == 0 and not rows.stderr and owner(rows.stdout, foreign[1], local[1]) == expected,
           "无法确认本地连接归属，拒绝转发。")
 
 
@@ -152,7 +143,7 @@ def check_exit(gate):
     lock = threading.Lock()
     spent = False
 
-    def before_launch(current):
+    def before_launch(current, *, check_image=None):
         nonlocal spent
         with lock:
             check(not spent, "本次启动核验不可重复使用。")
@@ -161,6 +152,8 @@ def check_exit(gate):
         _remaining(budget)
         gate.verify()
         check(_binding(gate) == binding, "启动前出口或代理发生变化。")
+        if check_image is not None:
+            check_image()
         _remaining(budget)
 
     return before_launch

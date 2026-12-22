@@ -222,12 +222,19 @@ class LaunchGate(unittest.TestCase):
 
     @contextlib.contextmanager
     def as_user(self):
+        self.bundle = self.root / "Claude.app"
+        self.helper = self.bundle / "Contents/Frameworks/Claude Helper.app"
+        for app in (self.bundle, self.helper):
+            contents = app / "Contents"
+            (contents / "MacOS").mkdir(parents=True, exist_ok=True)
+            (contents / "Info.plist").write_bytes(b"fixture")
+            (contents / "MacOS" / app.stem).write_bytes(b"fixture")
         with mock.patch.object(os, "getuid", return_value=501), mock.patch.object(os, "geteuid", return_value=501), \
                 mock.patch.object(launcher.control, "console_uid", return_value=501), \
                 mock.patch.object(self.p, "user_home", return_value=FIXTURE_HOME, create=True), \
                 mock.patch.object(launcher.probes, "find_claude_apps", return_value=[]), \
                 mock.patch.object(launcher, "Gate", return_value=self.gate), \
-                mock.patch.object(launcher, "executable", return_value=Path(paths.CONFIG)), \
+                mock.patch.object(launcher, "executable", return_value=self.bundle), \
                 mock.patch.object(util, "run") as run, contextlib.redirect_stdout(io.StringIO()):
             run.return_value.returncode = 0
             self.p.procs = [{"uid": 501, "comm": "/bin/sh"}]
@@ -237,7 +244,7 @@ class LaunchGate(unittest.TestCase):
         with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
             self.assertEqual(launcher.launch("desktop", []), 0)
             trace.assert_called_once_with(self.gate)
-            trace.return_value.assert_called_once_with(self.gate)
+            trace.return_value.assert_called_once_with(self.gate, check_image=mock.ANY)
             self.assertEqual(run.call_args_list[-1].args[0][-2:],
                              ["--args", "--proxy-server=http://127.0.0.1:7890"])
             self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign", "/usr/bin/open"])
@@ -261,7 +268,7 @@ class LaunchGate(unittest.TestCase):
                 launcher.launch("desktop", [])
             with self.assertRaises(Refused):
                 launcher.launch("other", [])
-            trace.return_value.assert_called_once_with(self.gate)
+            trace.return_value.assert_called_once_with(self.gate, check_image=mock.ANY)
             self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign"])
 
     def test_lock_while_verifying_signature(self):
@@ -272,6 +279,55 @@ class LaunchGate(unittest.TestCase):
             run.side_effect = lock
             with self.assertRaises(Refused):
                 launcher.launch("desktop", [])
+            self.assertEqual(run.call_count, 1)
+
+    def test_in_place_update_during_codesign_never_probes_or_opens(self):
+        with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
+            def changed(*args, **kw):
+                (self.bundle / "Contents/MacOS/Claude").write_bytes(b"new main")
+                return subprocess.CompletedProcess([], 0)
+            run.side_effect = changed
+            with self.assertRaisesRegex(Refused, "签名检查期间"):
+                launcher.launch("desktop", [])
+            self.assertEqual(run.call_count, 1)
+            trace.assert_not_called()
+
+    def test_helper_plist_or_main_changed_at_dispatch_never_opens(self):
+        for part in ("Contents/Info.plist", "Contents/MacOS/Claude",
+                     "Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper"):
+            with self.subTest(part=part), self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
+                def late(current, *, check_image):
+                    (self.bundle / part).write_bytes(b"new version")
+                    check_image()
+                trace.return_value.side_effect = late
+                with self.assertRaisesRegex(Refused, "核验期间"):
+                    launcher.launch("desktop", [])
+                self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign"])
+
+    def test_missing_helper_or_symlink_is_not_an_image_stamp(self):
+        with self.as_user() as run:
+            stub = self.helper / "Contents/MacOS/Claude Helper"
+            stub.unlink()
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            stub.symlink_to(self.bundle / "Contents/MacOS/Claude")
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            run.assert_not_called()
+
+    def test_code_replacement_after_relay_setup_is_refused(self):
+        with self.as_user() as run, mock.patch.object(os, "access", return_value=True), \
+                mock.patch.object(tunnel, "check_exit") as trace:
+            path = self.root / "fixture-cli"
+            path.write_bytes(b"fixture")
+            launcher.executable.return_value = path
+            trace.return_value.side_effect = lambda current, *, check_image: check_image()
+            _, final = launcher.prepare(self.gate, True)
+            replacement = self.root / "updated"
+            replacement.write_bytes(b"fixture")
+            replacement.replace(path)
+            with self.assertRaisesRegex(Refused, "核验期间"):
+                final(self.gate)
             self.assertEqual(run.call_count, 1)
 
     def test_existing_desktop_refused(self):

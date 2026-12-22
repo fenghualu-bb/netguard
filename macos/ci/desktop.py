@@ -210,7 +210,11 @@ def exercise(core, port, pid, upstream, tmp):
     require(TRACE in upstream.confirmed, 'bidirectional guest proxy trace')
     print('PASS real FlClash mixed port and upstream HTTPS')
     mark('official logged-out client, app-only proxy, no system settings')
-    launcher.verify_signature(BUNDLE, False)
+    signed = launcher.verify_signature(BUNDLE, False)
+    require(any(entry[0].parent.name == 'MacOS' and entry[0].name.startswith('Claude Helper')
+                for entry in signed) and launcher.image_stamp(BUNDLE, False) == signed,
+            'main and helper identity')
+    print('PASS original Desktop main and helper version records stable across signature check')
     env = {k: os.environ[k] for k in ('USER', 'HOME', 'LOGNAME', 'SHELL', 'TMPDIR', 'PATH', 'LANG') if k in os.environ}
     app = subprocess.Popen([str(BUNDLE / 'Contents/MacOS/Claude'), '--proxy-server=' + proxy],
                            env=env, cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

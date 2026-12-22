@@ -17,6 +17,44 @@ from netguard.launch_gate import Gate, Refused
 from peer_shape import schema
 
 
+def refused_peer_control(case):
+    """A real loopback accept with the right tuple but a different expected owner."""
+    confirm = tunnel.confirm_peer
+    with contextlib.ExitStack() as scope:
+        server = scope.enter_context(socket.socket())
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        server.settimeout(3)
+        wrong = mock.Mock(port=server.getsockname()[1], pid=os.getppid())
+        case.assertTrue(wrong.pid > 0 and wrong.pid != os.getpid())
+        accepted = []
+
+        def after_accept(sock, pid):
+            peer = scope.enter_context(server.accept()[0])
+            peer.settimeout(2)
+            case.assertEqual(peer.getpeername(), sock.getsockname())
+            a, b = wrong.port, sock.getsockname()[1]
+            for flags in ("-anv", "-anvlW"):
+                result = tunnel.util.run(["/usr/sbin/netstat", flags, "-p", "tcp"], timeout=2)
+                case.assertTrue(result.returncode == 0 and not result.stderr)
+                for left, right in ((a, b), (b, a)):
+                    if tunnel.owner(result.stdout, left, right) != os.getpid():
+                        print("OBS rejected accepted fixture", flags,
+                              schema(result.stdout, left, right, os.getpid()), flush=True)
+                        case.fail("accepted loopback identity was not confirmed")
+            confirm(sock, os.getpid())
+            accepted.append(peer)
+            return confirm(sock, pid)
+
+        with mock.patch.object(tunnel, "confirm_peer", after_accept):
+            with case.assertRaisesRegex(Refused, "连接归属"):
+                tunnel.connect(wrong, "api.anthropic.com")
+        wrong.verify.assert_not_called()
+        case.assertEqual(len(accepted), 1)
+        case.assertEqual(accepted[0].recv(32), b"")
+    print("PASS both TCP layouts in both directions, wrong expected PID received zero CONNECT bytes", flush=True)
+
+
 def measured_check(gate, port):
     """Explain guest PID refusals without printing an address or changing a verdict."""
     confirm, owner = tunnel.confirm_peer, tunnel.owner
@@ -55,6 +93,7 @@ def measured_check(gate, port):
 def verify_relay(case, tmp, client_env, arguments):
     case.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
     case.assertNotEqual(os.geteuid(), 0)
+    refused_peer_control(case)
     home = tmp / "relay"
     home.mkdir(mode=0o700)
     # A throwaway self-signed test certificate, trusted only by the two test clients.
@@ -72,7 +111,8 @@ def verify_relay(case, tmp, client_env, arguments):
     server.set_alpn_protocols(["http/1.1"])
     client = ssl.create_default_context(cafile=pem)
     binary = tmp / "claude"
-    launcher.verify_signature(binary, True)
+    signed = launcher.verify_signature(binary, True)
+    case.assertTrue(len(signed) == 1 and signed == launcher.image_stamp(binary, True))
     with socket.socket() as proxy:
         proxy.bind(("127.0.0.1", 0))
         proxy.listen(16)
@@ -195,6 +235,11 @@ def verify_relay(case, tmp, client_env, arguments):
                 case.assertEqual(observed, ["connect", "tls", "trace"])
                 print("PASS expired TLS pair denied before exec, replay refused with green daemon", flush=True)
                 final = measured_check(gate, port)
+
+            def unchanged():
+                case.assertTrue(launcher.image_stamp(binary, True) == signed)
+                observed.append("image")
+
             print("PASS loopback CONNECT, peer PID check, TLS and two fresh simulated egress echoes", flush=True)
             original = subprocess.Popen
 
@@ -206,7 +251,8 @@ def verify_relay(case, tmp, client_env, arguments):
                 sp.Popen = quiet
                 sp.TimeoutExpired = subprocess.TimeoutExpired
                 with case.assertRaises(Refused):
-                    launcher.supervise(gate, binary, arguments(), final)
+                    launcher.supervise(gate, binary, arguments(),
+                                       lambda current: final(current, check_image=unchanged))
                 with case.assertRaisesRegex(Refused, "不可重复"):
                     final(gate)
             worker.join(timeout=6)
@@ -215,6 +261,7 @@ def verify_relay(case, tmp, client_env, arguments):
             timer.cancel()
             print("Local mock stages:", observed, "errors:", errors, flush=True)
         case.assertEqual(observed[:6], ["connect", "tls", "trace"] * 2)
+        case.assertEqual(observed[6:7], ["image"])
         case.assertEqual(observed[-3:], ["connect", "tls", "post"])
         case.assertTrue(cut.is_set() and not worker.is_alive() and not errors)
         case.assertTrue(probe_stalled.is_set())

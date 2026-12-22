@@ -100,6 +100,22 @@ class Preflight(unittest.TestCase):
             sock.return_value.sendall.assert_not_called()
             sock.return_value.close.assert_called_once()
 
+    def test_expiry_or_update_in_final_image_check_consumes_the_proof(self):
+        with mock.patch.object(proof, "time") as clock:
+            for slow in (False, True):
+                clock.monotonic.return_value, clock.time.return_value = 100, 1000
+                final = self.run_pair(reply(ONE), reply(TWO))
+
+                def verify_image():
+                    if not slow:
+                        raise Refused("updated")
+                    clock.monotonic.return_value, clock.time.return_value = 105, 1005
+
+                with self.assertRaisesRegex(Refused, "已过期" if slow else "updated"):
+                    final(self.gate, check_image=verify_image)
+                with self.assertRaisesRegex(Refused, "不可重复"):
+                    final(self.gate)
+
     def test_late_final_connect_fragment_cannot_extend_the_deadline(self):
         with mock.patch.object(proof, "time") as clock:
             clock.monotonic.return_value, clock.time.return_value = 100, 1000
