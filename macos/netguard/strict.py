@@ -122,7 +122,8 @@ def migrate_enrollment(cfg):
 def enroll(svc, digest):
     with util.StateLock():
         svc.reload_config()
-        if (os.path.lexists(path("maintenance")) or mode(snapshots.read()[0]) != "off"
+        state, guard = snapshots.read()
+        if (os.path.lexists(path("maintenance")) or mode(state) != "off"
                 or svc._config_error or not target(svc.cfg, digest)):
             raise Refused("请先核对原白名单中的唯一固定目标。")
         try:
@@ -134,6 +135,10 @@ def enroll(svc, digest):
         # An interruption between writes leaves a veto, never an unbound launch.
         if witness is None:
             util.write_text(path("bound"), digest + "\n", mode=0o600)
+        # Remember only the requirement. Even loss of both private files
+        # must not silently select legacy release or resurrect a grant.
+        state["release_requires_target"] = True
+        snapshots.commit(state, guard)
         util.write_text(path("target"), digest + "\n", mode=0o600)
         if target(svc.cfg) != target(svc.cfg, digest):
             raise Refused("未能核实指定出口登记。")

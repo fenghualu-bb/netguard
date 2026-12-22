@@ -42,6 +42,15 @@ class PacketCountTests(unittest.TestCase):
                 self.runner.return_value = result(rc, text)
                 self.pf.packet_count("ng_block_all")
 
+    def test_one_complete_observation_for_multiple_labels(self):
+        self.runner.return_value = result(0, "gate 10 1\ngate 9 3\nother 9 8\ngate_old 1 5\n")
+        self.assertEqual(self.pf.packet_counts(("other", "gate")), [8, 4])
+        self.runner.assert_called_once()
+        for bad in ("", "other 9 -1", "other 7 1\nother 9 ?"):
+            self.runner.return_value = result(0, "gate 12 4\n" + bad)
+            with self.assertRaises(pfrules.PFError):
+                self.pf.packet_counts(("gate", "other"))
+
     def test_existing_probe_remains_pinned_and_discards_response(self):
         probe = probes.Probes({}, runner=self.runner)
         self.runner.return_value = result(7, "000")

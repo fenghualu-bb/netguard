@@ -1069,6 +1069,10 @@ class Service:
         # A second fsync for the legacy guard copy must not delay signals.
         with snapshots.committed_restriction(state, guard):
             killed = self.kill_claude()
+        # Older installations may not have been migrated yet. Never delay
+        # the restrictive commit or process signals to read enrollment files.
+        if "enrollment_stamp" in guard["observations"] or strict.current_stamp() is not None:
+            state["release_requires_target"] = True
         if before:
             # Never let the isolation reload hide a broken baseline. A failed
             # read cancels recovery only, it must not interrupt enforcement.
@@ -1187,14 +1191,27 @@ class Service:
         The on-disk state keeps enforcing isolation until verified commit.
         """
         self._require_admin_mode(state, release=kind == "release")
+        if kind == "auto" and guard["manual_required"]:
+            raise UserError("已有人工锁定，拒绝自动解除")
         if not state["killswitch"] or state["pending"]:
             raise UserError("断网保护未开启或正在切换，拒绝解除隔离")
         if self._config_error:
             raise UserError(self._config_error)
+        registered = strict.registration(self.cfg)
+        if registered[0] is not None or "enrollment_stamp" in guard["observations"]:
+            state["release_requires_target"] = True
         integ = self.ensure_rules(state)
         if not state["claude_block"] or not state["core_gid"]:
             raise UserError("未能核对当前隔离策略，拒绝解锁")
         findings, obs = self.observe(state, integ, require=True)
+        stamp, address = registered
+        if "release_requires_target" in state:
+            if not stamp or not address or obs.get("enrollment_stamp") != stamp:
+                findings.append(events.finding("unverified", "指定出口登记缺失、异常或已变化，保持隔离"))
+            elif any(obs.get(key) and obs[key] != address for key in ("egress", "claude_egress")):
+                findings.append(events.finding("exit_changed", "本次出口与登记目标不同，保持隔离"))
+            elif obs.get("egress") != address or obs.get("claude_egress") != address:
+                findings.append(events.finding("unverified", "未确认两个出口均为登记目标，保持隔离"))
         if self.direct_on(state) and not self._isolation_dns_current(state, obs):
             findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
         if not findings and not policy.verified(obs, self.clock()):
@@ -1223,6 +1240,9 @@ class Service:
         released = dict(guard)
         policy.clear(released)
         released["last_verified"] = obs["checked_at"]
+        if (registered != strict.registration(self.cfg) or obs.get("enrollment_stamp") != stamp
+                or not policy.verified(obs, self.clock())):
+            raise UserError("解除前指定出口登记变化或核验过期，保持隔离")
         try:
             target["rules_fp"] = self.apply_rules(target["core_gid"], target)
             if not self.integrity(target)["complete"] or not self.token_live():
@@ -1234,6 +1254,8 @@ class Service:
                     or not policy.verified(obs, self.clock()) or self._config_stamp() != self._cfg_stamp):
                 raise UserError("核验期间网络或设置发生变化，保持隔离")
             self._require_admin_mode(state, release=kind == "release")
+            if registered != strict.registration(self.cfg) or not policy.verified(obs, self.clock()):
+                raise UserError("解除期间指定出口登记变化或核验过期，保持隔离")
             snapshots.commit(target, released)
         except Exception as exc:
             # Compensate even when the final disk write failed. A process death

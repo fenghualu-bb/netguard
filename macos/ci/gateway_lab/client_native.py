@@ -11,7 +11,7 @@ import socket
 import subprocess
 import time
 
-from client_fence import LOOP, guest, require, selected
+from client_fence import LOOP, established_peer, guest, require, selected
 from client_offline import unplug
 from desktop import BUNDLE, PRIMARY
 from netguard import launcher, procs
@@ -39,23 +39,9 @@ def audit(proc, user, observed):
     return rows
 
 
-def peer_owner(proc, user, conn, observed):
+def peer_owner(proc, user, conn, observed, stage):
     rows = audit(proc, user, observed)
-    port = conn.getsockname()[1]
-    source = conn.getpeername()[1]
-    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-iTCP:" + str(port),
-                             "-sTCP:ESTABLISHED", "-Fpn"], timeout=5, capture_output=True, text=True)
-    pid = None
-    clients, servers = set(), set()
-    for line in result.stdout.splitlines():
-        if line.startswith("p"):
-            pid = int(line[1:])
-        if line == f"n{LOOP}:{source}->{LOOP}:{port}":
-            clients.add(pid)
-        if line == f"n{LOOP}:{port}->{LOOP}:{source}":
-            servers.add(pid)
-    require(result.returncode == 0 and len(clients) == 1 and servers == {os.getpid()}, "TCP peer not proven")
-    child = clients.pop()
+    child, fd = established_peer(conn, stage)
     row = rows.get(child)
     require(row and row["start"] and selected(child, user.pw_uid), "unidentified proxy client")
     current = child
@@ -74,7 +60,7 @@ def peer_owner(proc, user, conn, observed):
     live = procs.current(child)
     require(live and live["start"] == row["start"] and live["path"] == row["path"]
             and selected(child, user.pw_uid), "peer identity changed")
-    return child, row["start"]
+    return child, row["start"], fd
 
 
 def orphan_test(proc, user, peer, start):
@@ -147,7 +133,9 @@ def observe(proc, user, gate, other, live_cut, sample):
                 require(not extra and not any(h.lower().startswith((b"cookie:", b"authorization:",
                                                                    b"proxy-authorization:")) for h in fields),
                         "unexpected early data or authentication")
-                owner, start = peer_owner(proc, user, conn, observed)
+                stage = "control" if not tls else "denial" if not denied else "new session"
+                original = peer_owner(proc, user, conn, observed, stage)
+                owner, start, _ = original
                 if not tls:
                     live_rows = tree(user)
                     helpers = [row for row in live_rows if row["pid"] != proc.pid]
@@ -178,17 +166,21 @@ def observe(proc, user, gate, other, live_cut, sample):
                     require(not sample("route") and not sample("observer"), "interrupted path accepted")
                     require(not sample("mismatch") and not sample("missing"), "stale enrollment accepted")
                     require(not sample("crash"), "dead fixture writer accepted")
-                    require((owner, start) == peer_owner(proc, user, conn, observed), "owner changed during denial")
+                    require(original == peer_owner(proc, user, conn, observed, "before refusal"),
+                            "owner changed during denial")
                     require(not select.select([conn], [], [], .1)[0], "data before permission")
                     conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     require(conn.recv(1) == b"", "TLS after refusal")
                     denied = True
-                else:
+                    # Finish recovery outside the lifetime of the next
+                    # accepted CONNECT. The denied connection is already EOF.
                     require(sample("restored"), "missing new-session control")
-                    require((owner, start) == peer_owner(proc, user, conn, observed), "owner changed before cut")
+                else:
+                    require(original == peer_owner(proc, user, conn, observed, "before veto"),
+                            "owner changed before cut")
 
                     def verify_pending():
-                        require((owner, start) == peer_owner(proc, user, conn, observed),
+                        require(original == peer_owner(proc, user, conn, observed, "after veto"),
                                 "signed Desktop peer no longer established at challenge")
 
                     live_cut(conn, b"HTTP/1.1 200 Connection established\r\n\r\n", verify_pending)

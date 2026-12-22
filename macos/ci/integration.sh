@@ -66,6 +66,8 @@ if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REPOSITORY:-}" = fenghualu
    [ "${GITHUB_REF:-}" = refs/heads/codex/single-egress-independent-20261222 ]; then
     check "真实路由通知在双出口检查中撤销旧连接，恢复只接受新连接" /usr/bin/python3 -IB "$HERE/route_approval.py"
     check "测试接口关闭后普通网络仍可用" net_ok
+    check "指定出口不符时拒绝解除，登记被替换时恢复真实 PF 隔离和地址表" /usr/bin/python3 -IB "$HERE/pf_release_guest.py"
+    check "登记解除演练后普通网络仍可用" net_ok
 fi
 
 # ------------------------------------------------------------------------------

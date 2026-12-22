@@ -129,7 +129,7 @@ def print_status(status, out=print):
 
 
 def _init_config():
-    state, _ = snapshots.read()
+    state, guard = snapshots.read()
     if strict.mode(state) != "off":
         raise UserError("高级防护正在运行或待核实。")
     if os.path.exists(paths.CONFIG):
@@ -143,6 +143,9 @@ def _init_config():
             cfg = config.load()  # validates the kept configuration
             print("保留现有配置 %s" % paths.CONFIG)
         strict.migrate_enrollment(cfg)
+        if strict.current_stamp() is not None and state.get("release_requires_target") is not True:
+            state["release_requires_target"] = True
+            snapshots.commit(state, guard)
         return 0
     cfg = config.validate({})
     user = os.environ.get("NETGUARD_INSTALL_USER") or ""

@@ -292,8 +292,8 @@ class Inspector:
                 f.append(events.finding("proxy_down", "无法确认已授权代理内核的本机监听端口"))
         if len(cores) > 1 and not fl.get("ambiguous"):
             f.append(events.finding("core", "未确认唯一运行的代理内核"))
-        # This metadata only narrows consumer permissions. Losing it must
-        # never change the existing firewall or ordinary allow-list decision.
+        # Used by controlled consumers and checked release. No change to
+        # routine allow-list decisions or the ordinary firewall rules.
         if stamp and stamp == self.enrollment():
             obs["enrollment_stamp"] = stamp
             if self.watch_stamp:

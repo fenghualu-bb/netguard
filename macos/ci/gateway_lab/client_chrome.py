@@ -131,26 +131,11 @@ def guest(tmp):
     return runner
 
 
-def check_owner(proc, runner, connection, verified):
+def check_owner(proc, runner, connection, verified, stage="Chrome request"):
     from netguard import procs
-    from client_fence import selected
+    from client_fence import established_peer, selected
 
-    dest = connection.getsockname()[1]
-    source = connection.getpeername()[1]
-    output = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-iTCP:" + str(dest),
-                             "-sTCP:ESTABLISHED", "-Fpn"], capture_output=True, timeout=5, text=True)
-    clients, servers = set(), set()
-    pid = None
-    for line in output.stdout.splitlines():
-        if line.startswith("p"):
-            pid = int(line[1:])
-        elif line == f"n{LOOP}:{source}->{LOOP}:{dest}":
-            clients.add(pid)
-        elif line == f"n{LOOP}:{dest}->{LOOP}:{source}":
-            servers.add(pid)
-    require(output.returncode == 0 and len(clients) == 1 and servers == {os.getpid()},
-            "Chrome socket pair not established")
-    child = clients.pop()
+    child, fd = established_peer(connection, stage)
     rows = {r["pid"]: r for r in procs.snapshot()}
     row = rows.get(child)
     require(row and row["uid"] == runner.pw_uid and row["gid"] != runner.pw_gid and row["start"],
@@ -185,7 +170,7 @@ def check_owner(proc, runner, connection, verified):
     require(current and current["start"] == row["start"] and current["path"] == row["path"]
             and selected(child, runner.pw_uid),
             "Chrome peer identity changed")
-    return main["start"], child, row["start"], path
+    return main["start"], child, row["start"], path, fd
 
 
 def reply(code, body=b""):
@@ -273,7 +258,7 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                         # prior approval. Only the local control hosts can
                         # complete CONNECT, even in a faulty test sequence.
                         permitted = event not in events and sample(tests[event])
-                        require(original == check_owner(proc, runner, conn, verified),
+                        require(original == check_owner(proc, runner, conn, verified, "Chrome decision"),
                                 "different Chrome peer at CONNECT decision")
                         if permitted:
                             require(event in ("control", "restored"), "web target received approval")
@@ -296,7 +281,7 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                             original = check_owner(proc, runner, conn, verified)
 
                             def recheck():
-                                require(original == check_owner(proc, runner, conn, verified),
+                                require(original == check_owner(proc, runner, conn, verified, "Chrome after veto"),
                                         "different Chrome peer at offline WebSocket challenge")
 
                             # Keys are sockets. Values contain only the bytes

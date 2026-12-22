@@ -95,16 +95,18 @@ def fixed_service(case, *, second_entry=False):
         def is_global(self):
             return str(self) == address
 
-    publish = svc._publish
+    def synthetic_address(operation):
+        def run(*args, **kwargs):
+            case.assertEqual(Path(paths.STATE).parent, root)
+            # Only publication and checked release in this temporary service
+            # may classify the documentation IP as global. The files, matching,
+            # release gate, grant and readers are real.
+            with patch.object(strict, "ipaddress", SimpleNamespace(IPv4Address=FixtureAddress)):
+                return operation(*args, **kwargs)
+        return run
 
-    def publish_fixture():
-        case.assertEqual(Path(paths.STATE).parent, root)
-        # Only this service's publication may treat the documentation IP
-        # as globally routable. Neither the grant nor its consumer is mocked.
-        with patch.object(strict, "ipaddress", SimpleNamespace(IPv4Address=FixtureAddress)):
-            return publish()
-
-    svc._publish = publish_fixture
+    svc._publish = synthetic_address(svc._publish)
+    svc._release_checked = synthetic_address(svc._release_checked)
     fixture_writer(case, svc)
     return fixtures
 

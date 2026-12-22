@@ -338,13 +338,20 @@ class PF:
 
     def packet_count(self, label):
         """Sum packet columns across IPv4 and IPv6 rules with this exact label."""
+        return self.packet_counts((label,))[0]
+
+    def packet_counts(self, labels):
+        """Read all requested labels in order from the same checked invocation."""
         text = self._pf("-a", paths.ANCHOR, "-s", "labels").stdout
         rows = [line.split() for line in (text or "").splitlines()]
-        match = [fields for fields in rows if fields and fields[0] == label]
-        if not match or any(len(fields) < 3 or not re.fullmatch(r"[0-9]{1,20}", fields[2])
-                            for fields in match):
-            raise PFError("无法读取防火墙规则包计数")
-        return sum(int(fields[2]) for fields in match)
+        counts = []
+        for label in labels:
+            match = [fields for fields in rows if fields and fields[0] == label]
+            if not match or any(len(fields) < 3 or not re.fullmatch(r"[0-9]{1,20}", fields[2])
+                                for fields in match):
+                raise PFError("无法读取防火墙规则包计数")
+            counts.append(sum(int(fields[2]) for fields in match))
+        return counts
 
     def direct_denied(self, target):
         """Read Out/Block for the exact canary, never an adjacent address or a total."""

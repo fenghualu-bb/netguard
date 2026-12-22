@@ -34,6 +34,18 @@ def require(value, label):
         raise SystemExit("FAIL isolated guest: " + label)
 
 
+def established_peer(conn, stage):
+    from client_evidence import peer_pair
+    local, remote = conn.getsockname(), conn.getpeername()
+    require(local[0] == remote[0] == LOOP, "unexpected socket family")
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-iTCP:" + str(local[1]),
+                             "-sTCP:ESTABLISHED", "-Fpfn"], timeout=5, capture_output=True, text=True)
+    try:
+        return peer_pair(result, remote[1], local[1], (os.getpid(), conn.fileno()), stage)
+    except RuntimeError as exc:
+        raise SystemExit("FAIL isolated guest: " + str(exc)) from None
+
+
 def guest():
     expected = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="push",
                     GITHUB_REPOSITORY="fenghualu-bb/netguard",
@@ -297,14 +309,14 @@ def applications(user, pf, verify, replace, gate, other, directory):
     labels = ("ng_vm_gate", "ng_vm_wrong", "ng_vm_tcp4", "ng_vm_tcp6", "ng_vm_udp4", "ng_vm_udp6")
     if ROLE == "fence-chrome":
         labels += ("ng_vm_ice",)
-    before = [pf.packet_count(label) for label in labels]
+    before = pf.packet_counts(labels)
     changes = []
     endpoint = gate.getsockname()
     report_socket = []
 
     def checkpoint():
         require(not changes, "second live transition")
-        changes.extend(pf.packet_count(k) - n for k, n in zip(labels, before))
+        changes.extend(value - n for value, n in zip(pf.packet_counts(labels), before))
 
     def narrow(conn):
         checkpoint()
@@ -321,8 +333,8 @@ def applications(user, pf, verify, replace, gate, other, directory):
                 "unexpected live socket")
         require(callable(recheck), "missing live signed client attribution")
         if ROLE == "fence-chrome":
-            hits = [pf.packet_count(k) for k in ("ng_vm_report", "ng_vm_new", "ng_vm_wrong",
-                                                 "ng_vm_tcp6", "ng_vm_offline_ice")]
+            hits = pf.packet_counts(("ng_vm_report", "ng_vm_new", "ng_vm_wrong",
+                                     "ng_vm_tcp6", "ng_vm_offline_ice"))
             print("OBS browser while down: verdict/new SYN/direct IPv4/direct IPv6/new STUN port", hits, flush=True)
             require(report_socket == [conn] and min(hits) > 0, "insufficient offline browser evidence")
         else:
