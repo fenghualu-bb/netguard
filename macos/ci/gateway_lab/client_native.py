@@ -77,9 +77,9 @@ def peer_owner(proc, user, conn, observed):
     return child, row["start"]
 
 
-def observe(proc, user, gate, other):
+def observe(proc, user, gate, other, live_cut):
     observed = set()
-    tls = denied = False
+    tls = denied = sealed = False
     deadline = time.monotonic() + 50
     try:
         while time.monotonic() < deadline:
@@ -115,13 +115,17 @@ def observe(proc, user, gate, other):
                             "client disappeared during TLS")
                     tls = True
                     print("PASS confined signed Desktop, live app-owned CONNECT and local ClientHello", flush=True)
-                else:
+                elif not denied:
                     require(not select.select([conn], [], [], .1)[0], "data before permission")
                     conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     require(conn.recv(1) == b"", "TLS after refusal")
                     denied = True
+                else:
+                    live_cut(conn, b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    audit(proc, user, observed)
+                    sealed = True
                     break
-        require(tls and denied, "missing Desktop connection evidence")
+        require(tls and denied and sealed, "missing Desktop connection evidence")
         with unplug(gate, other):
             until = time.monotonic() + 8
             while time.monotonic() < until:
@@ -134,7 +138,7 @@ def observe(proc, user, gate, other):
               proc.poll() is None, tls, denied, len(observed), flush=True)
 
 
-def run(tmp, spawn, gate, other):
+def run(tmp, spawn, gate, other, live_cut):
     user = guest()
     require(os.geteuid() == 0 and tmp.stat().st_uid == user.pw_uid and not tree(user), "existing guest process")
     launcher.verify_signature(BUNDLE, False)
@@ -143,7 +147,7 @@ def run(tmp, spawn, gate, other):
     proxies = [f"http://{LOOP}:{s.getsockname()[1]}" for s in (other, gate)]
     proc = spawn([str(BINARY), "--proxy-server=" + ",".join(proxies)], env, tmp)
     try:
-        observe(proc, user, gate, other)
+        observe(proc, user, gate, other, live_cut)
     finally:
         if proc.poll() is None and os.getpgid(proc.pid) == proc.pid:
             with contextlib.suppress(ProcessLookupError):

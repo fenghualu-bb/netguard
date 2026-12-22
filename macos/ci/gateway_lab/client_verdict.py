@@ -4,12 +4,43 @@ Only the fixed localhost listener can ever be armed. A diagnostic response
 cannot grant external forwarding or authorize TLS for any other connection.
 """
 from pathlib import Path
+import select
 import socket
 import tempfile
 
 from channel import Denied, Receiver, fixture_tls
 from client_fence import LOOP, control, guest, require
 from client_session import ClientGroup, ClientScope
+
+
+def cut_live(conn, challenge, pf, replace):
+    """A hostile local sink signals acceptance *after* an independent veto.
+
+    This fixture never connects to an upstream. A positive control with
+    the same challenge must have produced real bytes on a separate stream.
+    """
+    source = conn.getpeername()[1]
+    require(guest() and challenge in (b"HTTP/1.1 200 Connection established\r\n\r\n",
+                                      b"\x89\x02ok"), "unexpected challenge")
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
+        server, tls = fixture_tls(Path(folder))
+    with Receiver(server, "::1") as wrong:
+        veto = LocalAdmission(lambda _: replace(None, source=source), tls)
+        require(not veto.check((wrong,), None) and veto.sealed and not wrong.completed
+                and len(wrong.events) == 1 and wrong.events[0][-1] == "trace", "missing live B observation")
+        require(not select.select([conn], [], [], .1)[0], "connection closed or received early data")
+        before = pf.packet_count("ng_vm_inflight")
+        conn.sendall(challenge)
+        if select.select([conn], [], [], 1.5)[0]:
+            try:
+                require(not conn.recv(16), "client spoke after revocation")
+            except ConnectionResetError:
+                pass
+        hits = pf.packet_count("ng_vm_inflight") - before
+        print("OBS signed exact established socket PF denials after challenge", hits, flush=True)
+        require(hits > 0, "no packet on challenged tuple")
+        print("PASS live signed socket sealed by wrong-source TLS observation, "
+              "exact PF hits and no client payload at the same sink", flush=True)
 
 
 class LocalAdmission:

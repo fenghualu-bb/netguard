@@ -120,7 +120,9 @@ def isolated(port, forbidden):
             if next_gate is None:
                 require(active is not None, "already sealed")
                 if source is not None:
-                    require(pending is None, "pending tuple already set")
+                    # A previous generation's retired port stays under
+                    # default deny. Attribute hits only to this exact pair.
+                    require(pending is None or active != pending[1], "duplicate pending tuple")
                     pending = (source, active)
                 replacement = rules(active, forbidden, closed=True, pending=pending)
                 active = None
@@ -239,7 +241,7 @@ def selected(pid, uid):
     return got == size and info.pid == pid and info.uid == info.ruid == uid and info.gid == info.rgid == GID
 
 
-def applications(user, pf, verify, gate, other, directory):
+def applications(user, pf, verify, replace, gate, other, directory):
     if ROLE == "fence-chrome":
         import client_chrome as adapter
     elif ROLE == "fence-desktop":
@@ -266,8 +268,26 @@ def applications(user, pf, verify, gate, other, directory):
 
     labels = ("ng_vm_gate", "ng_vm_wrong", "ng_vm_tcp4", "ng_vm_tcp6", "ng_vm_udp4", "ng_vm_udp6")
     before = [pf.packet_count(label) for label in labels]
+    changes = []
+
+    def checkpoint():
+        require(not changes, "second live transition")
+        changes.extend(pf.packet_count(k) - n for k, n in zip(labels, before))
+
+    def live_cut(conn, challenge):
+        from client_verdict import cut_live
+        require(conn.getsockname() == gate.getsockname() and conn.getpeername()[0] == LOOP,
+                "unexpected live socket")
+        checkpoint()
+        cut_live(conn, challenge, pf, replace)
+        verify()
+
     try:
-        adapter.run(tmp, spawn, gate, other)
+        if ROLE == "fence-desktop":
+            adapter.run(tmp, spawn, gate, other, live_cut)
+            require(changes, "no signed client veto")
+        else:
+            adapter.run(tmp, spawn, gate, other)
         verify()
         require(len(children) == 1 and children[0].poll() is not None, "client still running")
     finally:
@@ -287,7 +307,8 @@ def applications(user, pf, verify, gate, other, directory):
                 time.sleep(.5)
                 break
             time.sleep(.1)
-        changes = [pf.packet_count(k) - n for k, n in zip(labels, before)]
+        if not changes:
+            checkpoint()
         print("OBS isolated application only: gate/wrong/TCP4/TCP6/UDP4/UDP6", changes, flush=True)
     require(changes[0] > 0 and changes[1] > 0, "app did not exercise both local PF decisions")
     if ROLE == "fence-chrome":
@@ -316,7 +337,7 @@ def experiment(user):
                 rotate(user, pf, checked, fresh, replace)
                 verify()
                 if ROLE != "fence-probe":
-                    applications(user, pf, verify, fresh, other, directory)
+                    applications(user, pf, verify, replace, fresh, other, directory)
 
 
 def main():
