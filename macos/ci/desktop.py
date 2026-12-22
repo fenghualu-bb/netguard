@@ -266,11 +266,26 @@ def exercise(core, port, pid, upstream, tmp):
                              str(Path(__file__).resolve().parents[1])]).returncode == 0, 'negative fixture')
         require(app.poll() is None and not (ROOT / 'state.json').exists(), 'app live before daemon')
 
+        timings = {}
+
+        def checkpoint(name):
+            timings.setdefault(name, round((time.monotonic() - t0) * 1000))
+
+        def exited():
+            if app.poll() is None:
+                return False
+            checkpoint('main')
+            return True
+
         def locked():
+            exited()
             if not (ROOT / 'state.json').exists():
                 return False
             state = json.loads((ROOT / 'state.json').read_text())
+            checkpoint('state')
             guard = state.get('guard', {})
+            if type(guard.get('duration')) in (int, float):
+                timings.setdefault('check', round(guard['duration'] * 1000))
             return (state.get('claude_block') and guard.get('lockdown') and 'egress' in guard['reason_codes']
                     and state.get('flow_grant') is None)
 
@@ -283,13 +298,19 @@ def exercise(core, port, pid, upstream, tmp):
                 require(not install.done(), 'installer stopped before daemon registration')
                 t0 = time.monotonic()
                 time.sleep(.03)
+            checkpoint('plist')
             try:
                 wait(locked, 20, 'egress-triggered lockdown')
-                wait(lambda: app.poll() is not None and not desktop(), 5, 'Desktop process tree still running')
+                checkpoint('lock')
+                wait(lambda: exited() and not desktop(), 5, 'Desktop process tree still running')
+                checkpoint('tree')
                 require(app.returncode == -9, 'enforced Desktop termination')
                 elapsed = time.monotonic() - t0
             finally:
-                # Emit only fixed booleans. No raw state, addresses or daemon logs.
+                # First observations since the original pre-plist t0, except check (daemon
+                # sampling duration). -1 means not observed. No raw state or daemon logs.
+                print('VM mismatch ms:', ' '.join('%s=%d' % (k, timings.get(k, -1))
+                      for k in ('plist', 'state', 'lock', 'main', 'tree', 'check')), flush=True)
                 if (ROOT / 'state.json').exists():
                     snap = json.loads((ROOT / 'state.json').read_text())
                     guard = snap.get('guard') or {}

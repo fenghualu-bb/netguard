@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from fakes import FakePfctl
+from fakes import FakePfctl, make_service
 from test_direct_mode import enabled
 from netguard import paths, pfrules, policy, state as snapshots, util
 from netguard.service import Service, UserError
@@ -16,6 +16,86 @@ GOOD = "203.0.113.10"
 
 def quiet(*_):
     pass
+
+
+class FirstObservation(unittest.TestCase):
+    def test_mismatch_is_committed_and_enforced_before_slow_inventory(self):
+        svc, _, probes, clock, kills, _ = make_service(self)
+        probes.tun = None
+        probes.egress_ip = BAD
+        probes.cg["fresh"] = False
+        start = clock()
+
+        def inventory():
+            state, guard, grant = snapshots.read_with_grant()
+            self.assertTrue(state["claude_block"] and guard["lockdown"] and guard["manual_required"])
+            self.assertIsNone(grant)
+            self.assertEqual(guard["observations"]["egress"], BAD)
+            self.assertEqual(guard["reason_codes"], ["egress"])
+            self.assertEqual(kills, [start])
+            clock.advance(20)
+            return []
+
+        probes.find_core = inventory
+        svc.tick()
+        state, guard, grant = snapshots.read_with_grant()
+        self.assertEqual(probes.egress_calls, 1)
+        self.assertEqual(kills, [start])
+        self.assertEqual(guard["triggers"], 1)
+        self.assertTrue(state["claude_block"] and guard["lockdown"])
+        self.assertIsNone(grant)
+        self.assertEqual(set(guard["reason_codes"]), {"egress", "core", "tun", "guard_daemon"})
+
+    def test_failed_inventory_does_not_lose_the_first_mismatch(self):
+        svc, _, probes, _, kills, _ = make_service(self)
+        probes.tun = None
+        probes.egress_ip = BAD
+        with mock.patch.object(probes, "find_core", side_effect=OSError("inventory unavailable")):
+            with self.assertRaises(OSError) as failed:
+                svc.tick()
+            svc._record_failure(failed.exception)
+        state, guard, grant = snapshots.read_with_grant()
+        self.assertTrue(state["claude_block"] and guard["lockdown"] and guard["manual_required"])
+        self.assertIn("egress", guard["reason_codes"])
+        self.assertEqual(len(kills), 1)
+        self.assertIsNone(grant)
+
+    def test_with_tun_no_claude_probe_after_isolation_and_no_duplicate_trigger(self):
+        svc, _, probes, _, kills, _ = make_service(self)
+        probes.egress_ip = BAD
+        with mock.patch.object(probes, "claude_egress", side_effect=AssertionError("already isolated")):
+            guard = svc.tick()
+            self.assertTrue(guard["lockdown"])
+            self.assertIn("claudeguard", guard["observations"])
+            self.assertIsNone(guard["observations"]["claude_egress"])
+            self.assertEqual(guard["observations"]["egress"], BAD)
+            self.assertEqual(probes.egress_calls, 1)
+            self.assertEqual(svc.tick()["triggers"], 1)
+        self.assertEqual(len(kills), 1)
+
+    def test_matching_missing_or_informational_sample_cannot_trigger_a_veto(self):
+        for check, ip in (("both", GOOD), ("both", None), ("claude", BAD)):
+            with self.subTest(check=check, ip=ip):
+                svc, _, probes, _, kills, _ = make_service(self, exit_check=check)
+                probes.egress_ip = ip
+                guard = svc.tick()
+                self.assertIn("claudeguard", guard["observations"])
+                self.assertFalse(guard["lockdown"])
+                self.assertFalse(kills)
+                self.assertIsNone(snapshots.read_with_grant()[2])
+
+    def test_verification_and_enforced_modes_require_complete_observations(self):
+        svc, _, probes, _, kills, _ = make_service(self)
+        probes.egress_ip = BAD
+        state = svc.read_state()
+        findings, obs = svc.observe(state, require=True)
+        self.assertIn("egress", [item["key"] for item in findings])
+        self.assertIn("claudeguard", obs)
+        self.assertFalse(kills)
+        for inputs, require in ((state, True), (dict(state, killswitch=True), False),
+                                (dict(state, claude_block=True), False)):
+            with self.assertRaises(ValueError):
+                svc.inspector().observe(inputs, require=require, on_ordinary_mismatch=mock.Mock())
 
 
 class GuardSafety(unittest.TestCase):

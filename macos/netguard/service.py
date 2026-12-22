@@ -712,6 +712,25 @@ class Service:
                 findings, obs = self.observe(state, integ, require=True)
             elif prefer_session:
                 findings, obs = self.inspector().observe(state, integ, continuity=True)
+            elif (not guard["last_check"] and guard["enabled"] and not guard["lockdown"]
+                  and not state["killswitch"] and not state["claude_block"] and not state["pending"]
+                  and "strict" not in state and self.checks_ordinary_exit()):
+                # A fresh installation has no firewall yet. Persist the first real veto and
+                # stop the client before inventory (including the helper's launchctl query).
+                # No partial observation reaches the grant writer, even if inventory fails.
+                def veto(finding, sample):
+                    guard.update(last_check=int(self.clock()), last_findings=[finding["text"]],
+                                 observations=dict(sample), duration=round(self.clock() - started, 1))
+                    self._lock(state, guard, [finding])
+
+                findings, obs = self.inspector().observe(state, on_ordinary_mismatch=veto)
+                if state["claude_block"]:  # veto ran under this same StateLock
+                    obs["dns_block"] = bool(state.get("dns_block"))
+                    self._watch_error = None
+                    self._lock_reasons(guard, findings)
+                    guard.update(check_error=self._config_error, observations=obs, last_findings=guard["reasons"])
+                    snapshots.commit(state, guard)
+                    return guard
             else:
                 findings, obs = self.observe(state, integ)
             self._confirm_outage(state, obs, findings)
@@ -1010,17 +1029,20 @@ class Service:
             complete = False
         return killed, bool(complete)
 
+    @staticmethod
+    def _lock_reasons(guard, findings):
+        if any(f["key"] in policy.MANUAL for f in findings):
+            guard["manual_required"] = True
+        guard.update(reasons=[f["text"] for f in findings], reason_codes=sorted({f["key"] for f in findings}))
+
     def _lock(self, state, guard, findings, *, check_base=False):
         self._timeout_recovery = None
         if self.direct_on(state) and any(f["key"] == "proxy_down" for f in findings):
             # The fast veto can arrive before the resolver has seen the outage.
             self._direct.paused = True
             domains.invalidate(state)
-        if any(f["key"] in policy.MANUAL for f in findings):
-            guard["manual_required"] = True
-        guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1,
-                     reasons=[f["text"] for f in findings], reason_codes=sorted({f["key"] for f in findings}),
-                     last_verified=0)
+        self._lock_reasons(guard, findings)
+        guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1, last_verified=0)
         killed, complete = self._restrict(state, guard, check_base=check_base)
         result = "隔离规则已核对" if complete else "网络隔离未完整核验，保留进程限制"
         if self._process_error:
