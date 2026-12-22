@@ -1,6 +1,7 @@
 """SOCKS5 and origin-bound request experiment in the isolated hosted guest."""
 import contextlib
 import errno
+import ipaddress
 import json
 import multiprocessing
 import os
@@ -12,10 +13,19 @@ import tempfile
 import time
 
 from lab import A, B, CLIENT, LAN, SINK, SITE, SITE6, THIRD, PORT, check_environment, require
-from relay_fixture import DESTINATION, LISTEN, Relay
+from relay_fixture import DESTINATION, LISTEN, REPORTS, Relay
 from channel import Denied, Driver, Receiver, fixture_tls
 
 BROKER = 61011
+INTERNAL = tuple(ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def inconsistent(binding):
+    # BND.ADDR is *never* evidence of the public peer. A conflicting
+    # public hint may veto the handshake. An unspecified or RFC1918
+    # bind lets only the anonymous origin checks proceed.
+    addr = ipaddress.IPv4Address(binding)
+    return binding != A and not addr.is_unspecified and not any(addr in net for net in INTERNAL)
 
 
 def read(sock, length):
@@ -68,7 +78,7 @@ def client_worker(pipe, tls):
     def dial():
         sock, reported = connect()
         reports.append(reported)
-        if reported != A:
+        if inconsistent(reported):
             sock.close()
             raise Denied("different binding")
         return sock
@@ -83,7 +93,7 @@ def client_worker(pipe, tls):
                 return False
             if scenario == "expire":
                 time.sleep(.25)
-            if scenario in ("cut", "next"):
+            if scenario in ("cut", "next", "rewrite"):
                 pipe.send("barrier")
                 require(pipe.recv() == "continue", "missing synchronization")
         return True
@@ -206,7 +216,7 @@ def blocked(client, sink, relay):
             "an ordinary caller reached a receiver")
     print("PASS client UID fence: ordinary SOCKS, TCP, DNS, UDP/443 and IPv6 denied with wire control", flush=True)
 
-def cases(sender, observer, relay, client, sink):
+def cases(sender, observer, relay, client, sink, gw):
     def events(fault=None):
         observer.send(("fault", fault))
         return take(observer)
@@ -247,6 +257,17 @@ def cases(sender, observer, relay, client, sink):
     attempt("delivered", business=True)
     print("PASS actual SOCKS5: B binding refused, false A binding exposed by B trace, A reverified", flush=True)
 
+    for mode in ("zero", "inside"):
+        relay.advertise(mode)
+        relay.choose("B")
+        attempt("unverified observation", peer=B, bound=REPORTS[mode], traces=1)
+        relay.choose("A")
+        attempt("unverified observation", fault="missing", bound=REPORTS[mode], traces=1)
+        attempt("delivered", bound=REPORTS[mode], business=True)
+    relay.advertise("A")
+    print("PASS unspecified and private binding: wrong and missing echoes denied, checked A only delivered",
+          flush=True)
+
     attempt("delivered", scenario="next", business=True)
     attempt("unverified observation", peer=B, traces=1)
     relay.choose("A")
@@ -279,6 +300,32 @@ def cases(sender, observer, relay, client, sink):
     print("PASS honest origin: business at A=%d, business at B=0, verification at B=%d" %
           (total, sum(ip == B for _, ip, _ in history)), flush=True)
 
+    # Negative control outside the trusted-TCP assumption. After both
+    # observations on A, alter the test router's last-hop source *on the
+    # existing flow*. The receiver's packet socket can see a ciphertext
+    # segment even though its original TCP socket cannot accept that data.
+    sender.send(("submit", "rewrite"))
+    require(take(sender) == "barrier" and relay.stats()["active"] == 1, "missing live flow")
+    baseline, completed = events()
+    require([r[1:] for r in baseline[-2:]] == [(A, "trace"), (A, "trace")], "missing A checks")
+    start = len(sink.call("packets", THIRD))
+    gw.cmd("nft add table ip changed_source")
+    try:
+        gw.cmd("nft add chain ip changed_source wire { type filter hook postrouting priority 115 ; policy accept ; }")
+        gw.cmd(f"nft add rule ip changed_source wire oifname wan0 ip saddr {A} ip daddr {THIRD} "
+               f"tcp dport {DESTINATION[1]} counter ip saddr set {B}")
+        sender.send("continue")
+        require(take(sender) == ("channel lost or invalid", [A], 5), "rewrite survived or retried")
+        time.sleep(.1)
+        wire = sink.call("packets", THIRD)[start:]
+        require(wire and set(wire) == {B} and events() == (baseline, completed),
+                "expected B TCP payload on wire only, no HTTP business")
+        relay.cut()
+        print("LIMIT live source rewrite after two true A checks: B ciphertext on wire, zero new origin POSTs",
+              flush=True)
+    finally:
+        gw.cmd("nft delete table ip changed_source")
+
     # Explicit negative control: TLS authenticates a reporter, not its honesty.
     # This intentionally sends one synthetic message under a false origin claim.
     relay.choose("B")
@@ -301,7 +348,7 @@ def exercise_channel(client, gw, sink):
             server, client_ctx = fixture_tls(Path(folder))
             with fence(client), Relay(gw) as relay, helper(sink, receiver, server) as observer:
                 with helper(client, client_worker, client_ctx) as sender:
-                    cases(sender, observer, relay, client, sink)
+                    cases(sender, observer, relay, client, sink, gw)
                 from broker_lab import exercise
                 exercise(client, sink, observer, relay, client_ctx)
     finally:

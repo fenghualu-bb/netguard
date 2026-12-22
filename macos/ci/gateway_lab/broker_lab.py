@@ -10,7 +10,7 @@ import time
 
 from channel import Denied, Driver
 from lab import A, B, require
-from origin_lab import BROKER, blocked, connect, helper, take
+from origin_lab import BROKER, blocked, connect, helper, inconsistent, take
 
 
 def now():
@@ -76,7 +76,7 @@ def run(pipe, tls):
             sock, address = connect()
         except OSError as exc:
             raise Denied("unreachable") from exc
-        if address != A:
+        if inconsistent(address):
             sock.close()
             raise Denied("inconsistent binding")
         return sock
@@ -134,7 +134,7 @@ def exercise(client, sink, observer, relay, tls):
         take(observer)
 
     offset = len(log()[0])
-    relay.advertise("A")
+    relay.advertise("zero")
     relay.choose("B")
     with helper(client, run, tls) as pipe:
         n, v = expect(False, 2, 2)

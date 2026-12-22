@@ -17,6 +17,7 @@ LISTEN = ("192.0.2.1", 10808)
 DESTINATION = ("203.0.113.3", 24444)
 CLIENT = "192.0.2.2"
 SOURCES = {"A": "198.51.100.1", "B": "198.51.100.2"}
+REPORTS = {**SOURCES, "zero": "0.0.0.0", "inside": "10.23.42.7"}
 
 
 def check(ok, message):
@@ -65,7 +66,7 @@ class Relay:
         return self._request("choose", source)
 
     def advertise(self, source):
-        check(source is None or source in SOURCES, "BND.ADDR must be A, B or None")
+        check(source is None or source in REPORTS, "unexpected test binding")
         return self._request("advertise", source)
 
     def cut(self):
@@ -136,7 +137,7 @@ class _Fixture:
             else:
                 actual, port = upstream[1].get_extra_info("sockname")
                 check(actual == SOURCES[source], "fixture source changed")
-                writer.write(response(0, SOURCES[advertised] if advertised else actual, port))
+                writer.write(response(0, REPORTS[advertised] if advertised else actual, port))
                 return upstream
         writer.write(response(code))
         await writer.drain()
@@ -191,7 +192,7 @@ class _Fixture:
                 op, value = json.loads(line)
                 if op == "choose" and value in SOURCES:
                     self.source = value
-                elif op == "advertise" and (value is None or value in SOURCES):
+                elif op == "advertise" and (value is None or value in REPORTS):
                     self.advertised = value
                 elif op == "cut":
                     await self.cut()
