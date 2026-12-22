@@ -241,6 +241,12 @@ class Gateway:
         # the interface no longer owns. Validate AFTER the srcnat hook, even
         # when conntrack and cached policy routes still point at the old A.
         cmd("nft add table ip ng_guest")
+        # Kernel expiry is independent of the UI and of both watchdogs.
+        # Re-establishing a dead controller alone must never extend a grant.
+        cmd("nft add set ip ng_guest clients { type ipv4_addr ; flags timeout ; }")
+        cmd("nft add chain ip ng_guest permits { type filter hook forward priority -10 ; policy drop ; }")
+        cmd("nft add rule ip ng_guest permits iifname lan0 ip saddr @clients accept")
+        cmd("nft add rule ip ng_guest permits oifname lan0 ip daddr @clients accept")
         cmd("nft add set ip ng_guest revoked { type ipv4_addr ; flags dynamic ; size 1 ; }")
         cmd("nft add chain ip ng_guest wire { type filter hook postrouting priority 110 ; policy accept ; }")
         cmd("nft add rule ip ng_guest wire oifname wan0 ip saddr @revoked counter drop")
@@ -259,22 +265,26 @@ class Gateway:
             cmd(f"iptables -A LAB_FORWARD -i wan0 -o lan0 -s {SITES} -d {CLIENT} -p {proto} "
                 f"--sport {PORT} -m conntrack --ctstate ESTABLISHED -j ACCEPT")
 
-    def verify_and_open(self):
+    def verify_and_open(self, duration=90):
         # The route and SNAT are not proof of address ownership. Only start a
         # new probe epoch while application traffic is still closed.
         cmd = self.run
         addrs = json.loads(cmd("ip -j -4 address show dev wan0"))
         require(any(i["local"] == A for dev in addrs for i in dev["addr_info"]), "A missing on wan0")
         require("-j LAB_FORWARD" not in cmd("iptables -S FORWARD"), "forwarding during verification")
+        require(duration in (3, 90), "unrecognized test lifetime")
+        cmd("nft flush set ip ng_guest clients")
         cmd("nft flush set ip ng_guest revoked")
         cmd(f"ip route replace table 100 {SITES} via {SINK} dev wan0 onlink src {A}")
         for dst in (SITE, SECOND):
             for kind in (TCP, UDP):
                 require(self.node.call("probe", kind, dst, A, False) == A, "gateway self-check failed")
+        cmd(f"nft add element ip ng_guest clients {{ {CLIENT} timeout {duration}s }}")
         cmd("iptables -A FORWARD -j LAB_FORWARD")
 
     def close(self):
         self.run("iptables -D FORWARD -j LAB_FORWARD")
+        self.run("nft flush set ip ng_guest clients")
 
 
 def exercise(client, gw, sink):
@@ -348,6 +358,20 @@ def exercise(client, gw, sink):
     both(SECOND, A)
     both(SITE6, "")
     print("PASS address restoration alone stays closed, recheck restores A only", flush=True)
+
+    # Grant once, then deliberately do nothing. No controller call or rule
+    # replacement between a working flow and attempted data after expiry.
+    fence.close()
+    fence.verify_and_open(duration=3)
+    both(SITE, A, keep=True)
+    time.sleep(3.2)
+    both(SITE, "", keep=True)
+    both(SECOND, "")
+    client.call("reset")
+    fence.close()
+    fence.verify_and_open()
+    both(SECOND, A)
+    print("PASS kernel expiry stops established and new packets without a watcher, fresh recheck restores service", flush=True)
 
 
 def main():
