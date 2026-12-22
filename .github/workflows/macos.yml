@@ -19,8 +19,8 @@ permissions:
 jobs:
   offline:
     name: Offline tests (system Python 3.9)
-    # The public acceptance branch also exercises an Intel guest while arm64 queues are full.
-    runs-on: ${{ (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
+    # This independent branch repeats the macOS 15 run on a newer guest image.
+    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-independent-20261222' && 'macos-26-intel' || (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -88,9 +88,12 @@ jobs:
 
   cli-peer:
     name: Native Claude Code and process sandbox (no system extension)
-    # Exercise Apple Silicon on the independent CLI job without adding a matrix
-    # or putting the PF job behind an additional ARM runner.
-    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-independent-20261222' && 'macos-15' || 'macos-15-intel' }}
+    # Keep both CPU families independent of the firewall and of each other.
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(github.ref == 'refs/heads/codex/single-egress-independent-20261222' && '["macos-26", "macos-26-intel"]' || '["macos-15-intel"]') }}
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -107,7 +110,7 @@ jobs:
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
        github.ref == 'refs/heads/codex/single-egress-independent-20261222')
-    runs-on: macos-15-intel
+    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-independent-20261222' && 'macos-26-intel' || 'macos-15-intel' }}
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@v5
@@ -124,7 +127,7 @@ jobs:
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
        github.ref == 'refs/heads/codex/single-egress-independent-20261222')
-    runs-on: macos-15-intel
+    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-independent-20261222' && 'macos-26-intel' || 'macos-15-intel' }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
@@ -143,7 +146,7 @@ jobs:
   integration:
     name: Real pf integration (disposable VM)
     needs: offline
-    runs-on: ${{ (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-independent-20261222' && 'macos-26-intel' || (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
