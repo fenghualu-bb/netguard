@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import secrets
 import select
 import signal
 import socket
@@ -18,8 +19,9 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from channel import Denied, Receiver, fixture_tls
-from client_session import ClientScope
+from client_session import ClientGroup, ClientScope
 from lab import check_environment, require, run
+from web_group import exercise
 
 LOOP = "127.0.0.1"
 WORKER = b"""self.onmessage = async e => {
@@ -34,7 +36,9 @@ class Scenario:
     def __init__(self, a, b, tls):
         self.a, self.b = a, b
         self.site = a
-        self.scope = ClientScope(LOOP, tls, self.dial)
+        self.scope = ClientScope(ClientGroup(LOOP), tls, self.dial)
+        self.delivered = []
+        a.messages = self.receive
         self.seen = []
         self.actions = set()
         self.errors = []
@@ -43,6 +47,10 @@ class Scenario:
 
     def dial(self):
         return socket.create_connection(self.site.address, timeout=2)
+
+    def receive(self, path, version, body):
+        self.delivered.append((path, version, body))
+        return "application/json", b"{}"
 
     def send(self, key):
         # A scripted fault injector, not a client-facing switch. A request
@@ -63,7 +71,8 @@ class Scenario:
                 self.scope.revoke(hold=True)
             counts = (len(self.a.events), len(self.b.events))
             try:
-                result = self.scope.request(b"synthetic content " + key.encode("ascii"))
+                result = self.scope.messages(secrets.token_hex(16), "/v1/messages", "2023-06-01",
+                                             json.dumps({"fixture": key}).encode())
             except Denied as e:
                 expected = "unverified observation" if key in ("wrong", "wrong-again", "missing") else "paused"
                 require(str(e) == expected and key not in ("initial", "restored"), "incorrect browser denial")
@@ -72,8 +81,9 @@ class Scenario:
                 return 403, b"paused"
             finally:
                 self.a.fault = None
-            require(key in ("initial", "restored") and result == b"OK", "unauthorized browser result")
-            return 200, result
+            require(key in ("initial", "restored") and result == ("application/json", b"{}"),
+                    "unauthorized browser result")
+            return 200, b"OK"
 
     def verify(self):
         require(not self.errors and self.seen == list(FLOW), "browser did not complete the scenario")
@@ -82,6 +92,8 @@ class Scenario:
         require(self.b.completed == 0 and [e[2] for e in self.b.events] == ["trace"] * 2,
                 "B received business or no checks")
         require(self.a.completed == 2 and len(self.a.events) == 23, "unexpected receiver count")
+        require(self.delivered == [("/v1/messages", "2023-06-01", json.dumps({"fixture": key}).encode())
+                                   for key in ("initial", "restored")], "unexpected body or order")
         for site in (self.a, self.b):
             for index, (cid, peer, tag) in enumerate(site.events):
                 if tag == "business":
@@ -96,6 +108,7 @@ class Scenario:
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 3
 
     def log_message(self, *args):
         pass
@@ -167,6 +180,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Gateway(http.server.ThreadingHTTPServer):
+    daemon_threads = False
+
     def server_bind(self):
         self.socket.bind(self.server_address)
         self.server_address = self.socket.getsockname()
@@ -186,10 +201,6 @@ def chrome_env(home):
 
 
 def launch(user, home, port):
-    def drop():
-        os.setgroups([])
-        os.setgid(user.pw_gid)
-        os.setuid(user.pw_uid)
     # Keep the browser sandbox and ordinary TLS checks. No remote debugging.
     args = ["/usr/bin/google-chrome", "--headless=new", "--no-first-run",
             "--disable-sync", "--disable-default-apps", "--disable-background-networking",
@@ -199,7 +210,7 @@ def launch(user, home, port):
             "http://127.0.0.1:%d/" % port]
     return subprocess.Popen(args, cwd=home, env=chrome_env(home), stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True, preexec_fn=drop)
+                            start_new_session=True, user=user.pw_uid, group=user.pw_gid, extra_groups=[])
 
 
 def install_fence(uid, port, trap):
@@ -255,16 +266,18 @@ def main():
                 print("OBS browser: alive", child.poll() is None, "requests", len(test.seen),
                       "events", sorted(test.actions), "errors", test.errors, flush=True)
                 require(child.poll() is None and test.stop.is_set(), "browser did not finish")
-                test.verify()
-                count_checks()
-                require(not select.select([canary], [], [], .1)[0], "local bypass")
-                print("PASS kernel denied direct alternate port while the controlled browser stayed live", flush=True)
             finally:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=4)
                 gateway.shutdown()
                 thread.join(2)
+                gateway.server_close()
+            test.verify()
+            count_checks()
+            require(not select.select([canary], [], [], .1)[0], "local bypass")
+            print("PASS kernel denied direct alternate port while the controlled browser stayed live", flush=True)
+        exercise(server, tls)
 
 
 if __name__ == "__main__":

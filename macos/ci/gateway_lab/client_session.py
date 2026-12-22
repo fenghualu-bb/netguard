@@ -1,69 +1,144 @@
-"""Disposable client controller. Readiness can never authorize a CONNECT tunnel."""
+"""Hosted fixtures only. No raw CONNECT grant and no sharing of positive proofs."""
+import contextlib
+import ipaddress
+import math
+import re
+import socket
 import threading
 import time
 
 from channel import Denied, Driver
 
 
-class ClientScope:
-    """One configured address. No public method to learn new targets or grant raw sockets."""
-    def __init__(self, address, context, dial, *, clock=time.monotonic):
-        self._target, self._tls, self._dial = address, context, dial
+def continuous_clock():
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+class ClientGroup:
+    """Share denials across local writers, never an approval or a payload."""
+    def __init__(self, address, *, clock=continuous_clock):
+        self._target = str(ipaddress.IPv4Address(address))
         self._clock = clock
-        self._lock = threading.Lock()
-        self._writer = threading.Lock()
-        self._generation = 0
-        self._ready_until = 0.0
+        self._lock = threading.RLock()
+        self._epoch = 0
         self._hold = False
+        self._last = 0
+        self._active = set()
+        self._spent = set()
+
+    def _now(self):
+        now = self._clock()
+        if type(now) not in (int, float) or not math.isfinite(now) or now < self._last:
+            self.revoke()
+            raise Denied("clock")
+        self._last = now
+        return now
+
+    def revoke(self, *, hold=False, expected=None):
+        with self._lock:
+            if expected is not None and expected != self._epoch and not hold:
+                return  # completion of an already cancelled operation
+            self._epoch += 1
+            self._hold |= hold
+            # The duplicated descriptor lives only for this exact operation.
+            # shutdown interrupts the wrapped TLS socket too. Previously sent
+            # bytes may still arrive, so callers never retry this operation.
+            for control in self._active:
+                with contextlib.suppress(OSError):
+                    control.shutdown(socket.SHUT_RDWR)
+
+
+class ClientScope:
+    """One protected writer. Revalidation is mandatory on every new connection."""
+    def __init__(self, group, context, dial):
+        self._group, self._tls, self._dial = group, context, dial
+        self._writer = threading.Lock()
+        self._ready_epoch, self._ready_until = None, 0.0
 
     def revoke(self, *, hold=False):
-        with self._lock:
-            self._generation += 1
-            self._ready_until = 0.0
-            self._hold |= hold
+        self._group.revoke(hold=hold)
 
-    def _active(self, epoch, checking):
-        with self._lock:
-            return (epoch == self._generation and not self._hold and
-                    (checking or self._clock() < self._ready_until))
+    def _valid(self, epoch, deadline):
+        g = self._group
+        with g._lock:
+            if epoch != g._epoch or g._hold:
+                return False
+            if g._now() >= deadline:
+                g.revoke(expected=epoch)
+                return False
+            return True
 
-    def _enter(self, checking):
-        with self._lock:
-            if self._hold or (not checking and self._clock() >= self._ready_until):
-                raise Denied("paused")
-            epoch = self._generation
-        return Driver(self._target, self._tls, self._dial,
-                      ready=lambda: self._active(epoch, checking)), epoch
+    @contextlib.contextmanager
+    def _session(self, checking, transaction=None):
+        if not self._writer.acquire(blocking=False):
+            raise Denied("busy")
+        g = self._group
+        controls = []
+
+        def dial():
+            raw = self._dial()
+            try:
+                with g._lock:
+                    if not self._valid(epoch, deadline):
+                        raise Denied("revoked")
+                    control = raw.dup()
+                    g._active.add(control)
+                    controls.append(control)
+                return raw
+            except BaseException:
+                raw.close()
+                raise
+
+        try:
+            with g._lock:
+                if g._hold or (not checking and self._ready_epoch != g._epoch):
+                    raise Denied("paused")
+                epoch = g._epoch
+                start = g._now()
+                if checking:
+                    self._ready_epoch = None
+                    deadline = start + 4
+                else:
+                    # One local operation ID throughout cancellation, channel
+                    # failure and recovery. Never recycle IDs or retain bodies.
+                    if type(transaction) is not str or not re.fullmatch("[0-9a-f]{32}", transaction):
+                        raise Denied("invalid transaction")
+                    if transaction in g._spent:
+                        raise Denied("duplicate")
+                    if len(g._spent) >= 2048:
+                        g.revoke(hold=True)
+                        raise Denied("capacity")
+                    g._spent.add(transaction)
+                    deadline = self._ready_until
+                    if start >= deadline:
+                        g.revoke(expected=epoch)
+                        raise Denied("paused")
+            try:
+                driver = Driver(g._target, self._tls, dial, ready=lambda: self._valid(epoch, deadline))
+                yield driver
+                with g._lock:
+                    if not self._valid(epoch, deadline):
+                        raise Denied("revoked")
+                    if checking:
+                        self._ready_epoch, self._ready_until = epoch, start + 5
+            except BaseException:
+                g.revoke(expected=epoch)
+                raise
+        finally:
+            with g._lock:
+                for control in controls:
+                    g._active.discard(control)
+                    control.close()
+            self._writer.release()
 
     def recover(self):
-        """Only test callers decide when to poll. No queued business on re-entry."""
-        with self._writer:
-            self.revoke()
-            start = self._clock()
-            check, epoch = self._enter(True)
+        with self._session(True) as check:
             for _ in range(2):
                 if check.observe() is not True:
                     raise Denied("no observation")
-            with self._lock:
-                if (self._hold or self._generation != epoch or
-                        not 0 <= self._clock() - start < 4):
-                    raise Denied("stale recovery")
-                self._ready_until = start + 5
 
-    def request(self, body):
-        # Concurrent callers cannot queue through an outage. Only this TLS
-        # writer can send, and it must repeat both checks on its own socket.
-        if not self._writer.acquire(blocking=False):
-            raise Denied("busy")
-        try:
-            driver, epoch = self._enter(False)
-            try:
-                result = driver.submit(body)
-                if not self._active(epoch, False):
-                    raise Denied("revoked")
-                return result
-            except Denied:
-                self.revoke()
-                raise
-        finally:
-            self._writer.release()
+    def messages(self, transaction, path, version, body):
+        with self._session(False, transaction) as driver:
+            return driver.messages(path, version, body)
