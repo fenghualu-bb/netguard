@@ -269,8 +269,11 @@ def exercise(proc, runner, gate, traps, narrow, live_cut):
                         elif path == b"/offline":
                             require(events == {"page", "control", "app", "api"}, "missing Chrome evidence")
                             check_owner(proc, runner, conn, verified)
-                            for old in list(pending):
-                                pending.pop(old).close()
+                            # Keys are sockets. Values contain only the bytes
+                            # of each incomplete speculative HTTP request.
+                            for old in pending:
+                                old.close()
+                            pending.clear()
                             verify_offline(proc, gate, conn, headers, traps, narrow, live_cut)
                             events.add("offline")
                             return
@@ -323,7 +326,9 @@ def run(tmp, spawn, gate, other, narrow, live_cut):
                 "--disable-sync", "--disable-default-apps", "--disable-background-networking",
                 "--disable-component-update", "--disable-breakpad", "--use-mock-keychain",
                 "--user-data-dir=" + str(profile), "--proxy-server=" + url,
-                "--host-resolver-rules=MAP * 127.0.0.1:%d, EXCLUDE 127.0.0.1, EXCLUDE [::1]"
+                # Chromium can remove brackets from the HostPortPair before
+                # matching exclusions. Don't redirect our IPv6 trap to IPv4.
+                "--host-resolver-rules=MAP * 127.0.0.1:%d, EXCLUDE 127.0.0.1, EXCLUDE ::1, EXCLUDE [::1]"
                 % other.getsockname()[1], url + "/"]
         proc = spawn(args, env, home)
         try:
