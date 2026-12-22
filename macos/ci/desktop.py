@@ -1,5 +1,6 @@
 """Logged-out, same-exit Desktop smoke test. Never a release or deployment gate."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import os
@@ -251,13 +252,19 @@ def exercise(core, port, pid, upstream, tmp):
         core.call('listener.start')
         require(private_run(request).returncode == 0, 'guest proxy did not recover')
         print('PASS guest proxy HTTPS after restart')
-        mark('real daemon, unverified launch refusal, forced non-whitelisted egress')
-        require(private_run(['sudo', 'bash', 'install.sh', '--ci', '--no-app'], 120).returncode == 0, 'install')
-        # No GUARD overrides, no artificial grant. With a nonmatching documentation address
-        # the next real ordinary egress observation must trigger a lockdown.
-        require(app.poll() is None, 'app still live before mismatch')
-        t0 = time.monotonic()
-        require(private_run(['sudo', NG, 'whitelist', 'add', '203.0.113.10']).returncode == 0, 'negative fixture')
+        mark('real daemon, negative fixture before first tick, no synthetic grant')
+        # As in the rollback guest, make the mismatch present from the first
+        # observation. Installing with an empty list and editing it after the
+        # first tick races startup and can leave an earlier incident latched.
+        plist = Path('/Library/LaunchDaemons/com.netguard.daemon.plist')
+        require(not ROOT.exists() and not plist.exists(), 'dirty guest before negative fixture')
+        require(private_run(['sudo', 'install', '-d', '-o', 'root', '-g', 'wheel', '-m', '755',
+                             str(ROOT)]).returncode == 0, 'guest root')
+        program = ("import sys; sys.path.insert(0, sys.argv[1]); from netguard import config; "
+                   "config.save(config.validate({'whitelist':['203.0.113.10']}))")
+        require(private_run(['sudo', '/usr/bin/python3', '-IB', '-c', program,
+                             str(Path(__file__).resolve().parents[1])]).returncode == 0, 'negative fixture')
+        require(app.poll() is None and not (ROOT / 'state.json').exists(), 'app live before daemon')
 
         def locked():
             if not (ROOT / 'state.json').exists():
@@ -267,10 +274,34 @@ def exercise(core, port, pid, upstream, tmp):
             return (state.get('claude_block') and guard.get('lockdown') and 'egress' in guard['reason_codes']
                     and state.get('flow_grant') is None)
 
-        wait(locked, 20, 'egress-triggered lockdown')
-        wait(lambda: app.poll() is not None and not desktop(), 5, 'Desktop process tree still running')
-        require(app.returncode == -9, 'enforced Desktop termination')
-        elapsed = time.monotonic() - t0
+        # The installer waits for the daemon to publish. Observe independently,
+        # starting the timer BEFORE launchctl can load the daemon, not at return.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            install = pool.submit(private_run, ['sudo', 'bash', 'install.sh', '--ci', '--no-app'], 120)
+            t0 = time.monotonic()
+            while not plist.exists():
+                require(not install.done(), 'installer stopped before daemon registration')
+                t0 = time.monotonic()
+                time.sleep(.03)
+            try:
+                wait(locked, 20, 'egress-triggered lockdown')
+                wait(lambda: app.poll() is not None and not desktop(), 5, 'Desktop process tree still running')
+                require(app.returncode == -9, 'enforced Desktop termination')
+                elapsed = time.monotonic() - t0
+            finally:
+                # Emit only fixed booleans. No raw state, addresses or daemon logs.
+                if (ROOT / 'state.json').exists():
+                    snap = json.loads((ROOT / 'state.json').read_text())
+                    guard = snap.get('guard') or {}
+                    obs = guard.get('observations') or {}
+                    reasons = guard.get('reason_codes') or []
+                    print('VM receipt: locked=%s blocked=%s grant=%s sample=%s mismatch=%s unverified=%s exited=%s'
+                          % (bool(guard.get('lockdown')), bool(snap.get('claude_block')),
+                             bool(snap.get('flow_grant')), bool(obs.get('egress')), 'egress' in reasons,
+                             'unverified' in reasons, app.poll() is not None), flush=True)
+                else:
+                    print('VM receipt: no state snapshot', flush=True)
+            require(install.result().returncode == 0, 'install')
         require(elapsed <= 15, 'delayed mismatch lockdown')
         print('PASS mismatch to Desktop tree exit in %.2fs, main SIGKILL, grant absent' % elapsed)
         refused = private_run([NG, 'launch', 'desktop'])
