@@ -321,6 +321,8 @@ def exercise(client, gw, sink):
 
     from opaque_lab import exercise_opaque
     exercise_opaque(client, gw, sink)
+    from origin_lab import exercise_channel
+    exercise_channel(client, gw, sink)
 
     # A successful control rules out an unusable IPv6 fixture.
     both(SITE6, CLIENT6)
