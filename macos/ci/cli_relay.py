@@ -1,6 +1,7 @@
 """End-to-end in a disposable macOS VM. All peers bind to IPv4 loopback."""
 import contextlib
 import os
+import re
 from pathlib import Path
 import socket
 import ssl
@@ -32,6 +33,7 @@ def verify_relay(case, tmp, client_env, arguments):
                    timeout=20, capture_output=True, check=True)
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(pem, key)
+    server.set_alpn_protocols(["http/1.1"])
     client = ssl.create_default_context(cafile=pem)
     binary = tmp / "claude"
     launcher.verify_signature(binary, True)
@@ -85,10 +87,26 @@ def verify_relay(case, tmp, client_env, arguments):
                                     break
                                 buf += chunk
                             if not attempt:
-                                if not buf.startswith(b"GET /cdn-cgi/trace "):
-                                    raise RuntimeError("No trace")
-                                body = b"ip=203.0.113.10\n"
-                                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                                nonces = set()
+                                for step in range(2):
+                                    if step:
+                                        buf = b""
+                                        while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                                            part = tls.recv(8192)
+                                            if not part:
+                                                break
+                                            buf += part
+                                    match = re.fullmatch(
+                                        rb"GET /cdn-cgi/trace HTTP/1\.1\r\nHost: claude\.ai\r\n"
+                                        rb"User-Agent: (NetGuardDiagnostic/[a-f0-9]{32})\r\n"
+                                        rb"Cache-Control: no-store\r\n\r\n", buf)
+                                    if not match or match[1] in nonces:
+                                        raise RuntimeError("Missing or reused challenge")
+                                    nonces.add(match[1])
+                                    body = (b"h=claude.ai\nip=203.0.113.10\nuag=" + match[1] +
+                                            b"\nvisit_scheme=https\nhttp=http/1.1\n")
+                                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                                                b"Content-Length: %d\r\n\r\n" % len(body) + body)
                                 observed.append("trace")
                                 continue
                             if name != "api.anthropic.com" or not buf.startswith(b"POST /v1/messages"):
@@ -130,7 +148,7 @@ def verify_relay(case, tmp, client_env, arguments):
         try:
             with mock.patch.object(ssl, "create_default_context", return_value=client):
                 tunnel.check_exit(gate)
-            print("PASS loopback CONNECT, peer PID check, TLS and simulated egress preflight", flush=True)
+            print("PASS loopback CONNECT, peer PID check, TLS and two fresh simulated egress echoes", flush=True)
             original = subprocess.Popen
 
             def quiet(*args, **kwargs):

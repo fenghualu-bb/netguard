@@ -1,0 +1,109 @@
+"""Anonymous preflight on in-memory streams only, with no network or user state."""
+import io
+import socket
+import unittest
+from unittest import mock
+
+from netguard import exit_proof as proof, tunnel
+from netguard.launch_gate import Refused
+
+
+HOST, TARGET = "claude.ai", "203.0.113.12"
+PREFIX = "NetGuardDiagnostic/"
+ONE, TWO = "a" * 32, "b" * 32
+
+
+def reply(nonce, extra=b"", mutate=lambda s: s):
+    body = mutate(("h=%s\nip=%s\nuag=%s%s\nhttp=http/1.1\nvisit_scheme=https\n"
+                   % (HOST, TARGET, PREFIX, nonce)).encode())
+    return (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" + extra +
+            b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        self.gate = mock.Mock(binding=("core", "tun", TARGET))
+        self.raw = mock.MagicMock()
+        self.raw.__enter__.return_value = self.raw
+        self.tls = mock.MagicMock(session_reused=False)
+        self.tls.selected_alpn_protocol.return_value = "http/1.1"
+        self.context = mock.MagicMock()
+        self.context.wrap_socket.return_value.__enter__.return_value = self.tls
+
+    def run_pair(self, *data, nonces=(ONE, TWO)):
+        self.tls.reset_mock()
+        self.tls.makefile.side_effect = [io.BytesIO(d) for d in data]
+        with mock.patch.object(tunnel, "connect", return_value=self.raw) as connect, \
+                mock.patch.object(tunnel.ssl, "create_default_context", return_value=self.context), \
+                mock.patch.object(proof.secrets, "token_hex", side_effect=nonces):
+            tunnel.check_exit(self.gate)
+            connect.assert_called_once_with(self.gate, HOST)
+
+    def test_pair_has_no_cookies_credentials_or_reusable_challenges(self):
+        self.run_pair(reply(ONE), reply(TWO))
+        self.assertEqual(self.tls.sendall.call_args_list, [
+            mock.call(("GET /cdn-cgi/trace HTTP/1.1\r\nHost: claude.ai\r\n"
+                       "User-Agent: " + PREFIX + nonce + "\r\nCache-Control: no-store\r\n\r\n").encode())
+            for nonce in (ONE, TWO)])
+        self.gate.verify.assert_called_once_with()
+        self.raw.dup.return_value.__enter__.return_value.shutdown.assert_not_called()
+
+    def test_replay_wrong_issuer_missing_duplicate_and_changed_target(self):
+        for old, new in ((ONE, TWO), (TWO, ONE)):
+            for original, replacement in ((b"h=claude.ai", b"h=example.invalid"),
+                                          (TARGET.encode(), b"192.0.2.99"), (b"ip=", b"noip="),
+                                          (b"uag=", b"uag=old\nuag="), (b"ip=", b"ip=old\nip="),
+                                          (b"http/1.1", b"http/1.0"), (b"https", b"http"),
+                                          (b"\n", b"\x0b"), (b"uag=", b"uag=\xff")):
+                msg = reply(old, mutate=lambda s: s.replace(original, replacement))
+                with self.subTest(key=original, first=old == ONE), self.assertRaises(Refused):
+                    self.run_pair(*((msg, reply(new)) if old == ONE else (reply(new), msg)))
+        with self.assertRaises(Refused):
+            self.run_pair(reply(ONE), reply(ONE))
+        with self.assertRaises(Refused):
+            self.run_pair(reply(ONE), reply(ONE), nonces=(ONE, ONE))
+        self.gate.verify.assert_not_called()
+
+    def test_cache_redirect_truncation_wrong_framing_or_cancelled_grant_denied(self):
+        for extra in (b"Age: 0", b"Via: local", b"Content-Length: 5", b"Transfer-Encoding: chunked",
+                      b"Set-Cookie: any", b"Location: /", b"Connection: close", b"Content-Encoding: gzip",
+                      b"Content-Type: text/plain"):
+            with self.subTest(extra=extra), self.assertRaises(Refused):
+                self.run_pair(reply(ONE), reply(TWO, extra=extra+b"\r\n"))
+        for bad in (b"", reply(TWO)[:-1], reply(TWO).replace(b"200 OK", b"302 Found")):
+            with self.assertRaises(Refused):
+                self.run_pair(reply(ONE), bad)
+        self.gate.verify.side_effect = Refused("withdrawn")
+        with self.assertRaisesRegex(Refused, "withdrawn"):
+            self.run_pair(reply(ONE), reply(TWO))
+
+    def test_no_fallback_on_reused_or_unrecognized_tls(self):
+        for reused, alpn in ((True, "http/1.1"), (False, None), (False, "h2")):
+            self.tls.session_reused = reused
+            self.tls.selected_alpn_protocol.return_value = alpn
+            with self.assertRaises(Refused):
+                self.run_pair()
+            self.tls.sendall.assert_not_called()
+
+    def test_watch_is_disarmed_before_descriptor_release_and_rejects_late_success(self):
+        with mock.patch.object(proof, "time") as clock, mock.patch.object(proof.threading, "Timer") as timer:
+            clock.monotonic.return_value = 100
+            clock.time.return_value = 1000
+            ctl = self.raw.dup.return_value.__enter__.return_value
+            with self.assertRaises(proof.Denied):
+                with proof.Budget(2).watch(self.raw):
+                    timer.call_args.args[1]()
+                    ctl.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                    clock.time.return_value += 2
+                    clock.monotonic.return_value += 2
+            timer.return_value.cancel.assert_called_once()
+            timer.return_value.join.assert_called_once()
+
+    def test_no_credit_after_suspend_rollback_or_bad_clock(self):
+        for mono, wall in ((100, 1001), (101, 1000), (99.99, 1000), (100, 999.99),
+                           (float("nan"), 1000), (101, float("inf"))):
+            with mock.patch.object(proof, "time") as clock:
+                clock.monotonic.side_effect = [100, mono]
+                clock.time.side_effect = [1000, wall]
+                with self.assertRaises(proof.Denied):
+                    proof.Budget(5).remaining()

@@ -127,7 +127,10 @@ class ClientScope:
                         g.revoke(expected=epoch)
                         raise Denied("paused")
             try:
-                driver = Driver(g._target, self._tls, dial, ready=lambda: self._valid(epoch, deadline))
+                # A message can start near the end of an existing lease.
+                # Cap the I/O watchdog too, even when a peer keeps writing.
+                driver = Driver(g._target, self._tls, dial, ready=lambda: self._valid(epoch, deadline),
+                                budget=min(2.0, deadline - start))
                 yield driver
                 with g._lock:
                     if not self._valid(epoch, deadline):

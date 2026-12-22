@@ -5,6 +5,7 @@ on:
     paths:
       - "macos/ci/gateway_lab/**"
       - "macos/netguard/admission.py"
+      - "macos/netguard/exit_proof.py"
       - "macos/netguard/auto_gate.py"
       - "macos/netguard/policy.py"
       - ".github/workflows/gateway-lab.yml"
@@ -51,3 +52,31 @@ jobs:
           sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_RUN_ID,RUNNER_ENVIRONMENT,RUNNER_OS \
             /usr/bin/unshare --net --mount --pid --fork --kill-child --mount-proc \
             /usr/bin/python3 -IB macos/ci/gateway_lab/lab.py
+  endurance:
+    name: Disconnected TLS recovery and expiry
+    if: >-
+      github.repository == 'fenghualu-bb/netguard' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/single-egress-independent-20261222' &&
+      contains(github.event.head_commit.message, '[soak]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    concurrency:
+      group: netguard-isolated-soak
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify all faults first, then run the same suite for two hours
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          for mode in smoke two-hours; do
+            sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_RUN_ID,RUNNER_ENVIRONMENT,RUNNER_OS \
+              /usr/bin/unshare --net --mount --pid --fork --kill-child --mount-proc \
+              /usr/bin/python3 -IB macos/ci/gateway_lab/soak.py "$mode"
+          done

@@ -9,27 +9,23 @@ import http.server
 import ipaddress
 import os
 import re
-import secrets
+from pathlib import Path
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
+
+# Use the exact same parser, challenges and timeout as both launch paths.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from netguard.exit_proof import Budget, Denied, diagnostic, observe_pair, response, trace, verify
 
 
 HOST = "origin.example.invalid"
 MAX = 1 << 20
 PATHS = ("/v1/messages", "/v1/messages?beta=true")
 TYPES = ("text/event-stream", "application/json")
-
-
-class Denied(Exception):
-    """The caller must not retry a business request after an ambiguous failure."""
-
-
-def verify(value, reason):
-    if not value:
-        raise Denied(reason)
 
 
 def fixture_tls(folder):
@@ -60,51 +56,6 @@ def fixture_tls(folder):
     return server, client
 
 
-def response(sock, size, mime):
-    # HTTPResponse reads only. It cannot create, replace or retry a socket.
-    with http.client.HTTPResponse(sock) as reply:
-        reply.begin()
-        headers = reply.headers
-        lengths = headers.get_all("Content-Length", [])
-        encodings = headers.get_all("Transfer-Encoding", [])
-        fixed = (not encodings and len(lengths) == 1 and re.fullmatch("[1-9][0-9]{0,4}", lengths[0])
-                 and int(lengths[0]) <= size)
-        chunked = not lengths and encodings == ["chunked"] and reply.chunked
-        content = headers.get_all("Content-Type", [])
-        choices = (mime,) if isinstance(mime, str) else mime
-        keep = headers.get_all("Connection", [])
-        verify(reply.version == 11 and reply.status == 200 and
-               not headers.defects and not reply.will_close and (fixed or chunked) and
-               (not keep or (len(keep) == 1 and keep[0].lower() == "keep-alive")) and
-               len(content) == 1 and any(content[0].lower() in (m, m + "; charset=utf-8") for m in choices) and
-               not any(x in headers for x in ("Location", "Content-Encoding",
-                                              "Upgrade", "Age", "Via", "Set-Cookie")),
-               "unexpected framing, cache, redirect or status")
-        data = reply.read(size + 1)
-        verify(len(data) <= size and (chunked or len(data) == int(lengths[0])), "truncated or oversized")
-        return data if isinstance(mime, str) else (content[0].split(";")[0].lower(), data)
-
-
-def trace(data, nonce, target, host=HOST):
-    fields = {}
-    for row in data.decode("ascii").splitlines():
-        key, sep, value = row.partition("=")
-        verify(sep and re.fullmatch("[a-z0-9_]+", key) and key not in fields and
-               value.isprintable(), "ambiguous fields")
-        fields[key] = value
-    verify(fields.get("h") == host and fields.get("uag") == nonce and
-           fields.get("http") == "http/1.1" and fields.get("visit_scheme") == "https" and
-           fields.get("ip") == target, "unverified observation")
-
-
-def diagnostic(sock, host):
-    """Read-only transaction, no session state or business headers."""
-    nonce = "NetGuardDiagnostic/" + secrets.token_hex(16)
-    sock.sendall((f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host}\r\n"
-                  f"User-Agent: {nonce}\r\nCache-Control: no-store\r\n\r\n").encode())
-    return response(sock, 4096, "text/plain"), nonce
-
-
 class Driver:
     """Only this writer has the socket. The permission never leaves submit()."""
 
@@ -132,24 +83,19 @@ class Driver:
         try:
             verify(self.context.check_hostname and self.context.verify_mode == ssl.CERT_REQUIRED,
                    "TLS verification required")
-            deadline = time.monotonic() + self.budget
+            deadline = Budget(self.budget)
 
             def active(sock):
                 verify(self.ready() is True, "path or local hold")
-                left = deadline - time.monotonic()
-                verify(left > 0, "deadline")
-                sock.settimeout(left)
+                sock.settimeout(deadline.remaining())
 
             verify(self.ready() is True, "not ready")
-            with self.dial() as raw:
+            with self.dial() as raw, deadline.watch(raw):
                 active(raw)
                 with self.context.wrap_socket(raw, server_hostname=HOST) as sock:
                     verify(sock.selected_alpn_protocol() == "http/1.1" and not sock.session_reused,
                            "unexpected TLS channel")
-                    for _ in range(2):
-                        active(sock)
-                        data, nonce = diagnostic(sock, HOST)
-                        trace(data, nonce, self.target)
+                    observe_pair(sock, HOST, self.target, active)
                     if body is None:
                         active(sock)
                         return True
@@ -211,6 +157,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
         if fault == "stall":
             time.sleep(.5)
+        if fault == "drip":
+            # No individual read idles anywhere near the caller's timeout.
+            # A per-read deadline alone would wait for this entire stream.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "60")
+            self.end_headers()
+            for _ in range(60):
+                self.wfile.write(b"x")
+                time.sleep(.05)
+            return
         if fault == "redirect":
             return self.reply(b"redirect", 302, [("Location", "https://elsewhere.invalid/")])
         if fault == "replay" and self.traces == 2:
@@ -260,6 +217,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return
             mime, result = origin.messages(self.path, self.headers["anthropic-version"], body)
             origin.completed += 1
+            if origin.fault == "lost_ack":
+                self.close_connection = True
+                return
             return self.reply(result, mime=mime)
         origin.completed += 1
         if origin.fault == "lost_ack":

@@ -7,6 +7,7 @@ on:
       - "macos/ci/gateway_lab/web_*"
       - "macos/ci/gateway_lab/client_*"
       - "macos/ci/gateway_lab/channel.py"
+      - "macos/netguard/exit_proof.py"
       - "macos/ci/gateway_lab/mac_cli.py"
       - "macos/ci/test-desktop.sh"
       - "macos/ci/test-cli-peer.sh"

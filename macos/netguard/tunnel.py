@@ -9,7 +9,7 @@ import ssl
 import threading
 import time
 
-from . import claude, probes, util
+from . import claude, exit_proof, util
 from .launch_gate import check, Refused
 
 LOCAL = "127.0.0.1"
@@ -102,17 +102,27 @@ def connect(gate, name, *, relay=None):
 
 
 def check_exit(gate):
-    """Probe the actual CONNECT path once, before starting the client. No unproxied fallback."""
-    with connect(gate, "claude.ai") as raw:
-        context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
-        with context.wrap_socket(raw, server_hostname="claude.ai") as tls:
-            tls.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: claude.ai\r\nConnection: close\r\n\r\n")
-            with http.client.HTTPResponse(tls) as response:
-                response.begin()
-                data = response.read(LIMIT + 1)
-                check(response.status == 200 and len(data) <= LIMIT
-                      and probes.parse_trace(data.decode("ascii", "replace")) == gate.binding[2],
-                      "代理实际出口与后台核验结果不一致。")
+    """Veto launch on a missing or stale response. This is not a grant for other sockets."""
+    host = "claude.ai"
+    expected = gate.binding[2]
+    budget = exit_proof.Budget(LIVE_TTL)
+
+    def check_time(sock):
+        sock.settimeout(budget.remaining())
+
+    try:
+        with connect(gate, host) as raw, budget.watch(raw):
+            context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+            context.set_alpn_protocols(["http/1.1"])
+            check_time(raw)
+            with context.wrap_socket(raw, server_hostname=host) as tls:
+                check(tls.selected_alpn_protocol() == "http/1.1" and not tls.session_reused,
+                      "出口核验需要新的 HTTPS 连接。")
+                exit_proof.observe_pair(tls, host, expected, check_time)
+        gate.verify()
+        budget.remaining()
+    except (exit_proof.Denied, OSError, ValueError, http.client.HTTPException):
+        raise Refused("无法及时确认两次新的代理出口回显均与后台一致，拒绝启动。") from None
 
 
 class Relay:
