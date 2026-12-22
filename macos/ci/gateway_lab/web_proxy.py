@@ -20,9 +20,13 @@ DENIED = {"claude.ai:443": "app", "api.anthropic.com:443": "api",
           "login.example.invalid:443": "login"}
 
 
+class ProxyFailure(RuntimeError):
+    """Only fixed assertion strings are safe to publish."""
+
+
 def check(ok, reason):
     if not ok:
-        raise RuntimeError(reason)
+        raise ProxyFailure(reason)
 
 
 class Sink(http.server.BaseHTTPRequestHandler):
@@ -84,6 +88,7 @@ class ProxyCrash:
 
     def __init__(self):
         self.proc = self.reservation = None
+        self.failure = None
         self.port = self.step = 0
         self.ports = []
         self.before, self.after = [], []
@@ -113,8 +118,10 @@ class ProxyCrash:
                     self.stop()
                 print("OBS proxy generations", sorted(set(self.before)), sorted(set(self.after)), flush=True)
             check(not select.select(traps, [], [], .15)[0], "browser reached a direct destination")
-            check(self.step == len(self.stages) and set(DENIED.values()) <= set(self.before),
-                  "missing original proxy denials")
+            if self.failure:
+                raise ProxyFailure(self.failure)
+            check(self.step == len(self.stages), "incomplete proxy fault sequence")
+            check(set(DENIED.values()) <= set(self.before), "missing original proxy denials")
             check("held" in self.before and "lost" not in self.before and "fresh" in self.after
                   and not {"old", "page", "worker", "held", "lost"}.intersection(self.after),
                   "premature disconnect or replay across proxy generations")
@@ -145,8 +152,15 @@ class ProxyCrash:
         # The worker has no need to traverse the runner's checkout.
         with (self.reservation or self.bind()) as sock, Path(__file__).open("rb") as source:
             self.reservation = None
-            self.port = sock.getsockname()[1]
+            bound = sock.getsockname()
+            check(bound[0] == LOOP and self.port in (0, bound[1]), "wrong proxy port")
+            self.port = bound[1]
+            # Linux rechecks bind conflicts at listen(). Keep the endpoint
+            # exclusive while stopped, then restore TIME_WAIT reuse just
+            # before listening. SO_REUSEPORT is never enabled.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.listen(32)
+            print("OBS proxy listening", generation, flush=True)
             args = [sys.executable, "-IB", "-", str(sock.fileno()), generation]
             self.proc = subprocess.Popen(args + list(map(str, self.ports)), pass_fds=(sock.fileno(),),
                                          user=account.pw_uid, group=account.pw_gid, extra_groups=[], env={},
@@ -166,31 +180,47 @@ class ProxyCrash:
     def transition(self, label):
         with self.serial:
             check(self.step < len(self.stages) and label == self.stages[self.step], "wrong fault order")
-            self.step += 1
             print("OBS proxy phase", label, flush=True)
-            if label == "kill":
-                check(self.held.wait(6), "no active browser TLS record")
-                self.stop()
-                # Keep the endpoint bound but *not* listening through the
-                # outage. Pass this exact descriptor to the replacement.
-                self.reservation = self.bind()
-                self.reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-                check("lost" not in self.before, "old connection closed before kill")
-            if label == "check":
-                check(self.fresh.wait(2) and self.proc.poll() is None and "fresh" in self.after,
-                      "missing new Service Worker CONNECT")
-                return
-            # Only the proxy child owned the listener. Independently verify its
-            # disappearance before and after each attempted background request.
-            with socket.socket() as test:
-                test.settimeout(2)
-                check(test.connect_ex((LOOP, self.port)) == errno.ECONNREFUSED, "proxy still up")
-            syn = counters()[4]
-            if label in ("after-page", "restart"):
-                check(syn > self.baseline, "no browser SYN to stopped proxy")
-            self.baseline = syn
-            if label == "restart":
-                self.start("replacement", self.after)
+            try:
+                self.advance(label)
+            except Exception as exc:
+                # Gateway ignores routine disconnects. Convert failures of
+                # the controller itself so a listener error cannot be hidden.
+                reason = type(exc).__name__
+                if isinstance(exc, ProxyFailure):
+                    reason = str(exc)
+                elif isinstance(exc, OSError):
+                    reason = errno.errorcode.get(exc.errno, "OS error")
+                self.failure = label + " " + reason
+                print("OBS proxy failure", self.failure, flush=True)
+                raise ProxyFailure(self.failure) from None
+            self.step += 1
+
+    def advance(self, label):
+        if label == "kill":
+            check(self.held.wait(6), "no active browser TLS record")
+            self.stop()
+            # Keep the endpoint bound but *not* listening through the
+            # outage. Pass this exact descriptor to the replacement.
+            self.reservation = self.bind()
+            self.reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            check("lost" not in self.before, "old connection closed before kill")
+        if label == "check":
+            check(self.fresh.wait(2) and self.proc.poll() is None and "fresh" in self.after,
+                  "missing new Service Worker CONNECT")
+            return
+        # Only the proxy child owned the listener. Independently verify its
+        # disappearance before and after each attempted background request.
+        with socket.socket() as test:
+            test.settimeout(2)
+            check(test.connect_ex((LOOP, self.port)) == errno.ECONNREFUSED, "proxy still up")
+        syn = counters()[4]
+        print("OBS proxy refused, browser SYN count", syn, flush=True)
+        if label in ("after-page", "restart"):
+            check(syn > self.baseline, "no browser SYN to stopped proxy")
+        self.baseline = syn
+        if label == "restart":
+            self.start("replacement", self.after)
 
 
 if __name__ == "__main__":
