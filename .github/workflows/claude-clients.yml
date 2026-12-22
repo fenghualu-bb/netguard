@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        client: [desktop, cli-peer]
+        client: [desktop, desktop-peer, cli-peer]
     runs-on: macos-26-intel
     timeout-minutes: 9
     steps:

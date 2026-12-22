@@ -6,7 +6,8 @@ set -euo pipefail
     [ "${GITHUB_REF:-}" = refs/heads/codex/single-egress-independent-20261222 ] &&
     [ "${RUNNER_OS:-}" = macOS ] && [ "$(id -un)" = runner ] && [ "$EUID" -ne 0 ] || exit 2
 case "${1:-}" in
-    desktop|cli-peer) ;;
+    desktop|cli-peer) script=$1 ;;
+    desktop-peer) script=desktop ;;
     *) exit 2 ;;
 esac
 if compgen -e | grep -Ei '^(CLAUDE|ANTHROPIC|BEDROCK_|VERTEX_|GOOGLE_APPLICATION_CREDENTIALS|AWS_ACCESS_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN)' >/dev/null; then
@@ -20,4 +21,4 @@ exec /usr/bin/env -i HOME="$HOME" USER=runner LOGNAME=runner PATH=/usr/bin:/bin:
     LANG=en_US.UTF-8 TMPDIR="$TMPDIR" RUNNER_TEMP="$RUNNER_TEMP" \
     GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
     GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" RUNNER_ENVIRONMENT=github-hosted \
-    RUNNER_OS=macOS /bin/bash "macos/ci/test-$1.sh" --guard-only
+    NG_SIGNED_GUEST="$1" RUNNER_OS=macOS /bin/bash "macos/ci/test-$script.sh" --guard-only

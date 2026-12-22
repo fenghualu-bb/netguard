@@ -179,7 +179,8 @@ def signed_child(tmp, phase, permit, other):
     # The fault injection offers a second loopback-only proxy. The sandbox
     # can only use the first, even when its listener disappears.
     env = {key: os.environ[key] for key in ("USER", "HOME", "LOGNAME", "TMPDIR", "PATH", "LANG")}
-    args = [str(EXECUTABLE), "--proxy-server=http://127.0.0.1:%d,http://127.0.0.1:%d" % (permit, other)]
+    args = [str(EXECUTABLE), "--disable-gpu",
+            "--proxy-server=http://127.0.0.1:%d,http://127.0.0.1:%d" % (permit, other)]
     print("VM signed Desktop", phase, flush=True)
     proc = subprocess.Popen(desktop_sandbox(permit) + args, env=env, cwd=folder, start_new_session=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -274,7 +275,7 @@ def positive(proc, sink, other, proxy):
                 audit(proc, port, seen)
                 conn.shutdown(socket.SHUT_RDWR)
                 print("PASS signed socket pair: local TLS record, CONNECT count", count, flush=True)
-                return
+                return seen
             except (ConnectionError, socket.timeout):
                 continue
     print("OBS Desktop listeners: processes", len(seen), "accepts", attempts, "CONNECT", count,
@@ -314,8 +315,14 @@ def observe(proc, permit, canary, seconds, reject=None):
 
 
 def main():
-    clean_guest()
+    tmp = clean_guest()
     sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 2)]
+    if os.environ.get("NG_SIGNED_GUEST") == "desktop-peer":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import client_desktop
+        client_desktop.run(tmp)
+        return
+    require(os.environ.get("NG_SIGNED_GUEST") == "desktop", "unknown guest role")
     # Darwin sockaddr_un paths have a small fixed limit. Keep Chromium's
     # generated singleton socket names clear of long runner checkout paths.
     with tempfile.TemporaryDirectory(prefix="ngd-", dir="/tmp") as short:
@@ -327,8 +334,8 @@ def experiment(tmp):
         sandbox_controls(tmp, gate, canary)
         port, other = gate.getsockname()[1], canary.getsockname()[1]
         with signed_child(tmp, "proxy", port, other) as proc:
-            positive(proc, gate, canary, True)
-            observe(proc, port, canary, 4, reject=gate)
+            seen = positive(proc, gate, canary, True)
+            seen.update(observe(proc, port, canary, 4, reject=gate))
             gate.close()
             # Leave the now-dead port bound but not listening. It cannot
             # become a different service during either remaining observation.
@@ -337,7 +344,7 @@ def experiment(tmp):
             with socket.socket() as control:
                 control.settimeout(2)
                 require(control.connect_ex((LOOP, port)) == errno.ECONNREFUSED, "gate still listening")
-            seen = observe(proc, port, canary, 14)
+            seen.update(observe(proc, port, canary, 14))
         # Include late attempts until the entire app tree has exited. Never
         # reuse an old queued connection as the positive control below.
         require(not select.select([canary], [], [], .5)[0], "late direct connection")
