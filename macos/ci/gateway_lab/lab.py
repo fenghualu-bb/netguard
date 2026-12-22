@@ -265,17 +265,21 @@ class Gateway:
             cmd(f"iptables -A LAB_FORWARD -i wan0 -o lan0 -s {SITES} -d {CLIENT} -p {proto} "
                 f"--sport {PORT} -m conntrack --ctstate ESTABLISHED -j ACCEPT")
 
-    def verify_and_open(self, duration=90):
+    def prepare(self):
         # The route and SNAT are not proof of address ownership. Only start a
         # new probe epoch while application traffic is still closed.
         cmd = self.run
         addrs = json.loads(cmd("ip -j -4 address show dev wan0"))
         require(any(i["local"] == A for dev in addrs for i in dev["addr_info"]), "A missing on wan0")
         require("-j LAB_FORWARD" not in cmd("iptables -S FORWARD"), "forwarding during verification")
-        require(duration in (3, 90), "unrecognized test lifetime")
         cmd("nft flush set ip ng_guest clients")
         cmd("nft flush set ip ng_guest revoked")
         cmd(f"ip route replace table 100 {SITES} via {SINK} dev wan0 onlink src {A}")
+
+    def verify_and_open(self, duration=90):
+        require(duration in (3, 90), "unrecognized test lifetime")
+        self.prepare()
+        cmd = self.run
         for dst in (SITE, SECOND):
             for kind in (TCP, UDP):
                 require(self.node.call("probe", kind, dst, A, False) == A, "gateway self-check failed")
@@ -372,6 +376,86 @@ def exercise(client, gw, sink):
     fence.verify_and_open()
     both(SECOND, A)
     print("PASS kernel expiry stops established and new packets without a watcher, fresh recheck restores service", flush=True)
+
+    exercise_admission(fence, both)
+
+
+def exercise_admission(fence, both):
+    """Run the shared admission engine against this lab's two address-bound echo sockets."""
+    import pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+    from netguard.admission import Admission, MAX_PROOF_NS, Path, Proof, Receipt, Stage, Transport
+
+    now = time.monotonic_ns
+    second = 1_000_000_000
+    receivers = (("fixture-a", SITE), ("fixture-b", SECOND))
+    pins = Transport("mac0", CLIENT, "lan0", "192.0.2.0/30", (LAN,), PORT, 502)
+    current = Admission(Path("lab-boot", 1, "link-1", A, pins), confirmed=True, attached=True)
+
+    def measure(previous, missing=False):
+        fence.prepare()
+        pending = previous.next_round(now())
+        start = pending.started_ns
+        # Only this local test adapter asserts enforcement and binds the trusted
+        # fixture identities. The two observed addresses come from real TCP peers.
+        replies = tuple(Receipt(pending.path, pending.round_id, name,
+                                fence.node.call("probe", TCP, dst, A, False))
+                        for name, dst in (receivers[:1] if missing else receivers))
+        require(all(r.address == A for r in replies), "gateway echo failed")
+        proof = Proof(pending.path, start, start + min(MAX_PROOF_NS, 7 * second),
+                      True, replies, pending.round_id)
+        return pending.receive(proof, now()), proof
+
+    def install(decision):
+        if decision.stage(now()) is not Stage.OPEN:
+            return False
+        cmd = fence.run
+        require("-j LAB_FORWARD" not in cmd("iptables -S FORWARD"), "lab gate already open")
+        deadline = decision.proof.expires_ns
+        # Round down and reserve scheduling time. Forwarding stays blocked
+        # until we know even a timeout starting at command completion fits.
+        seconds = (deadline - now() - second // 4) // second
+        if seconds < 1:
+            return False
+        cmd(f"nft add element ip ng_guest clients {{ {CLIENT} timeout {seconds}s }}")
+        done = now()
+        if done + seconds * second > deadline or decision.stage(done) is not Stage.OPEN:
+            cmd("nft flush set ip ng_guest clients")
+            return False
+        cmd("iptables -A FORWARD -j LAB_FORWARD")
+        return True
+
+    fence.close()
+    partial, _ = measure(current, missing=True)
+    require(partial.stage(now()) is Stage.VERIFY and not install(partial), "partial proof admitted")
+    both(SITE, "")
+
+    admitted, old = measure(partial)
+    require(install(admitted), "complete proof rejected")
+    both(SITE, A)
+    # Simulate a trusted link-change event while the old proof is still fresh.
+    fence.close()
+    changed = admitted.revoke(now(), identity="link-2", link=True, confirmed=True)
+    replay = changed.receive(old, now())
+    require(old.matches(admitted.path, now()) and replay.stage(now()) is Stage.VERIFY
+            and not install(replay), "old link receipt reused or test missed its live window")
+    both(SITE, "")
+
+    fresh, proof = measure(replay)
+    require(install(fresh), "fresh proof on replacement link rejected")
+    both(SECOND, A)
+    # Leave the forwarding chain in place. Only the kernel timer can close it.
+    time.sleep(max(0, proof.expires_ns - now()) / second + .1)
+    expired = fresh.receive(proof, now())
+    require(expired.stage(now()) is Stage.VERIFY and not install(expired), "expired proof reopened")
+    both(SECOND, "")
+    fence.close()
+    recovered, _ = measure(expired)
+    require(install(recovered), "new round did not restore service")
+    both(SITE, A)
+    fence.close()
+    print("PASS shared admission: partial, old-link and expired proofs denied, fresh pair restores TCP/UDP",
+          flush=True)
 
 
 def main():
