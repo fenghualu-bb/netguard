@@ -77,6 +77,47 @@ def peer_owner(proc, user, conn, observed):
     return child, row["start"]
 
 
+def orphan_test(proc, user, peer, start):
+    """Only after the sealed outage test, keep this exact verified helper alive
+    through its parent's exit. No second launch and no synthetic process table.
+    """
+    rows = {r["pid"]: r for r in tree(user)}
+    parent, worker = rows.get(proc.pid), rows.get(peer)
+    require(proc.poll() is None and parent and worker and parent["start"] and start
+            and parent["path"] == str(BINARY) and worker["start"] == start
+            and peer != proc.pid and selected(proc.pid, user.pw_uid) and selected(peer, user.pw_uid)
+            and os.getpgid(proc.pid) == os.getpgid(peer) == proc.pid, "no verified guest helper")
+    require(procs.signal_if_same(worker, signal.SIGSTOP) == 0, "could not pause exact guest helper")
+    try:
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            status = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(peer)],
+                                    capture_output=True, timeout=2)
+            if status.returncode == 0 and status.stdout.strip().startswith(b"T"):
+                break
+            time.sleep(.05)
+        else:
+            require(False, "helper did not pause")
+        require(procs.signal_if_same(parent, signal.SIGKILL) == 0
+                and proc.wait(timeout=5) == -signal.SIGKILL, "guest parent did not exit")
+        live = tree(user)
+        require(all(r["path"] != str(BINARY) for r in live)
+                and any(r["pid"] == peer and r["start"] == start and r["path"] == worker["path"]
+                        and r["ppid"] != proc.pid for r in live)
+                and selected(peer, user.pw_uid), "no live reparented network helper")
+        require(launcher.has_desktop_conflict(live, user.pw_uid, [str(BUNDLE)])
+                and launcher.has_desktop_conflict([r for r in live if r["pid"] == peer],
+                                                  user.pw_uid, [str(BUNDLE)]),
+                "orphan did not veto launch")
+        print("PASS actual signed network helper after parent death vetoed re-entry without main process",
+              flush=True)
+    finally:
+        procs.signal_if_same(worker, signal.SIGCONT)
+        for row in tree(user):
+            if row["start"] and selected(row["pid"], user.pw_uid):
+                procs.signal_if_same(row, signal.SIGTERM)
+
+
 def observe(proc, user, gate, other, live_cut):
     observed = set()
     tls = denied = sealed = False
@@ -142,6 +183,7 @@ def observe(proc, user, gate, other, live_cut):
                 require(not select.select([other], [], [], .25)[0], "wrong listener reached after shutdown")
         require(proc.poll() is None, "app crashed during outage")
         print("PASS denied CONNECT closed before TLS, Desktop alive for eight seconds with no gate", flush=True)
+        return owner, start
     finally:
         print("OBS Desktop limited group alive/TLS/refusal/observed processes",
               proc.poll() is None, tls, denied, len(observed), flush=True)
@@ -156,7 +198,8 @@ def run(tmp, spawn, gate, other, live_cut):
     proxies = [f"http://{LOOP}:{s.getsockname()[1]}" for s in (other, gate)]
     proc = spawn([str(BINARY), "--proxy-server=" + ",".join(proxies)], env, tmp)
     try:
-        observe(proc, user, gate, other, live_cut)
+        peer, start = observe(proc, user, gate, other, live_cut)
+        orphan_test(proc, user, peer, start)
     finally:
         if proc.poll() is None and os.getpgid(proc.pid) == proc.pid:
             with contextlib.suppress(ProcessLookupError):

@@ -47,8 +47,8 @@ const direct = async () => {
   await refuse('http://127.0.0.1:V4_PORT/test', true);
   await refuse('http://[::1]:V6_PORT/test', true);
 };
-const ice = async () => {
-  const rtc = new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:UDP_PORT'}]});
+const ice = async port => {
+  const rtc = new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:' + port}]});
   try {
     rtc.createDataChannel('fixture');
     await rtc.setLocalDescription(await rtc.createOffer());
@@ -63,7 +63,7 @@ const ice = async () => {
   await refuse('https://claude.ai/');
   await refuse('https://api.anthropic.com/');
   await direct();
-  await ice();
+  await ice(UDP_PORT);
   // The receiving end removes the listener before the WebSocket opens.
   // This existing stream accepts only a fixed completion flag.
   const state = new WebSocket('ws://' + location.host + '/offline');
@@ -72,6 +72,7 @@ const ice = async () => {
       await refuse(location.origin + '/gone', true);
       await refuse('https://offline.example.invalid/', true);
       await direct();
+      await ice(SECOND_PORT);
       state.send('ok');
     } catch (_) { state.send('no'); }
   };
@@ -211,7 +212,7 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut):
 
 def exercise(proc, runner, gate, traps, narrow, live_cut):
     page = PAGE
-    for key, trap in zip((b"V4_PORT", b"V6_PORT", b"UDP_PORT"), traps):
+    for key, trap in zip((b"V4_PORT", b"V6_PORT", b"UDP_PORT", b"SECOND_PORT"), traps):
         page = page.replace(key, str(trap.getsockname()[1]).encode())
     authority = ("%s:%d" % gate.getsockname()).encode()
     events = set()
@@ -298,12 +299,16 @@ def run(tmp, spawn, gate, other, narrow, live_cut):
             gate.getsockname() != other.getsockname() and gate.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR),
             "expected exclusive loopback fixture endpoints")
     with socket.socket(socket.AF_INET6) as v6, socket.socket(type=socket.SOCK_DGRAM) as udp, \
+            socket.socket(type=socket.SOCK_DGRAM) as offline_udp, \
             tempfile.TemporaryDirectory(dir="/tmp", prefix="ngc-") as short:
         v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         v6.bind(("::1", 0))
         v6.listen(8)
-        udp.bind((LOOP, 0))
-        traps = [other, v6, udp]
+        # Two different UDP destinations prevent an old STUN retransmission
+        # from counting as a new browser attempt after listener withdrawal.
+        udp.bind(other.getsockname())
+        offline_udp.bind(gate.getsockname())
+        traps = [other, v6, udp, offline_udp]
         require(not select.select([gate] + traps, [], [], .1)[0], "unexpected queued connection")
         # Verify each trap independently before the constrained guest starts.
         for trap in (other, v6):
@@ -311,8 +316,9 @@ def run(tmp, spawn, gate, other, narrow, live_cut):
                 require(select.select([trap], [], [], 2)[0], "inactive TCP trap")
                 trap.accept()[0].close()
         with socket.socket(type=socket.SOCK_DGRAM) as sender:
-            sender.sendto(b"control", udp.getsockname())
-            require(select.select([udp], [], [], 2)[0] and udp.recv(16) == b"control", "inactive UDP trap")
+            for dest in (udp, offline_udp):
+                sender.sendto(b"control", dest.getsockname())
+                require(select.select([dest], [], [], 2)[0] and dest.recv(16) == b"control", "inactive UDP trap")
         home = tmp / "chrome-home"
         home.mkdir(mode=0o700)
         profile = home / "profile"

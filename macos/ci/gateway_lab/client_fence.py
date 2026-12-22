@@ -71,6 +71,9 @@ def rules(port, forbidden, *, closed=False, pending=None):
             f'group {GID} flags any no state label "ng_vm_gate"',
             f'block return out quick on lo0 inet proto tcp from {LOOP} to {LOOP} port = {forbidden} '
             f'group {GID} label "ng_vm_wrong"']
+    if ROLE == "fence-chrome":
+        rows.append(f'block return out quick inet proto udp from any to {LOOP} port = {forbidden} '
+                    f'group {GID} label "ng_vm_ice"')
     for af, v in (("inet", "4"), ("inet6", "6")):
         for proto in ("tcp", "udp"):
             rows.append(f'block return out quick {af} proto {proto} all group {GID} label "ng_vm_{proto}{v}"')
@@ -131,6 +134,8 @@ def isolated(port, forbidden):
                     f'port = {active} group {GID} flags A/SA no state label "ng_vm_report"\n'
                     f'block return out quick on lo0 inet proto tcp from {LOOP} to {LOOP} '
                     f'port = {active} group {GID} flags S/SA label "ng_vm_new"\n'
+                    f'block return out quick inet proto udp from any to {LOOP} port = {active} '
+                    f'group {GID} label "ng_vm_offline_ice"\n'
                     + rules(active, forbidden, closed=True, pending=pending))
             elif next_gate is None:
                 require(active is not None, "already sealed")
@@ -287,6 +292,8 @@ def applications(user, pf, verify, replace, gate, other, directory):
         return proc
 
     labels = ("ng_vm_gate", "ng_vm_wrong", "ng_vm_tcp4", "ng_vm_tcp6", "ng_vm_udp4", "ng_vm_udp6")
+    if ROLE == "fence-chrome":
+        labels += ("ng_vm_ice",)
     before = [pf.packet_count(label) for label in labels]
     changes = []
     endpoint = gate.getsockname()
@@ -311,8 +318,9 @@ def applications(user, pf, verify, replace, gate, other, directory):
                 and conn.getpeername()[0] == LOOP,
                 "unexpected live socket")
         if ROLE == "fence-chrome":
-            hits = [pf.packet_count(k) for k in ("ng_vm_report", "ng_vm_new", "ng_vm_wrong", "ng_vm_tcp6")]
-            print("OBS browser while down: verdict/new SYN/direct IPv4/direct IPv6", hits, flush=True)
+            hits = [pf.packet_count(k) for k in ("ng_vm_report", "ng_vm_new", "ng_vm_wrong",
+                                                 "ng_vm_tcp6", "ng_vm_offline_ice")]
+            print("OBS browser while down: verdict/new SYN/direct IPv4/direct IPv6/new STUN port", hits, flush=True)
             require(report_socket == [conn] and min(hits) > 0, "insufficient offline browser evidence")
         else:
             checkpoint()
@@ -346,10 +354,13 @@ def applications(user, pf, verify, replace, gate, other, directory):
             time.sleep(.1)
         if not changes:
             checkpoint()
-        print("OBS isolated application only: gate/wrong/TCP4/TCP6/UDP4/UDP6", changes, flush=True)
+        print("OBS isolated application only: gate/wrong/TCP4/TCP6/other UDP4/UDP6", changes[:6], flush=True)
     require(changes[0] > 0 and changes[1] > 0, "app did not exercise both local PF decisions")
     if ROLE == "fence-chrome":
         require(changes[3] > 0, "no browser TCP6 deny evidence")
+        require(changes[6] > 0, "no first browser STUN port hit")
+        print("PASS exact browser UDP destination denied before and during outage on separate ports,"
+              " first hits", changes[6], flush=True)
     require(not select.select([other], [], [], .2)[0], "late application connection")
     control(user, pf, other, True, "ng_vm_wrong", ordinary=True)
     print("PASS scoped client with unrelated receiver still accessible", flush=True)
