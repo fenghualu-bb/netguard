@@ -299,8 +299,11 @@ def experiment(user):
             verify_link(user, pf, identity, command, GID)
             verify()
             from client_rollover import rotate
-            with listener() as fresh:
-                rotate(user, pf, gate, fresh, replace)
+            from client_verdict import exercise
+            with listener() as checked, listener() as fresh:
+                exercise(user, pf, gate, checked, replace)
+                verify()
+                rotate(user, pf, checked, fresh, replace)
                 verify()
                 if ROLE != "fence-probe":
                     applications(user, pf, verify, fresh, other, directory)

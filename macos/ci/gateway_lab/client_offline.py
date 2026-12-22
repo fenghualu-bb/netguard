@@ -13,9 +13,16 @@ def listing(port, active, *, owner=None):
     result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", *who, "-iTCP:" + str(port),
                              "-sTCP:LISTEN", "-Fpn"], capture_output=True, text=True, timeout=6)
     lines = result.stdout.splitlines()
-    expected = ["p" + str(owner or os.getpid()), "n127.0.0.1:" + str(port)]
+    # Field order, FD markers and repeated references are lsof-version
+    # dependent. Check every process and network name, including duplicates.
+    pids = [line for line in lines if line.startswith("p")]
+    names = [line for line in lines if line.startswith("n")]
+    pid_ok = set(pids) == {"p" + str(owner or os.getpid())}
+    endpoint_ok = set(names) == {"n127.0.0.1:" + str(port)}
+    print("OBS LISTEN active/worker/rc/pids/names/owner/endpoint/warnings", active, bool(owner),
+          result.returncode, len(pids), len(names), pid_ok, endpoint_ok, bool(result.stderr), flush=True)
     if active:
-        require(result.returncode == 0 and not result.stderr and lines == expected, "ambiguous live listener")
+        require(result.returncode == 0 and not result.stderr and pid_ok and endpoint_ok, "ambiguous live listener")
     else:
         require(result.returncode == 1 and not lines and not result.stderr, "listener still present")
 
