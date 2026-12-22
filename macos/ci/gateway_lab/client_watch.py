@@ -148,6 +148,8 @@ def run(user, pf, replace, other):
                         control(user, pf, other, False, "ng_vm_wrong")
                         print("PASS separate checker", fault.name, "old TCP write and new TCP refused,",
                               "ordinary control live, retired path stayed closed", flush=True)
+        from client_freeze import exercise
+        exercise(user, pf, replace, origin, certs[0])
         require(not origin.completed and all(t == "trace" for _, _, t in origin.events),
                 "unexpected origin submission")
         print("PASS delayed good TLS answer could not release a closed path, no origin business", flush=True)

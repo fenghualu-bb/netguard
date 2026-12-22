@@ -123,9 +123,9 @@ def isolated(port, forbidden):
             verify()
             next_active, next_pending = active, pending
             if report is not None:
-                # Only an existing two-byte test verdict can travel. No SYN,
-                # no new web socket and no other local service may enter.
-                require(ROLE == "fence-chrome" and active is not None and next_gate is None
+                # Narrow an existing listener allowance to one established
+                # local tuple. PF cannot check payload or enforce its lifetime.
+                require(ROLE in ("fence-chrome", "fence-probe") and active is not None and next_gate is None
                         and source is None and report.getsockname() == (LOOP, active)
                         and report.getpeername()[0] == LOOP, "invalid verdict socket")
                 src = report.getpeername()[1]
