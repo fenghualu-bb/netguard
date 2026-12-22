@@ -90,7 +90,7 @@ def capture(raw, packets):
             if offset + (frame[offset + 12] >> 4) * 4 >= end:
                 continue
         if proto in (6, 17):
-            packets.append(str(ipaddress.ip_address(src)))
+            packets.append((str(ipaddress.ip_address(src)), str(ipaddress.ip_address(dst))))
 
 
 def probe(kind, dst, bind, sessions, keep):
@@ -102,10 +102,10 @@ def probe(kind, dst, bind, sessions, keep):
         family = socket.AF_INET6 if ":" in dst else socket.AF_INET
         sock = socket.socket(family, kind)
         sock.settimeout(1.2 if family == socket.AF_INET6 else .8)
-        if bind:
-            sock.bind((bind, 0))
     try:
         if new:
+            if bind:
+                sock.bind((bind, 0))
             sock.connect((dst, PORT))
         sock.sendall(b"probe\n")
         if kind == UDP:
@@ -120,7 +120,7 @@ def probe(kind, dst, bind, sessions, keep):
         print("Probe did not complete:", type(exc).__name__, exc.errno, file=sys.stderr)
         return ""
     finally:
-        if not keep:
+        if not keep or (new and key not in sessions):
             sock.close()
 
 
@@ -139,7 +139,7 @@ def worker():
             result = True
         elif op == "packets":
             require(monitor.is_alive(), "wire monitor stopped")
-            result = packets[:]
+            result = [src for src, dst in packets[:] if not args or dst == args[0]]
         elif op == "probe":
             kind, dst, bind, keep = args
             require(dst in (SITE, SECOND, THIRD, SITE6) and bind in (None, A), "invalid test endpoint")
@@ -385,6 +385,8 @@ def exercise(client, gw, sink):
     exercise_admission(fence, both)
     import dhcp_lab
     dhcp_lab.exercise(client, gw)
+    from recovery_lab import exercise_recovery
+    exercise_recovery(fence, client, sink)
 
 
 def exercise_admission(fence, both):
