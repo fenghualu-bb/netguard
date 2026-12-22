@@ -83,7 +83,7 @@ def desktop_sandbox(port):
 
     require(type(port) is int and 0 < port <= 65535, "invalid local listener")
     return [SANDBOX, "-p", '(version 1)(allow default)'
-            '(deny network* (local ip) (remote ip))'
+            '(deny network-outbound (remote ip))(deny network-inbound (local ip))'
             '(allow network-outbound (remote tcp "localhost:%d"))' % port]
 
 
@@ -236,9 +236,9 @@ def positive(proc, sink, other, proxy):
     from desktop import app_owns, PRIMARY
 
     port = sink.getsockname()[1]
-    deadline = time.monotonic() + 25
+    deadline = time.monotonic() + 38
     seen = set()
-    count = 0
+    count = attempts = primary = 0
     while time.monotonic() < deadline:
         audit(proc, port, seen)
         ready = select.select([sink, other], [], [], .25)[0]
@@ -246,6 +246,7 @@ def positive(proc, sink, other, proxy):
         if sink not in ready:
             continue
         conn, peer = sink.accept()
+        attempts += 1
         with conn:
             conn.settimeout(3)
             try:
@@ -258,6 +259,7 @@ def positive(proc, sink, other, proxy):
                         count += 1
                         if first[1].lower() not in {(name + ":443").encode() for name in PRIMARY}:
                             continue
+                        primary += 1
                         for _ in range(64):
                             if stream.readline(2048) == b"\r\n":
                                 break
@@ -275,6 +277,16 @@ def positive(proc, sink, other, proxy):
                 return
             except (ConnectionError, socket.timeout):
                 continue
+    print("OBS Desktop listeners: processes", len(seen), "accepts", attempts, "CONNECT", count,
+          "primary", primary, flush=True)
+    evidence = subprocess.run(["/usr/bin/log", "show", "--last", "50s", "--style", "compact", "--info",
+                               "--predicate", 'eventMessage CONTAINS "deny" AND eventMessage CONTAINS "Claude"'],
+                              capture_output=True, timeout=20)
+    records = [row for row in evidence.stdout.splitlines()
+               if any(b"(%d)" % pid in row for pid in seen)]
+    for key in (b"network-outbound", b"network-bind", b"file-write", b"process-exec",
+                b"mach-lookup", b"network-inbound", b"network-socket"):
+        print("OBS Desktop denied", key.decode("ascii"), sum(key in row for row in records), flush=True)
     require(False, "no app-owned local TLS record")
 
 
