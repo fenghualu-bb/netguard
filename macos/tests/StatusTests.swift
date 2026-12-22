@@ -131,6 +131,7 @@ struct StatusTests {
         try expect(.warn, ["strict": strict(["mode": "off", "available": false])])
         precondition(!model.strictConfigured && model.status?.strictActions.isEmpty == true)
         let pair = proxy.merging(["egress_checked": true, "egress_ok": true, "egress": "203.0.113.8", "enrollment_stamp": "1-2-3-4",
+                                  "watch_stamp": "fixture",
                                   "ordinary_whitelist_entry": "203.0.113.0/24"]) { _, new in new }
         let verified: [String: Any] = ["strict": active, "observations": pair, "dns_block": true]
         try expect(.warn, verified)
@@ -194,7 +195,14 @@ struct StatusTests {
         try expect(.ok, preview, launchable: true)
         precondition(model.status?.launchReady(at: now + 14) == true)
         precondition(model.status?.launchReady(at: now + 15) == false)
+        model.status?.checkWriter { $0 == "fixture" }
+        precondition(model.canLaunchClaude)
+        model.status?.checkWriter { _ in false }
+        precondition(!model.canLaunchClaude && model.egressReview.code == .unavailable)
+        model.status?.checkWriter { _ in true }
+        precondition(!model.canLaunchClaude)
         try expect(.warn, preview.merging(["observations": pair.filter { $0.key != "enrollment_stamp" }]) { _, v in v })
+        try expect(.warn, preview.merging(["observations": pair.filter { $0.key != "watch_stamp" }]) { _, v in v })
         try expect(.warn, preview.merging(["observations": pair.merging(["enrollment_stamp": "old"]) { _, v in v }]) { _, v in v })
         try expect(.ok, preview.merging(["claude": ["main_running": true]]) { _, v in v })
         try expect(.ok, preview, launchable: true)

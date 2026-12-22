@@ -99,7 +99,7 @@ if [ "$BUILD_APP" -eq 1 ]; then
     BUILD="$(mktemp -d /tmp/netguard-build.XXXXXX)"
     STAGED="$BUILD/NetGuard.app"
     if ! xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
-            -o "$BUILD/NetGuard" "$SRC/app/NetGuardApp.swift" \
+            -o "$BUILD/NetGuard" "$SRC/app/NetGuardApp.swift" "$SRC/WatchLease.swift" \
             -framework AppKit -framework SwiftUI 2>"$BUILD/swiftc.log"; then
         tail -n 20 "$BUILD/swiftc.log" || true
         die "界面编译失败，未改动现有安装"

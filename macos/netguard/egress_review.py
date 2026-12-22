@@ -107,7 +107,7 @@ def evaluate(state, guard, cfg, *, target, now, phase, authorized, integrity):
                    "仍需核实上游是否强制使用唯一出口。")
 
 
-def assess_snapshot(state, guard, cfg, *, target, now, status):
+def assess_snapshot(state, guard, cfg, *, target, now, status, watch_stamp=None):
     """Bound the presentation to actual sample time, never to time of repaint."""
     try:
         result = evaluate(state, guard, cfg, target=target, now=now, phase=status["phase"],
@@ -121,6 +121,10 @@ def assess_snapshot(state, guard, cfg, *, target, now, status):
                     or stamp != status["observations"].get("enrollment_stamp")):
                 result = _result("unavailable", "等待登记后的新核验", "本轮出口检测没有覆盖当前登记。",
                                  "保持网络设置，等待后台重新核验两个出口。")
+            elif (not watch_stamp or watch_stamp != guard["observations"].get("watch_stamp")
+                  or watch_stamp != status["observations"].get("watch_stamp")):
+                result = _result("unavailable", "等待后台重新核验", "缺少本轮后台进程的记录。",
+                                 "等待保护后台运行并重新核验两个出口。")
         ttl = status["verification_ttl"]
         origins = [status["updated_at"]]
         if result["matched"]:

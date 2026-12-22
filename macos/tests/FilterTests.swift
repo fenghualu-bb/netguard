@@ -45,6 +45,7 @@ enum FilterTests {
             ("observations", "identity", "different"), ("observations", "tun_binding", "other"),
             ("observations", "egress_checked", false), ("observations", "policy_key", "old"),
             ("observations", "enrollment_stamp", "old"),
+            ("observations", "watch_stamp", "old"),
             ("observations", "egress", "203.0.113.11"), ("observations", "checked_at", time - 1)
         ] {
             var data = try JSONSerialization.jsonObject(with: green) as! [String: Any]
@@ -184,6 +185,13 @@ enum FilterTests {
         let args = CommandLine.arguments
         let root = args[1]
         let time = Double(args[2])!
+        if args.count == 5, ["watch-live", "watch-stale"].contains(args[4]) {
+            let store = FlowStore(testRoot: root, owner: getuid())
+            let allowed = store.permits(now: time, interfaceExists: { _ in true })
+            check(allowed == (args[4] == "watch-live"))
+            print("FlowGuard: process lock \(args[4]) verified")
+            return
+        }
         if args.count == 5, ["enrolled", "witness"].contains(args[4]) {
             try enrolled(root: root, time: time, witness: args[4] == "witness")
             return

@@ -46,7 +46,7 @@ def check(first, port, source, tmp, root, now, verdict):
 
 def exercise(proc, gate, tmp, case):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
-    from flow_fixture import fixed_service
+    from flow_fixture import fixed_service, fixture_writer
     from netguard import paths, util
 
     svc, _, probes, clock, *_ = fixed_service(case, second_entry=True)
@@ -116,6 +116,16 @@ def exercise(proc, gate, tmp, case):
             check(identity, port, source, tmp, root, clock(), "allow")
             print("PASS signed Desktop receiver denied same-list change, missing registration and "
                   "repaint, fresh pair accepted only by receiver", flush=True)
+            svc.fixture_writer.kill()
+            svc.fixture_writer.wait(timeout=3)
+            check(identity, port, source, tmp, root, clock(), "deny")
+            fixture_writer(case, svc)
+            check(identity, port, source, tmp, root, clock(), "deny")
+            svc.tick()
+            require(svc.write_status()["egress_review"]["code"] == "observed", "fresh writer missing")
+            check(identity, port, source, tmp, root, clock(), "allow")
+            print("PASS signed Desktop receiver denied dead and replaced fixture writer before TLS, "
+                  "fresh sample accepted only by receiver", flush=True)
             probes.claude_ip = "192.0.2.73"
             svc.tick()
             require(svc.read_guard()["lockdown"], "failed to lock")
@@ -136,7 +146,7 @@ def run(tmp):
     mac = Path(__file__).resolve().parents[2]
     subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                     "-DNETGUARD_FILTER_TESTS", "-target", "x86_64-apple-macos13.0", "-o", str(tmp / "decision"),
-                    "ci/ProbeDecision.swift", "extension/FlowPolicy.swift", "extension/Identity.swift",
+                    "ci/ProbeDecision.swift", "WatchLease.swift", "extension/FlowPolicy.swift", "extension/Identity.swift",
                     "-framework", "Security"], cwd=mac, check=True, timeout=90)
     verify_signature(BUNDLE, False)
     env = {k: os.environ[k] for k in ("USER", "HOME", "LOGNAME", "TMPDIR", "PATH", "LANG")}

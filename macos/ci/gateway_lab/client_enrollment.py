@@ -1,6 +1,6 @@
 """Guest-only decision fixture for the isolated Chrome and Desktop receivers.
 
-The ordinary, network-free test process consumes four one-byte triggers on
+The ordinary, network-free test process consumes five one-byte triggers on
 inherited pipes. No service, command argument, caller-supplied address, app
 data, or privileged configuration enters a trial. Positive replies only
 admit a local handshake. No decision can open PF or forward to a real site.
@@ -32,7 +32,7 @@ def worker():
         with contextlib.redirect_stdout(io.StringIO()):
             pending = admission_steps(case)
             os.write(1, b"R")
-            for key in (b"1", b"2", b"3", b"4"):
+            for key in (b"1", b"2", b"3", b"4", b"5"):
                 require(os.read(0, 1) == key, "unexpected challenge")
                 answer = next(pending)
                 require(type(answer) is bool, "missing decision")
@@ -60,7 +60,7 @@ def decisions(user):
         return os.read(proc.stdout.fileno(), 1)
 
     stages = iter(((b"1", "initial", b"A"), (b"2", "mismatch", b"D"),
-                   (b"3", "missing", b"D"), (b"4", "restored", b"A")))
+                   (b"3", "missing", b"D"), (b"4", "crash", b"D"), (b"5", "restored", b"A")))
 
     def sample(event):
         trigger, expected, decision = next(stages)
@@ -78,7 +78,7 @@ def decisions(user):
         require(next(stages, None) is None and proc.wait(timeout=4) == 0 and result() == b"",
                 "incomplete enrollment sequence")
         print("PASS real launch policy on synthetic dual exits: initial, mismatch, missing pair, "
-              "repaint denied, new session only. Local handshake only.", flush=True)
+              "writer crash, replacement and repaint denied, new session only. Local handshake only.", flush=True)
     finally:
         if proc.poll() is None:
             proc.kill()

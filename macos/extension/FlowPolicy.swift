@@ -41,6 +41,7 @@ struct FlowSnapshot: Decodable {
         let tun, route, tun_binding, identity, policy_key, claude_egress: String
         let egress: String?
         let enrollment_stamp: String?
+        let watch_stamp: String?
         let checked_at: Double
         let path_changed, continuity_pending, probe_inconclusive, direct_unverified: Bool?
     }
@@ -223,7 +224,8 @@ struct FlowStore {
         var live = stat()
         guard lstat(root, &live) == 0, (live.st_mode & S_IFMT) == S_IFDIR,
               live.st_uid == owner, (live.st_mode & 0o022) == 0,
-              live.st_dev == opened.st_dev, live.st_ino == opened.st_ino else { return false }
+              live.st_dev == opened.st_dev, live.st_ino == opened.st_ino,
+              WatchLease.active(status.observations.watch_stamp, in: dir, owner: owner) else { return false }
         let (end, finalUptime) = finish()
         let elapsed = finalUptime - uptime
         guard end >= now, elapsed >= 0, abs((end - now) - elapsed) < 0.25 else { return false }

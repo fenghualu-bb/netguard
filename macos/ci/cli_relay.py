@@ -450,7 +450,7 @@ def stream_recheck(case):
             buf.extend(part)
         case.assertTrue(buf == data)
 
-    for reason in ("outbound-lock", "inbound-grant", "outbound-files"):
+    for reason in ("outbound-lock", "inbound-grant", "outbound-files", "outbound-daemon", "inbound-daemon"):
         with contextlib.ExitStack() as scope:
             service, _, probes, clock, *_ = fixed_service(case)
             root = Path(paths.STATE).parent
@@ -495,13 +495,17 @@ def stream_recheck(case):
             elif reason == "inbound-grant":
                 state.commit(*state.read())
                 case.assertIsNone(state.read_with_grant()[2])
+            elif reason.endswith("-daemon"):
+                service.fixture_writer.kill()
+                service.fixture_writer.wait(timeout=3)
+                case.assertTrue(state.read_with_grant()[2])
             else:
                 for name in ("strict.target", "strict.bound"):
                     (root / name).unlink()
                 case.assertTrue(state.read_with_grant()[2])
             case.assertTrue(Path(paths.STATUS).read_bytes() == green)
             case.assertTrue(relay.live() and worker.is_alive())
-            src, dst = (upstream, caller) if reason == "inbound-grant" else (caller, upstream)
+            src, dst = (upstream, caller) if reason.startswith("inbound-") else (caller, upstream)
             started = time.monotonic()
             src.sendall(b"not-authorized")
             try:

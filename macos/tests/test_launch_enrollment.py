@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fakes import make_service
+from flow_fixture import fixture_writer
 from netguard import config, paths, strict, util
 from netguard.launch_gate import Gate, Refused
 
@@ -24,6 +25,7 @@ class EnrolledLaunch(unittest.TestCase):
         config.save(self.s.cfg)
         self.s.reload_config()
         self.s.enable(out=lambda *_: None)
+        self.writer = fixture_writer(self, self.s)
         self.s.tick()
         self.s.write_status()
         self.before = Path(paths.STATUS).read_bytes()

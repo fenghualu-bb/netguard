@@ -16,7 +16,7 @@ import ipaddress
 import os
 import time
 
-from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
+from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util, watch_lease
 
 from . import egress_review, strict, continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
 from .inspection import Inspector
@@ -68,6 +68,7 @@ class Service:
         self._path_changed = False
         self._resample = False
         self._watch_error = None
+        self._watch_stamp = None
         self._config_error = None
         self._process_error = None
         self._isolation_failures = 0
@@ -534,7 +535,8 @@ class Service:
         return policy.check_ordinary(self.cfg)
 
     def inspector(self):
-        return Inspector(self.cfg, self.probes, self.pf, self.clock, enrollment=strict.current_stamp)
+        return Inspector(self.cfg, self.probes, self.pf, self.clock, enrollment=strict.current_stamp,
+                         watch_stamp=self._watch_stamp)
 
     def observe(self, state, integ=None, require=False):
         return self.inspector().observe(state, integ, require)
@@ -1273,7 +1275,8 @@ class Service:
                 status["phase"] = "unverified"
         # Read-only assessment. Never use an observation to issue a grant.
         status["egress_review"] = egress_review.assess_snapshot(
-            state, guard, self.cfg, target=registered[1], now=self.clock(), status=status)
+            state, guard, self.cfg, target=registered[1], now=self.clock(), status=status,
+            watch_stamp=self._watch_stamp)
         status["desktop_continuity"] = bool(self.direct_on(state) and continuity.enabled(self.cfg))
         status["continuity_pending"] = bool(
             status["desktop_continuity"] and status["phase"] == "unverified"
@@ -1421,6 +1424,16 @@ class Service:
         return False
 
     def watch(self, forever=True, route_events=None):
+        if not forever:
+            return self._watch_loop(False, route_events)
+        with watch_lease.hold(os.path.dirname(paths.STATE)) as stamp:
+            self._watch_stamp = stamp
+            try:
+                return self._watch_loop(True, route_events)
+            finally:
+                self._watch_stamp = None
+
+    def _watch_loop(self, forever, route_events):
         self._route_events = route_events
         prev = None
         if forever:

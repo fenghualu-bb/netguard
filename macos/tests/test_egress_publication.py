@@ -1,11 +1,13 @@
 """Publication and CLI boundary. No live endpoints or privileged operations."""
 import io
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from fakes import make_service
+from flow_fixture import fixture_writer
 from netguard import cli, config, paths, policy, state, strict, util
 
 A = "203.0.113.10"
@@ -15,7 +17,7 @@ B = "203.0.113.11"
 class AdmissionStepsTests(unittest.TestCase):
     def test_pending_desktop_and_browser_fixture_uses_an_actual_gate(self):
         from flow_fixture import admission_steps
-        self.assertEqual(list(admission_steps(self)), [True, False, False, True])
+        self.assertEqual(list(admission_steps(self)), [True, False, False, False, True])
 
 
 class PublicationTests(unittest.TestCase):
@@ -26,6 +28,7 @@ class PublicationTests(unittest.TestCase):
         self.svc.reload_config()
         pr.egress_ip = pr.claude_ip = A
         self.svc.enable(out=lambda *_: None)
+        fixture_writer(self, self.svc)
         for name in ("target", "bound"):
             util.write_text(strict.path(name), "a" * 64 + "\n", mode=0o600)
         self.svc.tick()
@@ -51,7 +54,9 @@ class PublicationTests(unittest.TestCase):
     def test_nonadmin_preflight_reports_only_diagnostics(self):
         self.svc.write_status()
         out = io.StringIO()
+        reader = cli._saved_status
         with patch.object(cli.time, "time", side_effect=self.clock), patch("sys.stdout", out), \
+                patch.object(cli, "_saved_status", side_effect=lambda: reader(os.getuid())), \
                 patch.object(cli, "_is_root", return_value=False), patch.object(cli, "Service", side_effect=AssertionError), \
                 patch("subprocess.Popen", side_effect=AssertionError):
             self.assertNotEqual(cli.main(["preflight", "--json"]), 0)
@@ -60,6 +65,16 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(info["can_activate"])
         self.assertNotIn(A, out.getvalue())
         self.assertNotIn(B, out.getvalue())
+
+    def test_preflight_rejects_stale_files_immediately_after_exit(self):
+        self.svc.write_status()
+        with patch.object(cli.time, "time", side_effect=self.clock):
+            self.assertTrue(cli._saved_status(os.getuid())["egress_review"]["matched"])
+            self.svc.fixture_writer.kill()
+            self.svc.fixture_writer.wait(timeout=3)
+            stale = cli._saved_status(os.getuid())
+            self.assertFalse(stale["flow_authorized"])
+            self.assertEqual(stale["egress_review"]["code"], "unavailable")
 
     def test_inconsistent_or_damaged_snapshot_cannot_lend_a_positive_label(self):
         status = self.svc.write_status()

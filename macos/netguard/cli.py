@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from . import VERSION, config, events, paths, policy, state as snapshots, strict, util
+from . import VERSION, config, events, paths, policy, state as snapshots, strict, util, watch_lease
 from .service import Service, UserError
 
 ROOT_COMMANDS = {"strict", "strict-watch", "enable", "disable", "release", "guard-on", "guard-off", "isolate", "unisolate",
@@ -21,6 +21,16 @@ def _fmt_time(ts):
     if not ts:
         return "—"
     return time.strftime("%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def _saved_status(owner=0):
+    """A live check by the independent CLI process, never by the lock owner."""
+    status = policy.status_view(util.read_json(paths.STATUS, None), time.time())
+    if status and (status.get("egress_review") or {}).get("code") == "observed":
+        stamp = status["observations"].get("watch_stamp")
+        if not watch_lease.active(os.path.dirname(paths.STATUS), owner, stamp):
+            return dict(status, egress_review=policy.expired_review(), flow_authorized=False)
+    return status
 
 
 def print_status(status, out=print):
@@ -207,7 +217,7 @@ def main(argv=None):
                 print("      - %s（%s）" % (r.get("text"), r.get("level")))
         return 0
     if command == "preflight":
-        saved = policy.status_view(util.read_json(paths.STATUS, None), time.time()) or {}
+        saved = _saved_status() or {}
         info = saved.get("egress_review") or policy.expired_review()
         if args.json:
             print(json.dumps(info, ensure_ascii=False, indent=2))
@@ -218,7 +228,7 @@ def main(argv=None):
             print("尚未具备末端强制能力，未切换策略。")
         return 1  # An observation is not authorization to deploy.
     if command == "status":
-        status = policy.status_view(util.read_json(paths.STATUS, None), time.time())
+        status = _saved_status()
         if args.json:
             print(json.dumps(status, ensure_ascii=False, indent=2))
             return 0 if status else 1

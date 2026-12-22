@@ -26,6 +26,7 @@ BINARY = APP / "Contents/MacOS/Google Chrome"
 SIGNED = ('anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV" '
           'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
 HOSTS = {b"control.example.invalid:443": "control",
+         b"crash.example.invalid:443": "crash",
          b"restored.example.invalid:443": "restored",
          b"claude.ai:443": "app", b"api.anthropic.com:443": "api"}
 PAGE = b"""<!doctype html><meta charset=utf-8><link rel=icon href="data:,">
@@ -63,6 +64,7 @@ const ice = async port => {
   await refuse('https://control.example.invalid/');
   await refuse('https://claude.ai/');
   await refuse('https://api.anthropic.com/');
+  await refuse('https://crash.example.invalid/');
   await refuse('https://restored.example.invalid/');
   await direct();
   await ice(UDP_PORT);
@@ -256,7 +258,8 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                             "unexpected credential or premature TLS")
                         check_owner(proc, runner, conn, verified)
                         event = HOSTS[path]
-                        tests = {"control": "initial", "app": "mismatch", "api": "missing", "restored": "restored"}
+                        tests = {"control": "initial", "app": "mismatch", "api": "missing",
+                                 "crash": "crash", "restored": "restored"}
                         # A retry never gets a second decision or reuses a
                         # prior approval. Only the local control hosts can
                         # complete CONNECT, even in a faulty test sequence.
@@ -278,7 +281,8 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                             conn.sendall(reply(b"200 OK", page))
                             events.add("page")
                         elif path == b"/offline":
-                            require(events == {"page", "control", "app", "api", "restored"}, "missing Chrome evidence")
+                            require(events == {"page", "control", "app", "api", "crash", "restored"},
+                                    "missing Chrome evidence")
                             check_owner(proc, runner, conn, verified)
                             # Keys are sockets. Values contain only the bytes
                             # of each incomplete speculative HTTP request.
@@ -299,8 +303,8 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
     finally:
         for old in pending:
             old.close()
-        print("OBS Chrome live/page/TLS/web/API/restored/offline", proc.poll() is None,
-              *(k in events for k in ("page", "control", "app", "api", "restored", "offline")), flush=True)
+        print("OBS Chrome live/page/TLS/web/API/crash/restored/offline", proc.poll() is None,
+              *(k in events for k in ("page", "control", "app", "api", "crash", "restored", "offline")), flush=True)
 
 
 def run(tmp, spawn, gate, other, narrow, live_cut, sample):

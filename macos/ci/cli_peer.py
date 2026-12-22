@@ -141,7 +141,7 @@ def main():
             os.environ.get("RUNNER_OS") == "macOS" and os.environ.get("GITHUB_RUN_ID") and
             os.geteuid() != 0 and not Path("/Library/NetGuard").exists(), "VM only")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-    from flow_fixture import enrollment_fixture, fixed_service
+    from flow_fixture import enrollment_fixture, fixed_service, fixture_writer
     from netguard import launcher, paths
     tmp = Path(sys.argv[1]).resolve(strict=True)
     require(tmp.parent == Path(os.environ["RUNNER_TEMP"]).resolve() and
@@ -180,6 +180,16 @@ def main():
         service.tick()
         require(service.write_status()["phase"] == "protected", "release failed")
         run_peer(port, tmp, root, clock(), "after-release", "target allow", True)
+        service.fixture_writer.kill()
+        service.fixture_writer.wait(timeout=3)
+        run_peer(port, tmp, root, clock(), "watch-lost", "target deny", True)
+        run_peer(port, tmp, root, clock(), "watch-lost", "control allow", False)
+        fixture_writer(case, service)
+        run_peer(port, tmp, root, clock(), "watch-replaced", "target deny", True)
+        service.tick()
+        require(service.write_status()["egress_review"]["code"] == "observed", "fresh sample missing")
+        run_peer(port, tmp, root, clock(), "watch-fresh", "target allow", True)
+        print("PASS signed CLI receiver denied dead and replaced fixture writer, fresh sample accepted.")
         target_root, at = enrollment_fixture(case)
         run_peer(port, tmp, target_root, at, "enrolled", "target allow", True)
         review = target_root / "status.json"

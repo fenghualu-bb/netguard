@@ -378,7 +378,32 @@ check "规则生效时绑定 $IFACE 直连被拦截" bash -c "! curl -s -o /dev/
 check "规则生效时普通用户直连被拦截" bash -c "! sudo -u $RUNNER curl -s -o /dev/null -m 5 https://1.1.1.1/"
 
 section "5b. 主进程离线时，独立 LaunchDaemon 必须在暂停到期后阻断"
+watch_owner() {
+    # Query as the ordinary desktop user. Only launchd can supply the
+    # expected current service PID. Never print a stamp or a status file.
+    local pid
+    pid=$(launchctl print system/com.netguard.daemon 2>/dev/null | awk '$1=="pid" && $2=="=" {print $3;exit}')
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    sudo -u "$RUNNER" "$(cat "$ROOT/python-path")" -IB -c "
+import sys
+sys.path.insert(0, '$ROOT/lib')
+from netguard import watch_lease
+stamp = watch_lease.holder('$ROOT', 0)
+assert stamp and stamp.split(':')[0] == '$pid'"
+}
+watch_gone() {
+    py "
+import os, time
+from netguard import watch_lease
+for i in range(30):
+    if watch_lease.holder('$ROOT', 0) is None:
+        break
+    time.sleep(0.1)
+assert os.path.isfile('$ROOT/watch.lease') and watch_lease.holder('$ROOT', 0) is None"
+}
+check "普通用户能从内核核对当前主进程持锁" watch_owner
 check "仅移除虚拟机内主进程，保留独立监测" launchctl bootout system/com.netguard.daemon
+check "主进程退出后旧文件仍在但持锁者消失" watch_gone
 check "建立还剩约十二秒的暂停记录（合成时间戳）" py "
 import time
 from netguard import state, strict, util
@@ -436,6 +461,7 @@ st, gd, grant = state.read_with_grant()
 assert strict.mode(st) == 'blocked' and gd['manual_required'] and gd['lockdown'] and not grant"
 check "重启主进程" launchctl bootstrap system /Library/LaunchDaemons/com.netguard.daemon.plist
 sleep 2
+check "普通用户核对新主进程持锁" watch_owner
 check "早期启动脚本没有恢复旧放行" strict_closed
 check "无确认不能使用紧急恢复" bash -c "! $ROOT/bin/netguard-recover </dev/null"
 check "拒绝恢复后防护仍然在位" strict_closed

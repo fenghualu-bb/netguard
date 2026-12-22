@@ -89,7 +89,7 @@ previous_pid=$(pid)
 test -n "$previous_pid"
 mkdir -p "$tmp/broken/app" "$tmp/broken/launchd"
 cp macos/launchd/com.netguard.strict.plist "$tmp/broken/launchd/"
-cp macos/install.sh "$tmp/broken/"
+cp macos/install.sh macos/WatchLease.swift "$tmp/broken/"
 echo '#error("deliberate guest-only compile failure")' > "$tmp/broken/app/NetGuardApp.swift"
 if sudo bash "$tmp/broken/install.sh" --ci > "$tmp/compile" 2>&1; then
     echo 'FAIL installer accepted broken source'

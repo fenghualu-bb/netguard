@@ -6,7 +6,7 @@ import stat
 import threading
 import time
 
-from . import config, control, direct, policy, probes, state, strict, util
+from . import config, control, direct, policy, probes, state, strict, util, watch_lease
 from .inspection import Inspector
 
 
@@ -188,11 +188,15 @@ class Gate:
         check(obs["flclash"]["mode"] == "global", "安全启动需要确认代理正在全局模式运行。")
         # Old snapshots have no instance proof. Wait for the first new tick.
         check(bool(obs.get("tun_binding")), "等待后台核实当前 TUN 网卡身份。")
-        binding = (obs["identity"], obs["tun"], obs["claude_egress"], obs["tun_binding"])
+        watcher = obs.get("watch_stamp")
+        binding = (obs["identity"], obs["tun"], obs["claude_egress"], obs["tun_binding"], watcher)
         check(self.binding is None or binding == self.binding, "代理、隧道或出口已变化，请重新核验后启动。")
         enrollment = self._check_enrollment(status, obs)
         self._still_current(status, [("config.json", self.stamp), ("status.json", published),
                                      ("state.json", committed)], enrollment)
+        check(status["observations"].get("watch_stamp") == watcher
+              and watch_lease.active(self.root, self.owner, watcher),
+              "无法确认本轮核验的后台进程仍在运行，拒绝转发。")
         # A slow final stat must not spend an expired grant. The grant, the
         # displayed status and the narrower target review have distinct limits.
         end, elapsed = self.clock(), time.monotonic() - mono

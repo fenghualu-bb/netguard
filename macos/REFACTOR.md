@@ -32,10 +32,10 @@
 PYTHONDONTWRITEBYTECODE=1 CG_SRC="$HOME/ClaudeGuard" /usr/bin/python3 -B -m unittest discover -s tests -p 'test_*.py'
 mkdir -p ../build
 xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_UI_TESTS -target "$(uname -m)-apple-macos13.0" \
-  -o ../build/NetGuardStatusTests app/NetGuardApp.swift tests/StatusTests.swift -framework AppKit -framework SwiftUI
+  -o ../build/NetGuardStatusTests app/NetGuardApp.swift WatchLease.swift tests/StatusTests.swift -framework AppKit -framework SwiftUI
 ../build/NetGuardStatusTests
 xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
-  -o ../build/NetGuard app/NetGuardApp.swift -framework AppKit -framework SwiftUI
+  -o ../build/NetGuard app/NetGuardApp.swift WatchLease.swift -framework AppKit -framework SwiftUI
 plutil -lint app/Info.plist launchd/*.plist
 ```
 

@@ -7,9 +7,10 @@ from . import config, events, pfrules, policy, quick
 
 
 class Inspector:
-    def __init__(self, cfg, probes, pf, clock, *, enrollment=None):
+    def __init__(self, cfg, probes, pf, clock, *, enrollment=None, watch_stamp=None):
         self.cfg, self.probes, self.pf, self.clock = cfg, probes, pf, clock
         self.enrollment = enrollment
+        self.watch_stamp = watch_stamp
 
     def identity(self, cores=None, profile=None):
         """Detect a replaced process or changed proxy profile even on the same utun."""
@@ -282,6 +283,8 @@ class Inspector:
         # never change the existing firewall or ordinary allow-list decision.
         if stamp and stamp == self.enrollment():
             obs["enrollment_stamp"] = stamp
+            if self.watch_stamp:
+                obs["watch_stamp"] = self.watch_stamp
         return f, obs
 
     def foreign_permits(self, direct=False, tunnel=None):

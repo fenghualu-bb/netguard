@@ -3,6 +3,7 @@ import hashlib
 import ipaddress
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -11,6 +12,49 @@ from unittest.mock import patch
 
 from fakes import make_service
 from netguard import config, paths, strict, util
+
+
+WRITER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from netguard import watch_lease
+with watch_lease.hold(sys.argv[2]) as stamp:
+    if not stamp:
+        raise SystemExit(92)
+    print(stamp, flush=True)
+    sys.stdin.buffer.read(1)
+"""
+
+
+def fixture_writer(case, service):
+    """A separate file-lock owner. No privileged operation, network or daemon."""
+    root = Path(paths.STATE).parent.resolve()
+    case.assertNotEqual(root, Path("/Library/NetGuard"))
+    case.assertEqual(root, Path(paths.CONFIG).parent.resolve())
+    case.assertEqual(root.stat().st_uid, os.getuid())
+    case.assertFalse(root.stat().st_mode & 0o077)
+    writer = subprocess.Popen([sys.executable, "-ISB", "-c", WRITER,
+                               str(Path(__file__).resolve().parents[1]), str(root)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              close_fds=True, env={"PATH": "/usr/bin:/bin"})
+
+    def cleanup():
+        writer.stdin.close()
+        try:
+            writer.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            writer.kill()
+            writer.wait(timeout=3)
+        finally:
+            writer.stdout.close()
+
+    case.addCleanup(cleanup)
+    case.assertTrue(select.select([writer.stdout], [], [], 5)[0])
+    stamp = writer.stdout.readline(100).decode("ascii").strip()
+    case.assertTrue(stamp.startswith(str(writer.pid) + ":"))
+    service._watch_stamp = stamp
+    service.fixture_writer = writer
+    return writer
 
 
 def fixed_service(case, *, second_entry=False):
@@ -44,6 +88,7 @@ def fixed_service(case, *, second_entry=False):
             return publish()
 
     svc._publish = publish_fixture
+    fixture_writer(case, svc)
     return fixtures
 
 
@@ -103,6 +148,21 @@ def admission_steps(case):
     review("observed")
     with case.assertRaises(Refused):
         initial.verify()
+    previous = launch()
+    previous.verify()
+    svc.fixture_writer.kill()
+    svc.fixture_writer.wait(timeout=3)
+    with case.assertRaises(Refused):
+        previous.verify()
+    yield denied()
+    fixture_writer(case, svc)
+    denied()
+    review("unavailable")
+    denied()
+    svc.tick()
+    review("observed")
+    with case.assertRaises(Refused):
+        previous.verify()
     yield launch().verify()["egress_ok"]
 
 
@@ -113,6 +173,7 @@ def enrollment_fixture(case):
     config.save(svc.cfg)
     svc.reload_config()
     svc.enable(out=lambda *_: None)
+    fixture_writer(case, svc)
     svc.tick()
     root = Path(paths.STATE).parent
     case.assertNotEqual(str(root), "/Library/NetGuard")
@@ -159,3 +220,26 @@ if __name__ == "__main__":
             subprocess.run([sys.argv[1], str(root), str(now), sys.argv[2], scenario], check=True)
         finally:
             case.doCleanups()
+    case = unittest.TestCase()
+    try:
+        svc, _, probes, clock, *_ = fixed_service(case)
+        root = Path(paths.STATE).parent
+
+        def check_reader(expected):
+            subprocess.run([sys.argv[1], str(root), str(clock()), sys.argv[2], expected], check=True)
+
+        svc.tick()
+        case.assertEqual(svc.write_status()["egress_review"]["code"], "observed")
+        check_reader("watch-live")
+        green = Path(paths.STATUS).read_bytes()
+        svc.fixture_writer.kill()
+        svc.fixture_writer.wait(timeout=3)
+        check_reader("watch-stale")
+        fixture_writer(case, svc)
+        check_reader("watch-stale")
+        case.assertTrue(green == Path(paths.STATUS).read_bytes())
+        svc.tick()
+        case.assertEqual(svc.write_status()["egress_review"]["code"], "observed")
+        check_reader("watch-live")
+    finally:
+        case.doCleanups()

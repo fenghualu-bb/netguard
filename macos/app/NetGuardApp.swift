@@ -1,6 +1,6 @@
 // NetGuard for macOS — menu bar icon and workbench window.
-// Built on the user's Mac by install.sh:  xcrun swiftc -O -swift-version 5 -parse-as-library NetGuardApp.swift
-// The app runs as the normal user and only READS /Library/NetGuard/status.json and events.jsonl.
+// Built by install.sh together with WatchLease.swift.
+// Ordinary-user access to status.json, events.jsonl and the daemon lock is read-only.
 // Every change goes through /Library/NetGuard/bin/netguard behind the macOS administrator prompt
 // (the equivalent of UAC on Windows).
 
@@ -80,6 +80,7 @@ struct NGClaudeGuard: Decodable {
 struct NGObs: Decodable {
     var checked_at: Double?
     var enrollment_stamp: String?
+    var watch_stamp: String?
     var identity: String?
     var tun_binding: String?
     var path_changed: Bool?
@@ -583,6 +584,12 @@ struct NGStatus: Decodable {
     var strict: NGStrict?
     private var egressReview: EgressReview?
 
+    mutating func checkWriter(_ active: (String?) -> Bool) {
+        if hasObservedReview && !active(observations?.watch_stamp) {
+            observations?.watch_stamp = nil
+        }
+    }
+
     private func currentReport(at now: Double) -> EgressReview {
         guard let review = egressReview else { return .missing }
         guard let stamp = updatedAt, stamp > 0, stamp <= now, now - stamp < 30,
@@ -595,7 +602,7 @@ struct NGStatus: Decodable {
         guard baseReady(at: now), freshObservation(at: now), direct == false,
               let policy = strict, policy.targetConsistent, exit_check == "both",
               let o = observations, o.egress_checked == true, o.dns_pending != true,
-              o.enrollment_stamp == policy.enrollmentStamp,
+              o.enrollment_stamp == policy.enrollmentStamp, o.watch_stamp?.isEmpty == false,
               let checked = o.checked_at, let ttl = verification_ttl,
               ttl == (policy.mode == "active" ? 7 : 30), deadline <= checked + ttl,
               o.egress_why?.isEmpty != false, o.claude_egress_why?.isEmpty != false,
@@ -1013,7 +1020,9 @@ final class Model: ObservableObject {
         let decoder = JSONDecoder()
         if let data = FileManager.default.contents(atPath: ngRoot + "/status.json") {
             do {
-                status = try decoder.decode(NGStatus.self, from: data)
+                var current = try decoder.decode(NGStatus.self, from: data)
+                current.checkWriter(WatchLease.installed)
+                status = current
                 decodeError = nil
                 announceCleanup()
             } catch {
