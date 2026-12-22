@@ -417,7 +417,9 @@ def main():
     if ROLE == "fence-probe":
         from client_owner import exercise as verify_descriptors
         from client_hold import run as check_hold
+        from client_witness import exercise as verify_independent
         verify_descriptors(user)
+        verify_independent(user)
         check_hold(user)
     experiment(user)
 
