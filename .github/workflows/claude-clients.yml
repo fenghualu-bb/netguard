@@ -22,12 +22,13 @@ jobs:
        contains(github.event.head_commit.message, '[mac-probe]') ||
        contains(github.event.head_commit.message, '[mac-web]') ||
        contains(github.event.head_commit.message, '[mac-app]'))
-    name: Isolated macOS ${{ matrix.role }}
+    name: Isolated macOS ${{ matrix.role }} (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
+        arch: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-both]') && '["arm64","x86_64"]' || contains(github.event.head_commit.message, '[mac-arm]') && '["arm64"]' || '["x86_64"]') }}
         role: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-probe]') && '["probe"]' || contains(github.event.head_commit.message, '[mac-web]') && '["chrome"]' || contains(github.event.head_commit.message, '[mac-app]') && '["desktop"]' || '["desktop","chrome"]') }}
-    runs-on: macos-26-intel
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -36,6 +37,7 @@ jobs:
       - name: Verify group-scoped isolation in a clean guest
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NG_CLIENT_ARCH: ${{ matrix.arch }}
         run: bash macos/ci/gateway_lab/client_clean.sh fence-${{ matrix.role }}
   signed:
     if: >-

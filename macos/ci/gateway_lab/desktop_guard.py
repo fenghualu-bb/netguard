@@ -35,10 +35,12 @@ def clean_guest():
                     GITHUB_REPOSITORY="fenghualu-bb/netguard",
                     GITHUB_REF="refs/heads/codex/single-egress-independent-20261222",
                     RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS")
+    arch = os.getenv("NG_CLIENT_ARCH") if os.getenv("NG_SIGNED_GUEST") == "fence-desktop" else "x86_64"
     require(all(os.environ.get(k) == v for k, v in expected.items())
             and os.environ.get("GITHUB_RUN_ID", "").isdigit() and sys.platform == "darwin"
-            and os.uname().machine == "x86_64" and sys.flags.isolated and not sys.flags.optimize
-            and os.getuid() == os.geteuid() != 0, "dedicated disposable Intel job required")
+            and arch in ("x86_64", "arm64") and os.uname().machine == arch
+            and sys.flags.isolated and not sys.flags.optimize
+            and os.getuid() == os.geteuid() != 0, "dedicated disposable Mac job required")
     account = pwd.getpwuid(os.getuid())
     require(account.pw_name == "runner" and Path.home() == Path(account.pw_dir), "unexpected runner")
     require(not any(name.upper().startswith(("CLAUDE", "ANTHROPIC", "AWS_", "BEDROCK_", "VERTEX_",

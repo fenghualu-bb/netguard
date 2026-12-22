@@ -5,7 +5,8 @@ set -euo pipefail
     [ "${GITHUB_REPOSITORY:-}" = fenghualu-bb/netguard ] && [ "${GITHUB_EVENT_NAME:-}" = push ] &&
     [ "${GITHUB_REF:-}" = refs/heads/codex/single-egress-independent-20261222 ] &&
     [ "${NG_SIGNED_GUEST:-}" = fence-chrome ] && [ "${RUNNER_OS:-}" = macOS ] &&
-    [ "$(uname -m)" = x86_64 ] && [ "$(id -un)" = runner ] && [ "$EUID" -ne 0 ] || exit 2
+    [ "$(uname -m)" = "${NG_CLIENT_ARCH:-}" ] && [ "$(id -un)" = runner ] && [ "$EUID" -ne 0 ] || exit 2
+case "$NG_CLIENT_ARCH" in x86_64|arm64) ;; *) exit 2 ;; esac
 umask 077
 tmp=$(mktemp -d /private/tmp/ngchrome-XXXXXXXX)
 cleanup() {

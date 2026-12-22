@@ -96,7 +96,8 @@ def guest(tmp):
                     RUNNER_OS="macOS", GITHUB_REPOSITORY="fenghualu-bb/netguard",
                     GITHUB_REF="refs/heads/codex/single-egress-independent-20261222")
     require(all(os.getenv(k) == v for k, v in expected.items()) and os.getenv("GITHUB_RUN_ID", "").isdigit()
-            and sys.platform == "darwin" and os.uname().machine == "x86_64"
+            and sys.platform == "darwin" and os.uname().machine in ("x86_64", "arm64")
+            and os.uname().machine == os.getenv("NG_CLIENT_ARCH")
             and sys.flags.isolated and not sys.flags.optimize and os.geteuid() == os.getuid() == 0,
             "dedicated hosted guest only")
     runner = pwd.getpwnam("runner")

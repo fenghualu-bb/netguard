@@ -1,4 +1,4 @@
-"""NetGuard's scoped PF integration test. Disposable GitHub Intel guest only.
+"""NetGuard's scoped PF integration test. Disposable GitHub Mac guest only.
 
 Only sockets of a new, unused primary group are selected. No account is
 created. The runner, job transport and the proxy are outside that group.
@@ -39,7 +39,8 @@ def guest():
                     GITHUB_REPOSITORY="fenghualu-bb/netguard",
                     GITHUB_REF="refs/heads/codex/single-egress-independent-20261222",
                     RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS")
-    require(sys.platform == "darwin" and os.uname().machine == "x86_64"
+    require(sys.platform == "darwin" and os.uname().machine in ("x86_64", "arm64")
+            and os.uname().machine == os.getenv("NG_CLIENT_ARCH")
             and all(os.environ.get(k) == v for k, v in expected.items())
             and os.environ.get("GITHUB_RUN_ID", "").isdigit()
             and ROLE in ("fence-probe", "fence-chrome", "fence-desktop")

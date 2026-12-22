@@ -1,17 +1,22 @@
 #!/bin/bash
 # Only the fresh GitHub guest gets applications. No login, user profile, tokens or system proxy.
+arch=x86_64
+if [ "${NG_SIGNED_GUEST:-}" = fence-desktop ] && [ "${1:-}" = --guard-only ] &&
+   [ "${NG_CLIENT_ARCH:-}" = arm64 ] && [ "${GITHUB_REF:-}" = refs/heads/codex/single-egress-independent-20261222 ]; then
+    arch=arm64
+fi
 set -euo pipefail
 if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] ||
    [ "${RUNNER_OS:-}" != macOS ] || [ -z "${GITHUB_RUN_ID:-}" ] ||
    [ "${GITHUB_EVENT_NAME:-}" != push ] || [ "$EUID" -eq 0 ] ||
    { [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] &&
      [ "${GITHUB_REF:-}" != refs/heads/codex/single-egress-independent-20261222 ]; } ||
-   [ "$(id -un)" != runner ] || [ "$(uname -m)" != x86_64 ] ||
+   [ "$(id -un)" != runner ] || [ "$(uname -m)" != "$arch" ] ||
    [ -e /Library/NetGuard ] || [ -e /Applications/NetGuard.app ] ||
    [ -e /Applications/Claude.app ] || [ -e /Applications/FlClash.app ] ||
    [ -e "$HOME/Library/Application Support/Claude" ] ||
    [ -e "$HOME/Library/Application Support/com.follow.clash" ]; then
-    echo 'Requires an empty hosted Intel Mac.' >&2
+    echo 'Requires an empty hosted Mac of the expected architecture.' >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."

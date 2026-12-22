@@ -11,6 +11,14 @@ case "${1:-}" in
     fence-probe|fence-chrome) script=fence ;;
     *) exit 2 ;;
 esac
+case "$1" in
+    fence-*)
+        case "${NG_CLIENT_ARCH:-}" in arm64|x86_64) ;; *) exit 2 ;; esac
+        test "$(uname -m)" = "$NG_CLIENT_ARCH"
+        echo "Hosted isolated client architecture: $NG_CLIENT_ARCH"
+        ;;
+    *) NG_CLIENT_ARCH=x86_64 ;;
+esac
 if compgen -e | grep -Ei '^(CLAUDE|ANTHROPIC|BEDROCK_|VERTEX_|GOOGLE_APPLICATION_CREDENTIALS|AWS_ACCESS_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN)' >/dev/null; then
     echo 'Refusing existing provider environment' >&2
     exit 2
@@ -31,4 +39,4 @@ exec /usr/bin/env -i HOME="$HOME" USER=runner LOGNAME=runner PATH=/usr/bin:/bin:
     LANG=en_US.UTF-8 TMPDIR="$TMPDIR" RUNNER_TEMP="$RUNNER_TEMP" \
     GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
     GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" RUNNER_ENVIRONMENT=github-hosted \
-    NG_SIGNED_GUEST="$role" RUNNER_OS=macOS "$@"
+    NG_SIGNED_GUEST="$role" NG_CLIENT_ARCH="$NG_CLIENT_ARCH" RUNNER_OS=macOS "$@"
