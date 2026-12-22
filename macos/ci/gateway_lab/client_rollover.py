@@ -96,8 +96,8 @@ def rotate(user, pf, gate, fresh, replace):
             exclusive(old)
             # Leave both endpoints of the established stream open. PF alone
             # must prevent the next bytes before the supervisor closes it.
-            replace(None)
-            before = pf.packet_count("ng_vm_sealed")
+            replace(None, source=conn.getpeername()[1])
+            before = pf.packet_count("ng_vm_inflight")
             client.stdin.write(b"x")
             client.stdin.flush()
             expect(client, b"attempt")
@@ -106,7 +106,7 @@ def rotate(user, pf, gate, fresh, replace):
                     require(not conn.recv(16), "post-veto payload received")
                 except ConnectionResetError:
                     pass
-            require(pf.packet_count("ng_vm_sealed") > before, "no established-stream denial")
+            require(pf.packet_count("ng_vm_inflight") > before, "no established-stream denial")
             control(user, pf, gate, False, "ng_vm_sealed")
             control(user, pf, fresh, False, "ng_vm_tcp4")
             print("PASS listener retained on worker death, PF alone stopped established writes and new sockets",
@@ -118,6 +118,7 @@ def rotate(user, pf, gate, fresh, replace):
         replacement.listen(8)
         control(user, pf, replacement, True, "ng_vm_sealed", ordinary=True)
         control(user, pf, replacement, False, "ng_vm_sealed")
+        print("OBS separate retired-stream PF hits", pf.packet_count("ng_vm_inflight"), flush=True)
         try:
             replace(replacement)
         except SystemExit as exc:

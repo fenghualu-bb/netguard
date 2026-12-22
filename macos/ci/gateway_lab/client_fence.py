@@ -63,7 +63,7 @@ def guest():
     return user
 
 
-def rules(port, forbidden, *, closed=False):
+def rules(port, forbidden, *, closed=False, pending=None):
     require(type(forbidden) is int and 1024 <= forbidden <= 65535 and port != forbidden, "invalid trap")
     require(type(port) is int and 1024 <= port <= 65535, "invalid port")
     rows = [f'pass out quick on lo0 inet proto tcp from {LOOP} to {LOOP} port = {port} '
@@ -76,6 +76,13 @@ def rules(port, forbidden, *, closed=False):
     if closed:
         rows[0] = (f'block return out quick on lo0 inet proto tcp from {LOOP} to {LOOP} port = {port} '
                    f'group {GID} label "ng_vm_sealed"')
+    if pending is not None:
+        # Retransmissions can outlive the process. Keep them blocked and
+        # count this exact old tuple separately from every new connection.
+        source, retired = pending
+        require(all(type(n) is int and 1024 <= n <= 65535 for n in pending), "invalid pending socket")
+        rows.insert(0, f'block return out quick on lo0 inet proto tcp from {LOOP} port = {source} '
+                       f'to {LOOP} port = {retired} group {GID} label "ng_vm_inflight"')
     return "\n".join(rows) + "\n"
 
 
@@ -105,14 +112,17 @@ def isolated(port, forbidden):
             require(pf.enabled() and pfrules.token_in_references(token, pf.references()) and
                     pf.main_rules() == base and pfrules.fingerprint(pf.anchor_rules()) == initial,
                     "changed PF policy or token")
-        used, active = {port}, port
+        used, active, pending = {port}, port, None
 
-        def replace(next_gate):
-            nonlocal initial, active
+        def replace(next_gate, *, source=None):
+            nonlocal initial, active, pending
             verify()
             if next_gate is None:
                 require(active is not None, "already sealed")
-                replacement = rules(active, forbidden, closed=True)
+                if source is not None:
+                    require(pending is None, "pending tuple already set")
+                    pending = (source, active)
+                replacement = rules(active, forbidden, closed=True, pending=pending)
                 active = None
             else:
                 from client_offline import listing
@@ -120,7 +130,7 @@ def isolated(port, forbidden):
                 candidate = next_gate.getsockname()[1]
                 listing(candidate, True)
                 require(candidate not in used, "stale endpoint")
-                replacement = rules(candidate, forbidden)
+                replacement = rules(candidate, forbidden, pending=pending)
                 used.add(candidate)
                 active = candidate
             pf.load(replacement)
