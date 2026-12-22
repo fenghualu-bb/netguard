@@ -111,6 +111,8 @@ def orphan_test(proc, user, peer, start):
                 "orphan did not veto launch")
         print("PASS actual signed network helper after parent death vetoed re-entry without main process",
               flush=True)
+        from client_restrict import verify_orphan
+        verify_orphan(user, proc.pid, worker)
     finally:
         procs.signal_if_same(worker, signal.SIGCONT)
         for row in tree(user):

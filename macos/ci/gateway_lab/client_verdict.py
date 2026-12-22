@@ -67,9 +67,9 @@ def cut_live(conn, challenge, pf, replace, contexts, recheck):
         require(not veto.check((wrong,), None) and veto.sealed and not wrong.completed
                 and len(wrong.events) == 1 and wrong.events[0][-1] == "trace", "missing live B observation")
         require(not select.select([conn], [], [], .1)[0], "connection closed or received early data")
-        if recheck is not None:
-            recheck()
-            require(not select.select([conn], [], [], 0)[0], "connection ended during peer validation")
+        recheck()
+        require(not select.select([conn], [], [], 0)[0], "connection ended during peer validation")
+        print("PASS original signed peer still owns the challenged connection after veto", flush=True)
         result = measure(conn, challenge, lambda: pf.packet_count("ng_vm_inflight"))
         print("OBS signed challenge pre-existing hits, outcome, elapsed ms", result.before, result.outcome,
               result.elapsed_ms, flush=True)

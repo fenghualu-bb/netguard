@@ -19,6 +19,71 @@ def quiet(*_):
 
 
 class FirstObservation(unittest.TestCase):
+    def test_slow_legacy_export_cannot_delay_enforcement(self):
+        svc, _, probes, clock, kills, _ = make_service(self)
+        probes.egress_ip = BAD
+        start = clock()
+        save = util.write_json
+        exports = []
+
+        def slow_copy(path, data, *args, **kwargs):
+            if path == paths.GUARD and data.get("lockdown") and not exports:
+                exports.append(list(kills))
+                clock.advance(7)
+            return save(path, data, *args, **kwargs)
+
+        with mock.patch.object(util, "write_json", side_effect=slow_copy):
+            svc.tick()
+        self.assertEqual(exports, [[start]])
+        self.assertEqual(kills, [start])
+        self.assertTrue(json.loads(Path(paths.GUARD).read_text())["lockdown"])
+
+    def test_first_process_action_already_has_durable_lock_and_no_grant(self):
+        svc, _, probes, _, _, _ = make_service(self)
+        probes.egress_ip = BAD
+        seen = []
+
+        def observe():
+            state, guard, grant = snapshots.read_with_grant()
+            seen.append((state["claude_block"], guard["lockdown"], grant, state["rules_fp"]))
+            return 3
+
+        svc._killer = observe
+        svc.tick()
+        self.assertEqual(seen, [(True, True, None, None)])
+
+    def test_failed_primary_write_never_starts_process_action_or_export(self):
+        svc, _, _, _, kills, _ = make_service(self)
+        state, guard = snapshots.read()
+        with mock.patch.object(util, "write_json", side_effect=OSError("no commit")) as save:
+            with self.assertRaises(OSError):
+                svc._restrict(state, guard)
+        self.assertFalse(kills)
+        self.assertEqual([call.args[0] for call in save.call_args_list], [paths.STATE])
+
+    def test_restrictive_commit_rejects_open_and_already_verified_states(self):
+        make_service(self)
+        state, guard = snapshots.read()
+        for changes in (dict(claude_block=False), dict(claude_block=1),
+                        dict(claude_block=True, rules_fp="old")):
+            with self.subTest(changes=changes), mock.patch.object(util, "write_json") as write:
+                with self.assertRaises(snapshots.SnapshotError):
+                    with snapshots.committed_restriction(dict(state, **changes), guard):
+                        self.fail("not restricted")
+                write.assert_not_called()
+
+    def test_interrupted_enforcement_preserves_restriction_and_export(self):
+        svc, _, probes, _, _, _ = make_service(self)
+        probes.egress_ip = BAD
+        with mock.patch.object(svc, "kill_claude", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                svc.tick()
+        state, guard, grant = snapshots.read_with_grant()
+        self.assertTrue(state["claude_block"] and guard["lockdown"] and guard["manual_required"])
+        self.assertIsNone(grant)
+        self.assertIsNone(state["rules_fp"])
+        self.assertEqual(json.loads(Path(paths.GUARD).read_text())["reason_codes"], ["egress"])
+
     def test_mismatch_is_committed_and_enforced_before_slow_inventory(self):
         svc, _, probes, clock, kills, _ = make_service(self)
         probes.tun = None
@@ -95,7 +160,7 @@ class FirstObservation(unittest.TestCase):
         for inputs, require in ((state, True), (dict(state, killswitch=True), False),
                                 (dict(state, claude_block=True), False)):
             with self.assertRaises(ValueError):
-                svc.inspector().observe(inputs, require=require, on_ordinary_mismatch=mock.Mock())
+                svc.inspector().observe(inputs, require=require, on_mismatch=mock.Mock())
 
 
 class GuardSafety(unittest.TestCase):

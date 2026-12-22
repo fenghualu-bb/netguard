@@ -311,7 +311,7 @@ def applications(user, pf, verify, replace, gate, other, directory):
         replace(None, report=conn)
         report_socket.append(conn)
 
-    def live_cut(conn, challenge, recheck=None):
+    def live_cut(conn, challenge, recheck):
         # Desktop creates its own empty support directory after exec.
         # Revalidate this live child and socket, never re-use a clean
         # startup predicate to identify a running process.
@@ -319,13 +319,13 @@ def applications(user, pf, verify, replace, gate, other, directory):
                 and selected(children[0].pid, user.pw_uid) and conn.getsockname() == endpoint
                 and conn.getpeername()[0] == LOOP,
                 "unexpected live socket")
+        require(callable(recheck), "missing live signed client attribution")
         if ROLE == "fence-chrome":
             hits = [pf.packet_count(k) for k in ("ng_vm_report", "ng_vm_new", "ng_vm_wrong",
                                                  "ng_vm_tcp6", "ng_vm_offline_ice")]
             print("OBS browser while down: verdict/new SYN/direct IPv4/direct IPv6/new STUN port", hits, flush=True)
             require(report_socket == [conn] and min(hits) > 0, "insufficient offline browser evidence")
         else:
-            require(callable(recheck), "missing live Desktop attribution")
             checkpoint()
         cut_live(conn, challenge, pf, replace, contexts, recheck)
         verify()

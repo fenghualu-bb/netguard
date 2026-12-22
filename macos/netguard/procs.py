@@ -169,20 +169,41 @@ def ps_snapshot(runner=util.run):
     return rows
 
 
-def signal_if_same(row, sig):
-    """Send `sig` only if the pid still runs the same program started at the same time.
+def _signal_identity(row):
+    """A short kernel record or a ps fallback is inventory only."""
+    start, path = row.get("start"), row.get("path")
+    return (type(row.get("pid")) is int and isinstance(start, tuple) and len(start) == 2
+            and all(type(value) is int for value in start)
+            and start[0] > 0 and 0 <= start[1] < 1_000_000
+            and all(type(row.get(k)) is int and row[k] >= 0 for k in ("uid", "ruid"))
+            and isinstance(path, str) and os.path.isabs(path) and "\0" not in path)
 
-    Returns 0 on success, or an errno (ESRCH when the process is gone or was replaced).
+
+def signal_if_same(row, sig):
+    """Re-check the executable, owner and kernel start time before signalling.
+
+    A missing record can also mean permission loss. Treat uncertain
+    identities as enforcement failures, not as confirmed disappearance.
+    A helper may be reparented, so the parent is not part of this check.
     """
     import errno
-    if row["pid"] <= 1 or row["pid"] == os.getpid():
+    pid = row.get("pid")
+    if type(pid) is not int or not 1 < pid < 2**31 or pid == os.getpid():
         return errno.EINVAL
-    if row.get("start") is not None:
-        fresh = current(row["pid"])
-        if fresh is None or fresh["start"] != row["start"] or fresh["path"] != row["path"]:
-            return errno.ESRCH
+    if not _signal_identity(row):
+        return errno.EAGAIN
     try:
-        os.kill(row["pid"], sig)
+        fresh = current(pid)
+        if fresh is None:
+            os.kill(pid, 0)  # Existence check only. Never use it to authorize a signal.
+            return errno.EAGAIN
+        if not _signal_identity(fresh) or fresh.get("pid") != pid:
+            return errno.EAGAIN
+        if fresh["start"] != row["start"]:
+            return errno.ESRCH
+        if any(fresh[k] != row[k] for k in ("uid", "ruid", "path")):
+            return errno.EAGAIN
+        os.kill(pid, sig)
         return 0
     except ProcessLookupError:
         return errno.ESRCH

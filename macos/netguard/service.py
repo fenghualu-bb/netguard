@@ -574,12 +574,12 @@ class Service:
                          watch_stamp=self._watch_stamp,
                          compare=self._compare_approval if self._approval else None)
 
-    def observe(self, state, integ=None, require=False):
-        return self.inspector().observe(state, integ, require)
+    def observe(self, state, integ=None, require=False, on_mismatch=None):
+        return self.inspector().observe(state, integ, require, on_mismatch=on_mismatch)
 
-    def _confirm_outage(self, state, obs, findings):
+    def _confirm_outage(self, state, obs, findings, just_restricted=False):
         """A tunnel can disappear during HTTPS, after the initial route read."""
-        if (not self.direct_on(state) or state["claude_block"]
+        if (not self.direct_on(state) or (state["claude_block"] and not just_restricted)
                 or not obs.get("path_changed") or not obs.get("proxy_up")
                 or not any(f["key"] == "tun" for f in findings)):
             return False
@@ -758,32 +758,27 @@ class Service:
             integ = self.ensure_rules(state) if state["killswitch"] else None
             prefer_session = (continuity.eligible(state, guard, self.cfg)
                               and not self._config_error and not self._timeout_recovery)
+
+            # A later probe or helper inventory can block or throw. A definite
+            # veto must already be durable, even during an otherwise fresh grant.
+            # Only this routine check holds StateLock and can supply the hook.
+            def veto(finding, sample):
+                guard.update(last_check=int(self.clock()), last_findings=[finding["text"]],
+                             observations=dict(sample), duration=round(self.clock() - started, 1))
+                self._lock(state, guard, [finding])
+
+            report = (veto if guard["enabled"] and not guard["lockdown"] and not state["claude_block"]
+                      and not state["pending"] and "strict" not in state and not self._timeout_recovery else None)
             if self._timeout_recovery:
                 findings, obs = self.observe(state, integ, require=True)
             elif prefer_session:
-                findings, obs = self.inspector().observe(state, integ, continuity=True)
-            elif (not guard["last_check"] and guard["enabled"] and not guard["lockdown"]
-                  and not state["killswitch"] and not state["claude_block"] and not state["pending"]
-                  and "strict" not in state and self.checks_ordinary_exit()):
-                # A fresh installation has no firewall yet. Persist the first real veto and
-                # stop the client before inventory (including the helper's launchctl query).
-                # No partial observation reaches the grant writer, even if inventory fails.
-                def veto(finding, sample):
-                    guard.update(last_check=int(self.clock()), last_findings=[finding["text"]],
-                                 observations=dict(sample), duration=round(self.clock() - started, 1))
-                    self._lock(state, guard, [finding])
-
-                findings, obs = self.inspector().observe(state, on_ordinary_mismatch=veto)
-                if state["claude_block"]:  # veto ran under this same StateLock
-                    obs["dns_block"] = bool(state.get("dns_block"))
-                    self._watch_error = None
-                    self._lock_reasons(guard, findings)
-                    guard.update(check_error=self._config_error, observations=obs, last_findings=guard["reasons"])
-                    snapshots.commit(state, guard)
-                    return guard
+                findings, obs = self.inspector().observe(state, integ, continuity=True, on_mismatch=report)
             else:
-                findings, obs = self.observe(state, integ)
-            self._confirm_outage(state, obs, findings)
+                findings, obs = self.observe(state, integ, False, report)
+            restricted = report is not None and state["claude_block"]
+            # Preserve evidence of a simultaneous tunnel outage even if the
+            # first finding already isolated the client during this sample.
+            self._confirm_outage(state, obs, findings, restricted)
             self._watch_error = None
             guard["check_error"] = self._config_error
             # Do not wait for background DNS or extra I/O to act on a bad exit.
@@ -814,6 +809,16 @@ class Service:
             if (prefer_session and self._direct.pending
                     and (was_waiting or guard.get("watchdog_verified"))):
                 obs["dns_pending"] = True
+            if restricted:
+                # Keep all additional findings. Do not issue a second trigger,
+                # reuse the pre-isolation integrity result or reach a grant path.
+                if state["killswitch"]:
+                    obs["integrity"] = dict(self.integrity(state), token_live=self.token_live())
+                obs.pop("watch_stamp", None)
+                self._lock_reasons(guard, findings)
+                guard.update(observations=obs, last_findings=guard["reasons"])
+                snapshots.commit(state, guard)
+                return guard
             if prefer_session and continuity.missing(state, obs) and not findings:
                 # Re-read local enforcement after blocking I/O. A missed exit
                 # never excuses a missing tunnel, changed identity or broken pf.
@@ -1061,8 +1066,9 @@ class Service:
         # for DNS. A failed/crashed load leaves a repairable, invalid fingerprint.
         before = dict(state) if check_base else None
         state.update(claude_block=True, rules_fp=None)
-        snapshots.commit(state, guard)
-        killed = self.kill_claude()
+        # A second fsync for the legacy guard copy must not delay signals.
+        with snapshots.committed_restriction(state, guard):
+            killed = self.kill_claude()
         if before:
             # Never let the isolation reload hide a broken baseline. A failed
             # read cancels recovery only, it must not interrupt enforcement.

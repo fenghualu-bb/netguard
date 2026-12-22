@@ -182,8 +182,10 @@ def check_owner(proc, runner, connection, verified):
     running = procs.current(proc.pid)
     require(running and running["start"] == main["start"] and Path(running["path"]).samefile(BINARY)
             and selected(proc.pid, runner.pw_uid), "Chrome main identity changed during checks")
-    require(current and current["start"] == row["start"] and current["path"] == row["path"],
+    require(current and current["start"] == row["start"] and current["path"] == row["path"]
+            and selected(child, runner.pw_uid),
             "Chrome peer identity changed")
+    return main["start"], child, row["start"], path
 
 
 def reply(code, body=b""):
@@ -191,7 +193,7 @@ def reply(code, body=b""):
             b"Connection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
 
 
-def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut):
+def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
     from client_offline import unplug
 
     key = [h.split(b":", 1)[1].strip() for h in headers if h.lower().startswith(b"sec-websocket-key:")]
@@ -216,7 +218,7 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut):
         ping = b"\x89\x02ok"
         conn.sendall(ping)
         read_frame(b"\x8a\x82")
-        live_cut(conn, ping)
+        live_cut(conn, ping, recheck)
         require(proc.poll() is None, "Chrome exited during veto")
 
 
@@ -262,7 +264,7 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                         require(not extra and not any(h.lower().startswith(
                             (b"cookie:", b"authorization:", b"proxy-authorization:")) for h in headers),
                             "unexpected credential or premature TLS")
-                        check_owner(proc, runner, conn, verified)
+                        original = check_owner(proc, runner, conn, verified)
                         event = HOSTS[path]
                         tests = {"control": "initial", "quick": "quick", "route": "route", "observer": "observer",
                                  "app": "mismatch", "api": "missing",
@@ -271,7 +273,8 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                         # prior approval. Only the local control hosts can
                         # complete CONNECT, even in a faulty test sequence.
                         permitted = event not in events and sample(tests[event])
-                        check_owner(proc, runner, conn, verified)
+                        require(original == check_owner(proc, runner, conn, verified),
+                                "different Chrome peer at CONNECT decision")
                         if permitted:
                             require(event in ("control", "restored"), "web target received approval")
                             conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -290,13 +293,18 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                         elif path == b"/offline":
                             require(events == {"page", *HOSTS.values()},
                                     "missing Chrome evidence")
-                            check_owner(proc, runner, conn, verified)
+                            original = check_owner(proc, runner, conn, verified)
+
+                            def recheck():
+                                require(original == check_owner(proc, runner, conn, verified),
+                                        "different Chrome peer at offline WebSocket challenge")
+
                             # Keys are sockets. Values contain only the bytes
                             # of each incomplete speculative HTTP request.
                             for old in pending:
                                 old.close()
                             pending.clear()
-                            verify_offline(proc, gate, conn, headers, traps, narrow, live_cut)
+                            verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck)
                             events.add("offline")
                             return
                         elif path == b"/error":
