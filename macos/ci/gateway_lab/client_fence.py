@@ -5,11 +5,11 @@ created. The runner, job transport and the proxy are outside that group.
 This does not cover unowned traffic, privileged IPC or unrelated processes.
 """
 import contextlib
+import ctypes
 import grp
 import os
 from pathlib import Path
 import pwd
-import re
 import select
 import signal
 import socket
@@ -20,7 +20,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE.parent.parent)]
-from netguard import pfrules, procs
+from netguard import pfrules, procs, util
 from desktop_guard import listener
 
 ROLE = os.getenv("NG_SIGNED_GUEST")
@@ -46,7 +46,7 @@ def guest():
             and sys.flags.isolated and not sys.flags.optimize
             and os.getuid() == os.geteuid(), "dedicated guest required")
     user = pwd.getpwnam("runner")
-    require(user.pw_uid > 0 and ((os.getuid() == user.pw_uid and len(sys.argv) >= 1)
+    require(user.pw_uid > 0 and ((os.getuid() == user.pw_uid)
             or (os.getuid() == 0 and sys.argv[1:] == ["--fixture"] and
                 os.getenv("SUDO_USER") == "runner" and os.getenv("SUDO_UID") == str(user.pw_uid))),
             "unexpected runner")
@@ -63,10 +63,13 @@ def guest():
     return user
 
 
-def rules(port):
+def rules(port, forbidden):
+    require(type(forbidden) is int and 1024 <= forbidden <= 65535 and port != forbidden, "invalid trap")
     require(type(port) is int and 1024 <= port <= 65535, "invalid port")
     rows = [f'pass out quick on lo0 inet proto tcp from {LOOP} to {LOOP} port = {port} '
-            f'group {GID} flags any no state label "ng_vm_gate"']
+            f'group {GID} flags any no state label "ng_vm_gate"',
+            f'block return out quick on lo0 inet proto tcp from {LOOP} to {LOOP} port = {forbidden} '
+            f'group {GID} label "ng_vm_wrong"']
     for af, v in (("inet", "4"), ("inet6", "6")):
         for proto in ("tcp", "udp"):
             rows.append(f'block return out quick {af} proto {proto} all group {GID} label "ng_vm_{proto}{v}"')
@@ -74,7 +77,7 @@ def rules(port):
 
 
 @contextlib.contextmanager
-def isolated(port):
+def isolated(port, forbidden):
     pf = pfrules.PF()
     base, enabled = pf.main_rules(), pf.enabled()
     require(pfrules.MAIN_ANCHOR_RE.search(base) and not pf.anchor_rules().strip()
@@ -86,7 +89,7 @@ def isolated(port):
         pass
     else:
         require(False, "registered group")
-    text = rules(port)
+    text = rules(port, forbidden)
     pf.check_syntax(text)
     initial = None
     token = None
@@ -103,6 +106,8 @@ def isolated(port):
         yield pf, verify
         verify()
     finally:
+        require(not any(row["gid"] == GID for row in procs.snapshot()),
+                "selected processes remain, keep guest restrictions until disposal")
         if initial is not None and pfrules.fingerprint(pf.anchor_rules()) == initial:
             pf.flush()
         pf.release_token(token)
@@ -180,7 +185,7 @@ def controls(user, pf, gate, other):
         u4.bind((LOOP, gate.getsockname()[1]))
         u6.bind((V6, 0))
         control(user, pf, gate, True, "ng_vm_gate")
-        for sock, label in ((other, "ng_vm_tcp4"), (v6, "ng_vm_tcp6"),
+        for sock, label in ((other, "ng_vm_wrong"), (v6, "ng_vm_tcp6"),
                             (u4, "ng_vm_udp4"), (u6, "ng_vm_udp6")):
             control(user, pf, sock, True, label, ordinary=True)
             control(user, pf, sock, False, label)
@@ -191,11 +196,82 @@ def controls(user, pf, gate, other):
               flush=True)
 
 
-def experiment(user):
-    with listener() as gate, listener() as other, isolated(gate.getsockname()[1]) as (pf, verify):
-        controls(user, pf, gate, other)
+def selected(pid, uid):
+    # snapshot() exposes real gid. PF uses the socket creator's effective gid.
+    info = procs._BSDInfo()
+    size = ctypes.sizeof(info)
+    got = procs._libproc().proc_pidinfo(pid, procs.PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
+    return got == size and info.pid == pid and info.uid == info.ruid == uid and info.gid == info.rgid == GID
+
+
+def applications(user, pf, verify, gate, other, directory):
+    if ROLE == "fence-chrome":
+        import client_chrome as adapter
+    elif ROLE == "fence-desktop":
+        import client_native as adapter
+    else:
+        require(False, "unknown client")
+    tmp = directory / "work"
+    tmp.mkdir(mode=0o700)
+    os.chown(tmp, user.pw_uid, user.pw_gid)
+    children = []
+
+    def spawn(args, env, cwd):
+        binary = adapter.BINARY
+        require(not children and Path(args[0]) == binary and binary.resolve(strict=True) == binary
+                and (cwd == tmp or tmp in cwd.resolve(strict=True).parents)
+                and env.get("USER") == user.pw_name
+                and not any(key.startswith(("DYLD_", "CLAUDE", "ANTHROPIC", "AWS_")) for key in env),
+                "unexpected client entry")
         verify()
-        require(ROLE == "fence-probe", "no application adapter selected")
+        proc = subprocess.Popen(command(user, GID, args), env=env, cwd=cwd, **identity(user, GID))
+        children.append(proc)
+        require(selected(proc.pid, user.pw_uid), "unconfined child")
+        return proc
+
+    labels = ("ng_vm_gate", "ng_vm_wrong", "ng_vm_tcp4", "ng_vm_tcp6", "ng_vm_udp4", "ng_vm_udp6")
+    before = [pf.packet_count(label) for label in labels]
+    try:
+        adapter.run(tmp, spawn, gate, other)
+        verify()
+        require(len(children) == 1 and children[0].poll() is not None, "client still running")
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=4)
+        end = time.monotonic() + 5
+        while True:
+            remaining = [row for row in procs.snapshot() if row["gid"] == GID]
+            if not remaining:
+                break
+            if time.monotonic() > end:
+                for row in remaining:
+                    if selected(row["pid"], user.pw_uid):
+                        procs.signal_if_same(row, signal.SIGKILL)
+                time.sleep(.5)
+                break
+            time.sleep(.1)
+        changes = [pf.packet_count(k) - n for k, n in zip(labels, before)]
+        print("OBS isolated application only: gate/wrong/TCP4/TCP6/UDP4/UDP6", changes, flush=True)
+    require(changes[0] > 0 and changes[1] > 0, "app did not exercise both local PF decisions")
+    if ROLE == "fence-chrome":
+        require(changes[3] > 0, "no browser TCP6 deny evidence")
+    require(not select.select([other], [], [], .2)[0], "late application connection")
+    control(user, pf, other, True, "ng_vm_wrong", ordinary=True)
+    print("PASS scoped client with unrelated receiver still accessible", flush=True)
+
+
+def experiment(user):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ngf-") as name:
+        directory = Path(name).resolve()
+        directory.chmod(0o711)
+        with util.StateLock(directory / "lock"), listener() as gate, listener() as other, \
+                isolated(gate.getsockname()[1], other.getsockname()[1]) as (pf, verify):
+            controls(user, pf, gate, other)
+            verify()
+            if ROLE != "fence-probe":
+                applications(user, pf, verify, gate, other, directory)
 
 
 def main():
@@ -210,5 +286,11 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
+        tb = exc.__traceback__
+        while tb:
+            filename = Path(tb.tb_frame.f_code.co_filename)
+            if filename.parent == HERE:
+                print("OBS fixture stage", filename.name, tb.tb_lineno, flush=True)
+            tb = tb.tb_next
         print("FAIL fixture", type(exc).__name__, flush=True)
         raise SystemExit(1)
