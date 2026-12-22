@@ -268,6 +268,7 @@ def cases(sender, observer, relay, client, sink):
     attempt("channel lost or invalid", fault="stall", scenario="stall", traces=1)
     attempt("unknown_ca", scenario="untrusted", traces=0)
     attempt("channel lost or invalid", fault="lost_ack", business=True)
+    attempt("delivered", fault="chunked", business=True)
     attempt("delivered", business=True)
     print("PASS redirect, replay, framing, stale, unknown CA, missing and slow checks denied; lost ACK not retried",
           flush=True)

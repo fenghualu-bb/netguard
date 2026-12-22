@@ -11,6 +11,23 @@ on:
 permissions:
   contents: read
 jobs:
+  public-format:
+    name: Anonymous public diagnostic format (observational only)
+    if: >-
+      github.repository == 'fenghualu-bb/netguard' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/single-egress-independent-20261222' &&
+      contains(github.event.head_commit.message, '[check-origin]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Observe only the public CDN diagnostic schema without an account
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: /usr/bin/python3 -IB macos/ci/gateway_lab/public_shape.py
   gateway:
     if: >-
       github.repository == 'fenghualu-bb/netguard' &&

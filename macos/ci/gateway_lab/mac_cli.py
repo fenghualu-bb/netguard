@@ -130,8 +130,10 @@ def exercise(tmp, driver, allowed, receiver_ports):
                 check_socket_owner(peer, proc.pid, port)
                 try:
                     result = driver.submit(body)
-                except Denied:
-                    require(not allowed, "matching channel unexpectedly denied")
+                except Denied as refusal:
+                    # A timeout after the first GET is not a successful denial.
+                    require(not allowed and str(refusal) == "unverified observation",
+                            "unexpected channel rejection")
                 else:
                     require(allowed and result == b"OK", "unexpected channel delivery")
                 conn.sendall(response(allowed, streaming))
@@ -173,9 +175,10 @@ def main():
         require(not a.events and b.events, "failed to reach the mismatched receiver")
         selected = a
         exercise(tmp, driver, True, ports)
-    require(b.events and all(ip == "::1" and kind == "trace" for _, ip, kind in b.events),
+    require(b.completed == 0 and b.events
+            and all(ip == "::1" and kind == "trace" for _, ip, kind in b.events),
             "mismatched receiver saw business data or no trace")
-    require([kind for _, _, kind in a.events] == ["trace", "trace", "business"]
+    require(a.completed == 1 and [kind for _, _, kind in a.events] == ["trace", "trace", "business"]
             and {ip for _, ip, _ in a.events} == {"127.0.0.1"}
             and len({cid for cid, _, _ in a.events}) == 1, "delivery not bound to the checked connection")
     print("PASS sandboxed signed CLI and loopback gateway: B trace only, A two traces and one POST "

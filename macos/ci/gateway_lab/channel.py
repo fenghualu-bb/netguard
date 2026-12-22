@@ -64,14 +64,22 @@ def response(sock, size, mime):
         reply.begin()
         headers = reply.headers
         lengths = headers.get_all("Content-Length", [])
+        encodings = headers.get_all("Transfer-Encoding", [])
+        fixed = (not encodings and len(lengths) == 1 and re.fullmatch("[1-9][0-9]{0,4}", lengths[0])
+                 and int(lengths[0]) <= size)
+        chunked = not lengths and encodings == ["chunked"] and reply.chunked
+        content = headers.get_all("Content-Type", [])
+        keep = headers.get_all("Connection", [])
         verify(reply.version == 11 and reply.status == 200 and
-               not headers.defects and not reply.will_close and
-               len(lengths) == 1 and re.fullmatch("[1-9][0-9]{0,4}", lengths[0]) and
-               int(lengths[0]) <= size and headers.get_all("Content-Type") == [mime] and
-               not any(x in headers for x in ("Location", "Transfer-Encoding", "Content-Encoding",
-                                              "Upgrade", "Age", "Via", "Connection", "Set-Cookie")),
+               not headers.defects and not reply.will_close and (fixed or chunked) and
+               (not keep or (len(keep) == 1 and keep[0].lower() == "keep-alive")) and
+               len(content) == 1 and content[0].lower() in (mime, mime + "; charset=utf-8") and
+               not any(x in headers for x in ("Location", "Content-Encoding",
+                                              "Upgrade", "Age", "Via", "Set-Cookie")),
                "unexpected framing, cache, redirect or status")
-        return reply.read()
+        data = reply.read(size + 1)
+        verify(len(data) <= size and (chunked or len(data) == int(lengths[0])), "truncated or oversized")
+        return data
 
 
 def trace(data, nonce, target):
@@ -97,6 +105,13 @@ class Driver:
 
     def submit(self, body):
         verify(type(body) is bytes and 0 < len(body) <= MAX, "size")
+        return self._exchange(body)
+
+    def observe(self):
+        """Readiness signal only. This cannot authorize any other connection."""
+        return self._exchange(None)
+
+    def _exchange(self, body):
         verify(self.serial.acquire(blocking=False), "busy")
         try:
             verify(self.context.check_hostname and self.context.verify_mode == ssl.CERT_REQUIRED,
@@ -121,6 +136,9 @@ class Driver:
                         sock.sendall((f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {HOST}\r\n"
                                       f"User-Agent: {nonce}\r\nCache-Control: no-store\r\n\r\n").encode())
                         trace(response(sock, 4096, "text/plain"), nonce, self.target)
+                    if body is None:
+                        active(sock)
+                        return True
                     header = (f"POST /v1/messages HTTP/1.1\r\nHost: {HOST}\r\n"
                               f"Content-Length: {len(body)}\r\n\r\n").encode()
                     active(sock)
@@ -189,6 +207,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if fault == "too_large":
             data += b"x" * 5000
         self.previous = data
+        if fault == "chunked":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=UTF-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n")
+            return
         self.reply(data, extra={"age": [("Age", "1")], "close": [("Connection", "close")],
                                 "framing": [("Content-Length", str(len(data)))]}.get(fault, ()))
 
