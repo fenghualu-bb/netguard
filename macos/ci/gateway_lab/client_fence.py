@@ -115,9 +115,10 @@ def isolated(port, forbidden):
                 replacement = rules(active, forbidden, closed=True)
                 active = None
             else:
-                require(active is None and next_gate.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
-                        and next_gate.getsockname()[0] == LOOP, "new live local endpoint required")
+                from client_offline import listing
+                require(active is None and next_gate.getsockname()[0] == LOOP, "new live local endpoint required")
                 candidate = next_gate.getsockname()[1]
+                listing(candidate, True)
                 require(candidate not in used, "stale endpoint")
                 replacement = rules(candidate, forbidden)
                 used.add(candidate)

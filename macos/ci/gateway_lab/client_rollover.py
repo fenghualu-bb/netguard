@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 from client_fence import GID, LOOP, command, control, guest, identity, require
+from client_offline import listing
 
 PENDING = """
 import socket, sys
@@ -31,11 +32,14 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=3) as s:
 
 HOLDER = """
 import signal, socket, sys
-with socket.socket(fileno=0) as listener:
-    if listener.getsockname() != ('127.0.0.1',int(sys.argv[1])) or not listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN):
+try:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM, fileno=0)
+    if listener.getsockname() != ('127.0.0.1',int(sys.argv[1])):
         sys.exit(94)
-    print('custody', flush=True)
-    signal.pause()
+except OSError as exc:
+    sys.exit(exc.errno)
+print('custody', flush=True)
+signal.pause()
 """
 
 
@@ -86,6 +90,7 @@ def rotate(user, pf, gate, fresh, replace):
             require(conn.recv(7, socket.MSG_WAITALL) == b"initial", "initial socket not usable")
             with child(user, user.pw_gid, HOLDER, old, listener=gate) as worker:
                 expect(worker, b"custody")
+                listing(old, True, owner=worker.pid)
                 worker.kill()
                 require(worker.wait(timeout=4) == -signal.SIGKILL, "worker did not exit")
             exclusive(old)

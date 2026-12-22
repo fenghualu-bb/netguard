@@ -3,7 +3,6 @@ The second local listener is deliberately offered *first* as a proxy.
 It is reachable by ordinary controls and must never receive an app socket.
 """
 import contextlib
-import errno
 import os
 from pathlib import Path
 import select
@@ -13,6 +12,7 @@ import subprocess
 import time
 
 from client_fence import LOOP, guest, require, selected
+from client_offline import unplug
 from desktop import BUNDLE, PRIMARY
 from netguard import launcher, procs
 
@@ -122,14 +122,7 @@ def observe(proc, user, gate, other):
                     denied = True
                     break
         require(tls and denied, "missing Desktop connection evidence")
-        port = gate.getsockname()[1]
-        gate.close()
-        with socket.socket() as tombstone:
-            tombstone.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            tombstone.bind((LOOP, port))
-            with socket.socket() as check:
-                check.settimeout(2)
-                require(check.connect_ex((LOOP, port)) == errno.ECONNREFUSED, "listener not down")
+        with unplug(gate, other):
             until = time.monotonic() + 8
             while time.monotonic() < until:
                 audit(proc, user, observed)
