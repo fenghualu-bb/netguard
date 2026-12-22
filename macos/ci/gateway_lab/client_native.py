@@ -118,7 +118,7 @@ def orphan_test(proc, user, peer, start):
                 procs.signal_if_same(row, signal.SIGTERM)
 
 
-def observe(proc, user, gate, other, live_cut):
+def observe(proc, user, gate, other, live_cut, sample):
     observed = set()
     tls = denied = sealed = False
     deadline = time.monotonic() + 50
@@ -156,6 +156,7 @@ def observe(proc, user, gate, other, live_cut):
                             "cross-user conflict")
                     print("PASS actual signed Desktop tree and its helpers alone veto a second launch, "
                           "other UID unaffected", flush=True)
+                    require(sample("initial"), "fresh enrollment required")
                     conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     record = conn.recv(6, socket.MSG_WAITALL)
                     require(len(record) == 6 and record[:2] == b"\x16\x03" and record[5] == 1,
@@ -166,11 +167,15 @@ def observe(proc, user, gate, other, live_cut):
                     tls = True
                     print("PASS confined signed Desktop, live app-owned CONNECT and local ClientHello", flush=True)
                 elif not denied:
+                    require(not sample("mismatch") and not sample("missing"), "stale enrollment accepted")
+                    require((owner, start) == peer_owner(proc, user, conn, observed), "owner changed during denial")
                     require(not select.select([conn], [], [], .1)[0], "data before permission")
                     conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     require(conn.recv(1) == b"", "TLS after refusal")
                     denied = True
                 else:
+                    require(sample("restored"), "missing new-session control")
+                    require((owner, start) == peer_owner(proc, user, conn, observed), "owner changed before cut")
                     live_cut(conn, b"HTTP/1.1 200 Connection established\r\n\r\n")
                     audit(proc, user, observed)
                     sealed = True
@@ -189,7 +194,7 @@ def observe(proc, user, gate, other, live_cut):
               proc.poll() is None, tls, denied, len(observed), flush=True)
 
 
-def run(tmp, spawn, gate, other, live_cut):
+def run(tmp, spawn, gate, other, live_cut, sample):
     user = guest()
     require(os.geteuid() == 0 and tmp.stat().st_uid == user.pw_uid and not tree(user), "existing guest process")
     launcher.verify_signature(BUNDLE, False)
@@ -198,7 +203,7 @@ def run(tmp, spawn, gate, other, live_cut):
     proxies = [f"http://{LOOP}:{s.getsockname()[1]}" for s in (other, gate)]
     proc = spawn([str(BINARY), "--proxy-server=" + ",".join(proxies)], env, tmp)
     try:
-        peer, start = observe(proc, user, gate, other, live_cut)
+        peer, start = observe(proc, user, gate, other, live_cut, sample)
         orphan_test(proc, user, peer, start)
     finally:
         if proc.poll() is None and os.getpgid(proc.pid) == proc.pid:

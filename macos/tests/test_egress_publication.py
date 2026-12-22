@@ -12,6 +12,12 @@ A = "203.0.113.10"
 B = "203.0.113.11"
 
 
+class AdmissionStepsTests(unittest.TestCase):
+    def test_pending_desktop_and_browser_fixture_uses_an_actual_gate(self):
+        from flow_fixture import admission_steps
+        self.assertEqual(list(admission_steps(self)), [True, False, False, True])
+
+
 class PublicationTests(unittest.TestCase):
     def setUp(self):
         self.svc, self.pf, pr, self.clock, _, _ = make_service(

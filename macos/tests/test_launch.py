@@ -433,7 +433,9 @@ class LaunchGate(unittest.TestCase):
 
 class RelayTests(unittest.TestCase):
     def test_stalled_live_probe_expires_even_if_grant_remains_fresh(self):
-        with mock.patch.object(tunnel.socket, "socket"), mock.patch.object(tunnel.time, "monotonic") as clock:
+        with mock.patch.object(tunnel.socket, "socket"), mock.patch.object(tunnel, "time") as clocks:
+            clock = clocks.monotonic
+            clocks.time.side_effect = lambda: clock.return_value + 1000
             relay = tunnel.Relay(mock.Mock())
             clock.return_value = 101
             relay.renew()

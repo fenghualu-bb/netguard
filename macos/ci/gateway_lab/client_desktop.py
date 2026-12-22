@@ -46,13 +46,13 @@ def check(first, port, source, tmp, root, now, verdict):
 
 def exercise(proc, gate, tmp, case):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
-    from test_direct_mode import enabled
-    from netguard import paths
+    from flow_fixture import fixed_service
+    from netguard import paths, util
 
-    svc, _, probes, clock, *_ = enabled(case, require_claudeguard=False, require_global_mode=True)
+    svc, _, probes, clock, *_ = fixed_service(case, second_entry=True)
     root = Path(paths.STATE).parent
     svc.tick()
-    require(svc.write_status()["phase"] == "protected", "bad fixture state")
+    require(svc.write_status()["egress_review"]["code"] == "observed", "bad fixture state")
     port = gate.getsockname()[1]
     primary = {(name + ":443").encode() for name in PRIMARY}
     control = False
@@ -91,6 +91,31 @@ def exercise(proc, gate, tmp, case):
             svc.tick()
             require(svc.write_status()["phase"] == "protected", "stale fixture")
             check(identity, port, source, tmp, root, clock(), "allow")
+            probes.claude_ip = probes.egress_ip = "203.0.113.11"
+            svc.tick()
+            wrong = svc.write_status()
+            require(wrong["flow_authorized"] and wrong["egress_review"]["code"] == "mismatch",
+                    "same-list mismatch was not distinguished")
+            check(identity, port, source, tmp, root, clock(), "deny")
+            notes = [root / name for name in ("strict.bound", "strict.target")]
+            original = [note.read_text() for note in notes]
+            for note in notes:
+                note.unlink()
+            probes.claude_ip = probes.egress_ip = "203.0.113.10"
+            svc.tick()
+            lost = svc.write_status()
+            require(lost["flow_authorized"] and lost["egress_review"]["code"] == "no_target",
+                    "missing ordinary grant control")
+            check(identity, port, source, tmp, root, clock(), "deny")
+            for note, content in zip(notes, original):
+                util.write_text(str(note), content, mode=0o600)
+            require(svc.write_status()["egress_review"]["code"] == "unavailable", "old grant after rewrite")
+            check(identity, port, source, tmp, root, clock(), "deny")
+            svc.tick()
+            require(svc.write_status()["egress_review"]["code"] == "observed", "missing fresh pair")
+            check(identity, port, source, tmp, root, clock(), "allow")
+            print("PASS signed Desktop receiver denied same-list change, missing registration and "
+                  "repaint, fresh pair accepted only by receiver", flush=True)
             probes.claude_ip = "192.0.2.73"
             svc.tick()
             require(svc.read_guard()["lockdown"], "failed to lock")

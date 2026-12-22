@@ -17,7 +17,7 @@ LOCAL = "127.0.0.1"
 LIMIT = 8192
 DOMAINS = frozenset(claude.DOMAINS)
 LIVE_TTL = 5
-# Reject a wall clock that advances while the monotonic clock pauses.
+# Neither a suspend nor a backwards clock adjustment may prolong a lease.
 # Small scheduling differences between the two reads must not look like sleep.
 SUSPEND_GAP = 0.25
 
@@ -271,7 +271,7 @@ class Relay:
             valid = all(type(n) in (int, float) and math.isfinite(n) and n >= 0 for n in (mono, wall))
             if valid and self._last is not None:
                 elapsed, real = mono - self._last[0], wall - self._last[1]
-                valid = elapsed >= 0 and 0 <= real < elapsed + SUSPEND_GAP
+                valid = min(elapsed, real) >= 0 and abs(real - elapsed) < SUSPEND_GAP
             if valid and self.live_until:
                 valid = mono < self.live_until and wall < self._wall_until
         except Exception:
@@ -339,6 +339,25 @@ class Relay:
                 continue
             threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
 
+    def _forward(self, dst, chunk):
+        """Check the durable grant at each non-blocking write, including retries.
+
+        A supervisor tick or a route lease can be older than a committed
+        lock. A write already accepted by the kernel cannot be recalled.
+        """
+        remaining = memoryview(chunk)
+        budget = exit_proof.Budget(LIVE_TTL)
+        while remaining:
+            _verify(self.gate, self)
+            _remaining(budget)
+            try:
+                sent = dst.send(remaining)
+            except (BlockingIOError, InterruptedError):
+                select.select([], [dst], [], min(0.2, _remaining(budget)))
+                continue
+            check(0 < sent <= len(remaining), "本次转发未能完成。")
+            remaining = remaining[sent:]
+
     def serve(self, conn):
         try:
             with conn, self.track(conn):
@@ -350,13 +369,20 @@ class Relay:
                 with connect(self.gate, name, relay=self) as upstream, self.track(upstream):
                     _verify(self.gate, self)
                     conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    # Blocking sendall can wait on capacity and resume with a
+                    # stale decision. Recheck after reading and before retries.
+                    conn.setblocking(False)
+                    upstream.setblocking(False)
                     while self.live():
                         ready, _, _ = select.select([conn, upstream], [], [], 0.2)
                         for src in ready:
-                            chunk = src.recv(65536)
+                            try:
+                                chunk = src.recv(16384)
+                            except (BlockingIOError, InterruptedError):
+                                continue
                             if not chunk or not self.live():
                                 return
-                            (upstream if src is conn else conn).sendall(chunk)
+                            self._forward(upstream if src is conn else conn, chunk)
         except (OSError, Refused):
             pass
         except Exception:

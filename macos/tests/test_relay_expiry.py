@@ -328,6 +328,86 @@ class RelayExpiry(unittest.TestCase):
             prior.shutdown.assert_not_called()
             self.assertTrue(relay.live())
 
+    def test_revocation_after_read_blocks_the_next_write_in_both_directions(self):
+        # No supervisor or route monitor is running. The copy loop itself
+        # needs a fresh check after recv, even with time left on the lease.
+        for outgoing in (True, False):
+            with self.subTest(outgoing=outgoing):
+                relay = self.relay()
+                relay.renew()
+                caller, upstream, prior = mock.MagicMock(), mock.MagicMock(), mock.Mock()
+                upstream.__enter__.return_value = upstream
+                src, dst = (caller, upstream) if outgoing else (upstream, caller)
+
+                def after_read(_):
+                    self.gate.verify.side_effect = Refused("revoked")
+                    return b"withheld"
+
+                src.recv.side_effect = after_read
+                self.gate.verify.side_effect = None
+                self.assertTrue(relay.slots.acquire(False))
+                with relay.track(prior), mock.patch.object(tunnel, "confirm_peer"), \
+                        mock.patch.object(tunnel, "header", return_value=b"CONNECT claude.ai:443 HTTP/1.1"), \
+                        mock.patch.object(tunnel, "connect", return_value=upstream), \
+                        mock.patch.object(tunnel.select, "select", side_effect=[([src], [], []), OSError()]):
+                    relay.serve(caller)
+                src.recv.assert_called_once()
+                dst.send.assert_not_called()
+                upstream.sendall.assert_not_called()
+                caller.sendall.assert_called_once_with(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                for stream in (caller, upstream, prior):
+                    stream.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                self.assert_revoked(relay)
+
+    def test_partial_write_and_full_send_buffer_require_new_checks(self):
+        for outcome in (1, BlockingIOError(), InterruptedError()):
+            with self.subTest(outcome=type(outcome).__name__):
+                relay = self.relay()
+                relay.renew()
+                dst = mock.Mock()
+                dst.send.side_effect = [outcome, AssertionError("late retry")]
+                self.gate.verify.side_effect = [None, Refused("withdrawn")]
+                with relay.track(dst), mock.patch.object(tunnel.select, "select", return_value=([], [dst], [])):
+                    with self.assertRaisesRegex(Refused, "withdrawn"):
+                        relay._forward(dst, b"payload")
+                dst.send.assert_called_once()
+                dst.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                self.assert_revoked(relay)
+
+    def test_healthy_short_writes_forward_each_byte_once(self):
+        relay = self.relay()
+        relay.renew()
+        dst = mock.Mock()
+        dst.send.side_effect = [2, BlockingIOError(), 2, 3]
+        with mock.patch.object(tunnel.select, "select", return_value=([], [dst], [])):
+            relay._forward(dst, b"payload")
+        self.assertEqual([bytes(call.args[0]) for call in dst.send.call_args_list],
+                         [b"payload", b"yload", b"yload", b"oad"])
+        self.assertEqual(self.gate.verify.call_count, 4)
+        self.assertTrue(relay.live())
+
+    def test_renewal_cannot_reset_a_blocked_chunk_deadline(self):
+        relay = self.relay()
+        relay.renew()
+        dst = mock.Mock()
+        dst.send.side_effect = BlockingIOError()
+
+        def paused(*args):
+            self.at(104)
+            relay.renew()
+            self.at(105)
+
+        with mock.patch.object(tunnel.exit_proof, "time", self.clock), \
+                mock.patch.object(tunnel.select, "select", side_effect=paused), self.assertRaises(Refused):
+            relay._forward(dst, b"payload")
+        dst.send.assert_called_once()
+
+    def test_wall_time_lag_cannot_keep_lease_live(self):
+        relay = self.relay()
+        relay.renew()
+        self.at(101, 1100.75)
+        self.assert_revoked(relay)
+
     def test_cancel_during_lookup_prevents_a_connect_and_closes_live_peers(self):
         relay = self.relay()
         relay.renew()

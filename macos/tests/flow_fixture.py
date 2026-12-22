@@ -1,6 +1,7 @@
 """Pass a real serialized service snapshot to Swift, without loading pf or an extension."""
 import hashlib
 import ipaddress
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,10 +13,11 @@ from fakes import make_service
 from netguard import config, paths, strict, util
 
 
-def fixed_service(case):
+def fixed_service(case, *, second_entry=False):
     """A synthetic registration with real file digests, grant and review."""
     address = "203.0.113.10"
-    fixtures = make_service(case, whitelist=[address], require_claudeguard=False,
+    entries = [address, "203.0.113.11"] if second_entry else [address]
+    fixtures = make_service(case, whitelist=entries, require_claudeguard=False,
                             exit_check="both", proxy_down="block", claude_cleanup="off")
     svc = fixtures[0]
     root = Path(paths.STATE).parent
@@ -43,6 +45,65 @@ def fixed_service(case):
 
     svc._publish = publish_fixture
     return fixtures
+
+
+def admission_steps(case):
+    """One temporary daemon fixture, including replacement across a live session."""
+    from netguard.launch_gate import Gate, Refused
+
+    svc, _, probes, clock, *_ = fixed_service(case, second_entry=True)
+    root = Path(paths.STATE).parent
+    probes.boot = int(clock()) - 200_000_000
+    probes.flclash_ports = lambda *_: [7890]
+
+    def launch():
+        return Gate(False, root=root, owner=os.getuid(), clock=clock, factory=lambda _: probes)
+
+    def review(expected):
+        status = svc.write_status()
+        case.assertTrue(status["flow_authorized"])
+        case.assertEqual(status["egress_review"]["code"], expected)
+
+    def denied():
+        try:
+            launch().verify()
+        except Refused:
+            allowed = False
+        else:
+            allowed = True
+        case.assertFalse(allowed)
+        with case.assertRaises(Refused):
+            initial.verify()
+        return allowed
+
+    svc.tick()
+    review("observed")
+    initial = launch()
+    yield initial.verify()["egress_ok"]
+    clock.advance(1)
+    probes.egress_ip = probes.claude_ip = "203.0.113.11"
+    svc.tick()
+    review("mismatch")
+    yield denied()
+    notes = [root / name for name in ("strict.bound", "strict.target")]
+    recorded = [p.read_text() for p in notes]
+    for file in notes:
+        file.unlink()
+    probes.egress_ip = probes.claude_ip = "203.0.113.10"
+    clock.advance(1)
+    svc.tick()
+    review("no_target")
+    yield denied()
+    for file, data in zip(notes, recorded):
+        util.write_text(str(file), data, mode=0o600)
+    review("unavailable")
+    denied()
+    clock.advance(1)
+    svc.tick()
+    review("observed")
+    with case.assertRaises(Refused):
+        initial.verify()
+    yield launch().verify()["egress_ok"]
 
 
 def enrollment_fixture(case):

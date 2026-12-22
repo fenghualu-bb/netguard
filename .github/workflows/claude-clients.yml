@@ -51,12 +51,13 @@ jobs:
     if: >-
       github.repository == 'fenghualu-bb/netguard' &&
       github.ref == 'refs/heads/codex/single-egress-independent-20261222' &&
-      contains(github.event.head_commit.message, '[signed-guests]')
+      (contains(github.event.head_commit.message, '[signed-guests]') ||
+       contains(github.event.head_commit.message, '[desktop-peer]'))
     name: Signed ${{ matrix.client }} without credentials
     strategy:
       fail-fast: false
       matrix:
-        client: [desktop, desktop-peer, cli-peer]
+        client: ${{ fromJSON(contains(github.event.head_commit.message, '[signed-guests]') && '["desktop","desktop-peer","cli-peer"]' || '["desktop-peer"]') }}
     runs-on: macos-26-intel
     timeout-minutes: 9
     steps:

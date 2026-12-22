@@ -267,6 +267,7 @@ def selected(pid, uid):
 
 
 def applications(user, pf, verify, replace, gate, other, directory):
+    from client_enrollment import decisions
     if ROLE == "fence-chrome":
         import client_chrome as adapter
     elif ROLE == "fence-desktop":
@@ -328,10 +329,11 @@ def applications(user, pf, verify, replace, gate, other, directory):
         verify()
 
     try:
-        if ROLE == "fence-desktop":
-            adapter.run(tmp, spawn, gate, other, live_cut)
-        else:
-            adapter.run(tmp, spawn, gate, other, narrow, live_cut)
+        with decisions(user) as sample:
+            if ROLE == "fence-desktop":
+                adapter.run(tmp, spawn, gate, other, live_cut, sample)
+            else:
+                adapter.run(tmp, spawn, gate, other, narrow, live_cut, sample)
         require(changes and pf.packet_count("ng_vm_inflight") > 0, "no signed client veto")
         verify()
         require(len(children) == 1 and children[0].poll() is not None, "client still running")

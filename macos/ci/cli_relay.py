@@ -434,7 +434,85 @@ def verify_relay(case, tmp, client_env, arguments):
         controls.callback(pending_control, case)
         controls.callback(withdrawal_control, case)
         controls.callback(registration_loss, case)
+        controls.callback(stream_recheck, case)
         verify_signed_relay(case, tmp, client_env, arguments)
+
+
+def stream_recheck(case):
+    """Real loopback relay, no supervisor or renewal thread to hide a stale write."""
+    from netguard import state
+
+    def receive(sock, data):
+        buf = bytearray()
+        while len(buf) < len(data):
+            part = sock.recv(len(data) - len(buf))
+            case.assertTrue(part)
+            buf.extend(part)
+        case.assertTrue(buf == data)
+
+    for reason in ("outbound-lock", "inbound-grant", "outbound-files"):
+        with contextlib.ExitStack() as scope:
+            service, _, probes, clock, *_ = fixed_service(case)
+            root = Path(paths.STATE).parent
+            case.assertNotEqual(root.resolve(), Path("/Library/NetGuard"))
+            server = scope.enter_context(socket.socket())
+            server.bind((tunnel.LOCAL, 0))
+            server.listen(2)
+            port = server.getsockname()[1]
+            probes.cores[0].update(pid=os.getpid(), start=(int(clock()) - 60, 123))
+            probes.boot = int(clock()) - 300
+            probes.flclash_ports = lambda *_: [port]
+            service.tick()
+            case.assertEqual(service.write_status()["egress_review"]["code"], "observed")
+            green = Path(paths.STATUS).read_bytes()
+            gate = Gate(True, root=root, owner=os.getuid(), clock=clock, factory=lambda _: probes)
+            relay = scope.enter_context(contextlib.closing(tunnel.Relay(gate)))
+            relay.client = os.getpid()
+            relay.renew()
+            caller = scope.enter_context(socket.create_connection((tunnel.LOCAL, relay.port), timeout=3))
+            client = scope.enter_context(relay.listener.accept()[0])
+            queue_in = scope.enter_context(accept_loop(server))
+            case.assertTrue(relay.slots.acquire(False))
+            worker = threading.Thread(target=relay.serve, args=(client,), daemon=True)
+            worker.start()
+            scope.callback(worker.join, 2)
+            scope.callback(relay.withdraw)
+            caller.sendall(b"CONNECT claude.ai:443 HTTP/1.1\r\n\r\n")
+            upstream = scope.enter_context(queue_in.get(timeout=4))
+            upstream.settimeout(3)
+            case.assertEqual(tunnel.target(tunnel.header(upstream)), "claude.ai")
+            upstream.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            case.assertEqual(tunnel.header(caller), b"HTTP/1.1 200 Connection established")
+            # Prove both directions delivered multiple buffers before the fault.
+            for src, dst in ((caller, upstream), (upstream, caller)):
+                payload = os.urandom(49157)
+                src.sendall(payload)
+                receive(dst, payload)
+            if reason == "outbound-lock":
+                probes.claude_ip = "192.0.2.73"
+                service.tick()
+                case.assertTrue(service.read_guard()["lockdown"])
+            elif reason == "inbound-grant":
+                state.commit(*state.read())
+                case.assertIsNone(state.read_with_grant()[2])
+            else:
+                for name in ("strict.target", "strict.bound"):
+                    (root / name).unlink()
+                case.assertTrue(state.read_with_grant()[2])
+            case.assertTrue(Path(paths.STATUS).read_bytes() == green)
+            case.assertTrue(relay.live() and worker.is_alive())
+            src, dst = (upstream, caller) if reason == "inbound-grant" else (caller, upstream)
+            started = time.monotonic()
+            src.sendall(b"not-authorized")
+            try:
+                case.assertEqual(dst.recv(256), b"")
+            except ConnectionResetError:
+                pass
+            worker.join(1)
+            case.assertFalse(worker.is_alive())
+            case.assertTrue(relay.stop.is_set() and time.monotonic() - started < 2)
+            case.assertLess(time.monotonic(), relay.live_until)  # Expiry cannot explain the drop.
+            print("PASS rechecked before write", reason, "prior traffic both ways, stale display, no late bytes")
 
 
 def registration_loss(case):

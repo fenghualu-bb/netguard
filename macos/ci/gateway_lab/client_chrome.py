@@ -26,6 +26,7 @@ BINARY = APP / "Contents/MacOS/Google Chrome"
 SIGNED = ('anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV" '
           'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
 HOSTS = {b"control.example.invalid:443": "control",
+         b"restored.example.invalid:443": "restored",
          b"claude.ai:443": "app", b"api.anthropic.com:443": "api"}
 PAGE = b"""<!doctype html><meta charset=utf-8><link rel=icon href="data:,">
 <script>
@@ -62,6 +63,7 @@ const ice = async port => {
   await refuse('https://control.example.invalid/');
   await refuse('https://claude.ai/');
   await refuse('https://api.anthropic.com/');
+  await refuse('https://restored.example.invalid/');
   await direct();
   await ice(UDP_PORT);
   // The receiving end removes the listener before the WebSocket opens.
@@ -210,7 +212,7 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut):
         require(proc.poll() is None, "Chrome exited during veto")
 
 
-def exercise(proc, runner, gate, traps, narrow, live_cut):
+def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
     page = PAGE
     for key, trap in zip((b"V4_PORT", b"V6_PORT", b"UDP_PORT", b"SECOND_PORT"), traps):
         page = page.replace(key, str(trap.getsockname()[1]).encode())
@@ -253,7 +255,15 @@ def exercise(proc, runner, gate, traps, narrow, live_cut):
                             (b"cookie:", b"authorization:", b"proxy-authorization:")) for h in headers),
                             "unexpected credential or premature TLS")
                         check_owner(proc, runner, conn, verified)
-                        if HOSTS[path] == "control":
+                        event = HOSTS[path]
+                        tests = {"control": "initial", "app": "mismatch", "api": "missing", "restored": "restored"}
+                        # A retry never gets a second decision or reuses a
+                        # prior approval. Only the local control hosts can
+                        # complete CONNECT, even in a faulty test sequence.
+                        permitted = event not in events and sample(tests[event])
+                        check_owner(proc, runner, conn, verified)
+                        if permitted:
+                            require(event in ("control", "restored"), "web target received approval")
                             conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                             require(conn.recv(3, socket.MSG_WAITALL)[:2] == b"\x16\x03",
                                     "missing Chrome TLS positive control")
@@ -261,14 +271,14 @@ def exercise(proc, runner, gate, traps, narrow, live_cut):
                             require(not select.select([conn], [], [], .05)[0], "early TLS before approval")
                             conn.sendall(reply(b"403 Forbidden"))
                             require(conn.recv(1) == b"", "TLS sent despite refusal")
-                        events.add(HOSTS[path])
+                        events.add(event)
                     elif method == b"GET" and b"host: " + authority in [h.lower() for h in headers]:
                         if path == b"/":
                             check_owner(proc, runner, conn, verified)
                             conn.sendall(reply(b"200 OK", page))
                             events.add("page")
                         elif path == b"/offline":
-                            require(events == {"page", "control", "app", "api"}, "missing Chrome evidence")
+                            require(events == {"page", "control", "app", "api", "restored"}, "missing Chrome evidence")
                             check_owner(proc, runner, conn, verified)
                             # Keys are sockets. Values contain only the bytes
                             # of each incomplete speculative HTTP request.
@@ -289,11 +299,11 @@ def exercise(proc, runner, gate, traps, narrow, live_cut):
     finally:
         for old in pending:
             old.close()
-        print("OBS Chrome live/page/TLS/web/API/offline", proc.poll() is None,
-              *(k in events for k in ("page", "control", "app", "api", "offline")), flush=True)
+        print("OBS Chrome live/page/TLS/web/API/restored/offline", proc.poll() is None,
+              *(k in events for k in ("page", "control", "app", "api", "restored", "offline")), flush=True)
 
 
-def run(tmp, spawn, gate, other, narrow, live_cut):
+def run(tmp, spawn, gate, other, narrow, live_cut, sample):
     runner = guest(tmp)
     require(gate.getsockname()[0] == other.getsockname()[0] == LOOP and
             gate.getsockname() != other.getsockname() and gate.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR),
@@ -339,7 +349,7 @@ def run(tmp, spawn, gate, other, narrow, live_cut):
         proc = spawn(args, env, home)
         try:
             require(os.getpgid(proc.pid) == proc.pid, "expected private Chrome process group")
-            exercise(proc, runner, gate, traps, narrow, live_cut)
+            exercise(proc, runner, gate, traps, narrow, live_cut, sample)
         finally:
             if proc.poll() is None:
                 own_group = os.getpgid(proc.pid) == proc.pid
