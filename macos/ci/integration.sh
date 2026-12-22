@@ -363,8 +363,35 @@ check "后台启动后 pf 引用有效" token_live
 check "规则生效时绑定 $IFACE 直连被拦截" bash -c "! curl -s -o /dev/null -m 5 --interface ${IFACE:-en0} https://1.1.1.1/"
 check "规则生效时普通用户直连被拦截" bash -c "! sudo -u $RUNNER curl -s -o /dev/null -m 5 https://1.1.1.1/"
 
+section "5b. 主进程离线时，独立 LaunchDaemon 必须在暂停到期后阻断"
+check "仅移除虚拟机内主进程，保留独立监测" launchctl bootout system/com.netguard.daemon
+check "建立还剩约三秒的暂停记录（合成时间戳）" py "
+import time
+from netguard import state, strict, util
+with util.StateLock():
+    st, gd = state.read()
+    assert st['killswitch'] and st['core_gid'] == $GID
+    st['strict'] = strict._record('paused', time.time())
+    st['strict']['since'] -= 897
+    st['strict']['mono'] -= 897
+    state.commit(st, gd)
+    util.write_text(strict.path('required'), '1', mode=0o600)"
+strict_closed() { /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q ng_strict_closed; }
+for _ in $(seq 1 40); do strict_closed && break; sleep 0.25; done
+check "主进程不在时独立监测实际加载阻断" strict_closed
+check "独立监测留下手动锁和空授权" py "
+from netguard import state, strict
+st, gd, grant = state.read_with_grant()
+assert strict.mode(st) == 'blocked' and gd['manual_required'] and gd['lockdown'] and not grant"
+check "重启主进程" launchctl bootstrap system /Library/LaunchDaemons/com.netguard.daemon.plist
+sleep 2
+check "早期启动脚本没有恢复旧放行" strict_closed
+check "无确认不能使用紧急恢复" bash -c "! $ROOT/bin/netguard-recover </dev/null"
+check "拒绝恢复后防护仍然在位" strict_closed
+
 section "6. 紧急恢复脚本（不需要网络、不依赖 Python）"
-/Library/NetGuard/bin/netguard-recover
+# Explicit fixture consent inside this disposable guest only.
+printf 'RECOVER\n' | /Library/NetGuard/bin/netguard-recover
 check "恢复后规则为空" anchor_empty
 check "恢复后 killswitch=false" bash -c "grep -q '\"killswitch\": false' $ROOT/state.json"
 check "恢复后后台重新运行" launchctl print system/com.netguard.daemon

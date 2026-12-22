@@ -11,13 +11,12 @@ stamp() { /bin/date '+%Y-%m-%d %H:%M:%S'; }
 # Keep the actual rules in sync with pfrules.render(DEFAULTS, 0, 20, strict={"mode": "blocked"}).
 # Never depend on a saved permission, the disk being writable, or a working Python.
 strict_closed_rules() {
-    /bin/cat <<'RULES'
-pass out quick on lo0 all no state label "ng_loopback"
-block return out quick inet from ! 198.18.0.0/16 to { 160.79.104.0/23, 153.61.224.0/22 } label "ng_anthropic"
-block return out quick inet6 from ! fdfe:dcba:9876::/48 to { 2607:6bc0::/48 } label "ng_anthropic"
-block drop in quick on ! lo0 all label "ng_strict_closed"
-block return out quick all label "ng_block_all"
-RULES
+    printf '%s\n' \
+        'pass out quick on lo0 all no state label "ng_loopback"' \
+        'block return out quick inet from ! 198.18.0.0/16 to { 160.79.104.0/23, 153.61.224.0/22 } label "ng_anthropic"' \
+        'block return out quick inet6 to { 2607:6bc0::/48 } label "ng_anthropic"' \
+        'block drop in quick on ! lo0 all label "ng_strict_closed"' \
+        'block return out quick all label "ng_block_all"'
 }
 
 # Pure file checks only. Never load a half-applied policy before Python has
