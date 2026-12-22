@@ -53,7 +53,9 @@ def main():
     # The single-use control socket owns and removes only its own point-to-point
     # test interface, with no changes to the default route, DHCP or DNS.
     with socket.socket(socket.AF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL) as tun:
-        tun.connect(("com.apple.net.utun_control", 0))
+        # CPython resolves a lone name to (numeric_control_id, 0). Tuple
+        # form is numeric-only on the guest system Python.
+        tun.connect("com.apple.net.utun_control")
         name = tun.getsockopt(socket.SYSPROTO_CONTROL, 2, 32).split(b"\0")[0].decode("ascii")
         require(name.startswith("utun") and name[4:].isdigit(), "missing utun")
         subprocess.run(["/sbin/ifconfig", name, "inet", "198.18.0.1", "198.18.0.2", "up"],
