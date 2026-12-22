@@ -1,0 +1,295 @@
+"""Guest-only signed Desktop experiment. All listeners are loopback sinks.
+
+No forwarding, login, TLS termination, certificate installation, system policy,
+or configuration changes. A CONNECT and a TLS record are counted separately.
+"""
+import contextlib
+import errno
+import os
+from pathlib import Path
+import pwd
+import re
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+
+LOOP = "127.0.0.1"
+APP = Path("/Applications/Claude.app")
+EXECUTABLE = APP / "Contents/MacOS/Claude"
+
+
+def require(ok, reason):
+    if not ok:
+        raise SystemExit("FAIL Desktop guard: " + reason)
+
+
+def clean_guest():
+    expected = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="push",
+                    GITHUB_REPOSITORY="fenghualu-bb/netguard",
+                    GITHUB_REF="refs/heads/codex/single-egress-independent-20261222",
+                    RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS")
+    require(all(os.environ.get(k) == v for k, v in expected.items())
+            and os.environ.get("GITHUB_RUN_ID", "").isdigit() and sys.platform == "darwin"
+            and os.uname().machine == "x86_64" and sys.flags.isolated and not sys.flags.optimize
+            and os.getuid() == os.geteuid() != 0, "dedicated disposable Intel job required")
+    account = pwd.getpwuid(os.getuid())
+    require(account.pw_name == "runner" and Path.home() == Path(account.pw_dir), "unexpected runner")
+    require(not any(name.upper().startswith(("CLAUDE", "ANTHROPIC", "AWS_", "BEDROCK_", "VERTEX_",
+                                              "GOOGLE_APPLICATION_CREDENTIALS", "DYLD_"))
+                    or name.upper().endswith(("_TOKEN", "_API_KEY", "_PASSWORD", "_PROXY"))
+                    for name in os.environ), "authentication or proxy environment present")
+    pristine_home()
+    require(not any(os.path.lexists(name) for name in ("/Library/NetGuard", "/Applications/NetGuard.app",
+                                                        "/Applications/FlClash.app")), "dirty guest")
+    tmp = Path(sys.argv[1]).resolve(strict=True)
+    require(tmp.parent == Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+            and tmp.name.startswith("ng-desktop.") and tmp.is_dir() and tmp.stat().st_uid == os.getuid()
+            and stat.S_IMODE(tmp.stat().st_mode) == 0o700 and EXECUTABLE.resolve(strict=True) == EXECUTABLE
+            and os.access(EXECUTABLE, os.X_OK), "expected private fixture and installed Desktop")
+    return tmp
+
+
+def pristine_home():
+    # Presence checks only. Never open, copy, import or remove account material.
+    locations = (".claude", ".claude.json", ".config/claude", ".config/claude-code", ".config/anthropic",
+                 ".aws/credentials", ".config/gcloud/application_default_credentials.json",
+                 "Library/Application Support/Claude", "Library/Application Support/com.follow.clash",
+                 "Library/Application Support/com.anthropic.claudefordesktop",
+                 "Library/Preferences/com.anthropic.claudefordesktop.plist",
+                 "Library/Caches/com.anthropic.claudefordesktop")
+    require(not any(os.path.lexists(Path.home() / p) for p in locations), "existing account or app profile")
+
+
+def environment(folder):
+    folder.mkdir(mode=0o700)
+    for name in ("home", "profile", "tmp"):
+        (folder / name).mkdir(mode=0o700)
+    home = str(folder / "home")
+    return dict(HOME=home, CFFIXED_USER_HOME=home, TMPDIR=str(folder / "tmp") + "/",
+                USER="runner", LOGNAME="runner", PATH="/usr/bin:/bin", LANG="en_US.UTF-8")
+
+
+def listener():
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((LOOP, 0))
+    sock.listen(32)
+    return sock
+
+
+def sandbox_controls(tmp, gate, canary):
+    """The same profile must deny the wrong TCP port AND UDP, without touching a remote."""
+    from netguard.launcher import sandbox
+
+    probe = """
+import errno, socket, sys
+gate, other = map(int, sys.argv[1:])
+with socket.create_connection(('127.0.0.1', gate), timeout=2) as s:
+    s.sendall(b'control')
+for af, host, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREAM, other),
+                             (socket.AF_INET6, '::1', socket.SOCK_STREAM, other),
+                             (socket.AF_INET, '127.0.0.1', socket.SOCK_DGRAM, gate)]:
+    with socket.socket(af, kind) as s:
+        s.settimeout(2)
+        try:
+            if kind == socket.SOCK_DGRAM:
+                s.sendto(b'control', (host, port))
+            else:
+                s.connect((host, port))
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES):
+                sys.exit(2)
+        else:
+            sys.exit(1)
+"""
+    port, other = gate.getsockname()[1], canary.getsockname()[1]
+    cmd = sandbox(port) + [sys.executable, "-IB", "-c", probe, str(port), str(other)]
+    child = subprocess.run(cmd, env=environment(tmp / "control"), cwd=tmp, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    require(child.returncode == 0 and select.select([gate, canary], [], [], 1)[0] == [gate],
+            "inconclusive independent sandbox controls")
+    conn, _ = gate.accept()
+    with conn:
+        conn.settimeout(2)
+        require(conn.recv(7, socket.MSG_WAITALL) == b"control", "control not received")
+    print("PASS independent sandbox control: allowed TCP, explicit other TCP v4/v6 and UDP denials",
+          flush=True)
+
+
+@contextlib.contextmanager
+def signed_child(tmp, phase, permit, direct_port, proxy):
+    from desktop import desktop
+    from netguard.launcher import sandbox, verify_signature
+
+    require(not desktop(), "existing Desktop process")
+    pristine_home()
+    verify_signature(APP, False)
+    folder = tmp / phase
+    env = environment(folder)
+    # Map Chromium's direct attempts to a local observation port. The OS
+    # sandbox remains mandatory even if the resolver rule is ignored.
+    args = [str(EXECUTABLE), "--user-data-dir=" + str(folder / "profile"),
+            "--use-mock-keychain", "--disable-background-networking", "--disable-component-update",
+            "--no-first-run", "--disable-crash-reporter",
+            "--host-resolver-rules=MAP * 127.0.0.1:%d, EXCLUDE 127.0.0.1, EXCLUDE localhost" % direct_port,
+            "--proxy-server=http://127.0.0.1:%d" % permit if proxy else "--no-proxy-server"]
+    print("VM signed Desktop", phase, flush=True)
+    proc = subprocess.Popen(sandbox(permit) + args, env=env, cwd=folder, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        end = time.monotonic() + 8
+        while not any(r["pid"] == proc.pid and r["path"] == str(EXECUTABLE) for r in desktop()):
+            require(proc.poll() is None and time.monotonic() < end, "signed app not running under sandbox")
+            time.sleep(.1)
+        yield proc
+    finally:
+        if proc.poll() is None:
+            require(os.getpgid(proc.pid) == proc.pid, "unexpected process group")
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=4)
+        end = time.monotonic() + 5
+        while desktop():
+            require(time.monotonic() < end, "Desktop helpers did not exit")
+            time.sleep(.1)
+
+
+def audit(proc, permit, seen):
+    """Reject any sampled connected Internet socket outside the one local port."""
+    from desktop import desktop
+
+    pids = {row["pid"] for row in desktop()}
+    require(proc.poll() is None and proc.pid in pids, "app exit cannot prove denial")
+    seen.update(pids)
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(map(str, sorted(pids))),
+                             "-i", "-Fpn"], capture_output=True, timeout=5)
+    require(result.returncode in (0, 1) and not result.stderr, "socket audit unavailable")
+    for field in result.stdout.splitlines():
+        if field.startswith(b"n") and b"->" in field:
+            require(re.fullmatch(rb"n127\.0\.0\.1:\d+->127\.0\.0\.1:%d" % permit, field),
+                    "unexpected Desktop or helper socket")
+
+
+def positive(proc, sink, other, proxy):
+    from desktop import app_owns, PRIMARY
+
+    port = sink.getsockname()[1]
+    deadline = time.monotonic() + 25
+    seen = set()
+    count = 0
+    while time.monotonic() < deadline:
+        audit(proc, port, seen)
+        ready = select.select([sink, other], [], [], .25)[0]
+        require(other not in ready, "nonpermitted listener reached")
+        if sink not in ready:
+            continue
+        conn, peer = sink.accept()
+        with conn:
+            conn.settimeout(3)
+            try:
+                if proxy:
+                    # Count CONNECTs and discard the remaining headers.
+                    with conn.makefile("rb") as stream:
+                        first = stream.readline(512).split()
+                        if len(first) != 3 or first[0] != b"CONNECT":
+                            continue
+                        count += 1
+                        if first[1].lower() not in {(name + ":443").encode() for name in PRIMARY}:
+                            continue
+                        for _ in range(64):
+                            if stream.readline(2048) == b"\r\n":
+                                break
+                        else:
+                            continue
+                    conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                # Never terminate TLS. Stop at the first record and close the
+                # accepted stream to revoke this local sink's only permission.
+                if conn.recv(3, socket.MSG_WAITALL)[:2] != b"\x16\x03":
+                    continue
+                require(app_owns(port, os.getpid(), peer[1]), "unattributed TLS connection")
+                audit(proc, port, seen)
+                conn.shutdown(socket.SHUT_RDWR)
+                print("PASS signed socket pair: local TLS record, CONNECT count", count, flush=True)
+                return
+            except (ConnectionError, socket.timeout):
+                continue
+    require(False, "no app-owned local TLS record")
+
+
+def observe(proc, permit, canary, seconds, reject=None):
+    # When revoked, any additional CONNECT is refused locally. With the gate
+    # gone there is no proxy listener, and the direct sink must remain empty.
+    seen = set()
+    rejected = 0
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        audit(proc, permit, seen)
+        ready = select.select([canary] + ([reject] if reject else []), [], [], .2)[0]
+        require(canary not in ready, "direct canary reached")
+        if reject in ready:
+            conn, _ = reject.accept()
+            with conn:
+                conn.settimeout(.4)
+                with contextlib.suppress(OSError):
+                    if conn.recv(8, socket.MSG_WAITALL) == b"CONNECT ":
+                        rejected += 1
+                        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    require(proc.poll() is None, "Desktop did not survive observation")
+    print("OBS live Desktop, no sampled bypass, rejected CONNECT count", rejected, flush=True)
+    return seen
+
+
+def main():
+    tmp = clean_guest()
+    sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 2)]
+    with listener() as gate, listener() as canary, socket.socket() as reserved:
+        sandbox_controls(tmp, gate, canary)
+        port, other = gate.getsockname()[1], canary.getsockname()[1]
+        with signed_child(tmp, "proxy", port, other, True) as proc:
+            positive(proc, gate, canary, True)
+            observe(proc, port, canary, 4, reject=gate)
+            gate.close()
+            # Leave the now-dead port bound but not listening. It cannot
+            # become a different service during either remaining observation.
+            reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            reserved.bind((LOOP, port))
+            with socket.socket() as control:
+                control.settimeout(2)
+                require(control.connect_ex((LOOP, port)) == errno.ECONNREFUSED, "gate still listening")
+            observe(proc, port, canary, 5)
+        require(not select.select([canary], [], [], .2)[0], "late bypass after gate exit")
+        with signed_child(tmp, "no-proxy", port, other, False) as proc:
+            seen = observe(proc, port, canary, 10)
+        # Include late attempts until the entire app tree has exited. Never
+        # reuse an old queued connection as the positive control below.
+        require(not select.select([canary], [], [], .5)[0], "late direct connection")
+        records = subprocess.run(["/usr/bin/log", "show", "--last", "45s", "--style", "compact", "--info",
+                                  "--predicate", 'eventMessage CONTAINS "network-outbound" AND '
+                                  'eventMessage CONTAINS "127.0.0.1:%d"' % other],
+                                 timeout=20, capture_output=True)
+        denied = sum(b"deny" in row and any(b"(%d)" % pid in row for pid in seen)
+                     for row in records.stdout.splitlines())
+        print("OBS no-proxy matching kernel denial count", denied, flush=True)
+        # Positive control: the *same* direct canary must receive actual TLS
+        # when a separate fresh child's single allowed port is the canary.
+        with listener() as unused, signed_child(tmp, "canary", other, other, False) as proc:
+            positive(proc, canary, unused, False)
+        require(records.returncode == 0 and denied > 0, "no explicit no-proxy denial evidence")
+    print("PASS logged-out signed Desktop loopback controls only; no external destination tested", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.exit("FAIL Desktop guard (" + type(exc).__name__ + ")")

@@ -32,6 +32,10 @@ if not claims or len(digest) != 40:
     sys.exit("Failed to read the signed CLI entitlements or leaf certificate")
 print("PASS Developer ID signature readback against a real signed executable")
 PY
+if [ "${1:-}" = --guard-only ]; then
+    /usr/bin/python3 -IB ci/gateway_lab/cli_guard.py "$tmp"
+    exit 0
+fi
 xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_FILTER_TESTS -target "$(uname -m)-apple-macos13.0" \
     -o "$tmp/decision" ci/ProbeDecision.swift extension/FlowPolicy.swift extension/Identity.swift -framework Security
 /usr/bin/python3 -IB ci/cli_peer.py "$tmp"

@@ -1,0 +1,61 @@
+name: Account-free Claude client lab
+on:
+  push:
+    branches: [codex/single-egress-independent-20261222]
+    paths:
+      - "macos/ci/gateway_lab/*_guard.py"
+      - "macos/ci/gateway_lab/web_*"
+      - "macos/ci/gateway_lab/client_*"
+      - "macos/ci/gateway_lab/channel.py"
+      - "macos/ci/gateway_lab/mac_cli.py"
+      - "macos/ci/test-desktop.sh"
+      - "macos/ci/test-cli-peer.sh"
+      - ".github/workflows/claude-clients.yml"
+permissions:
+  contents: read
+jobs:
+  signed:
+    if: >-
+      github.repository == 'fenghualu-bb/netguard' &&
+      github.ref == 'refs/heads/codex/single-egress-independent-20261222' &&
+      contains(github.event.head_commit.message, '[signed-guests]')
+    name: Signed ${{ matrix.client }} without credentials
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [desktop, cli-peer]
+    runs-on: macos-26-intel
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Exercise only an empty, disposable profile
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash macos/ci/gateway_lab/client_clean.sh ${{ matrix.client }}
+  browser:
+    if: >-
+      github.repository == 'fenghualu-bb/netguard' &&
+      github.ref == 'refs/heads/codex/single-egress-independent-20261222' &&
+      contains(github.event.head_commit.message, '[browser-guest]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Headless browser in a network namespace without an uplink
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REPOSITORY" = fenghualu-bb/netguard
+          test "$GITHUB_REF" = refs/heads/codex/single-egress-independent-20261222
+          test -x /usr/bin/google-chrome
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_RUN_ID,RUNNER_ENVIRONMENT,RUNNER_OS \
+            /usr/bin/unshare --net --mount --pid --fork --kill-child --mount-proc \
+            /usr/bin/python3 -IB macos/ci/gateway_lab/web_guard.py

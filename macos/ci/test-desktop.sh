@@ -30,6 +30,10 @@ codesign --verify --strict -R='anchor apple generic and certificate 1[field.1.2.
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$tmp/client/Claude.app/Contents/Info.plist")" = 19.28495.1
 sudo ditto "$tmp/client/Claude.app" /Applications/Claude.app
 echo 'PASS Claude Desktop 19.28495.1 digest, version and Developer ID'
+if [ "${1:-}" = --guard-only ]; then
+    /usr/bin/python3 -IB ci/gateway_lab/desktop_guard.py "$tmp"
+    exit 0
+fi
 download 'https://github.com/chen08209/FlClash/releases/download/v0.9.5/FlClash-0.9.5-macos-amd64.dmg' \
     core.dmg 69d68de2c4da721e554d03f9529521afb4b75334d87306be8906416e6af6fab8
 mkdir "$tmp/disk"
