@@ -1,5 +1,6 @@
 """GitHub-hosted macOS guest only, called from integration.sh's real PF matrix."""
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -39,9 +40,16 @@ def main():
     require(gid > 0 and runner != "root", "missing fixture identity")
     cfg = config.validate({})
     peer, other = cfg["bypass_probe_targets"]
+    route = subprocess.check_output(["/sbin/route", "-n", "get", peer], text=True, timeout=3)
+    interfaces = re.findall(r"^\s*interface: ((?:en|bridge)[0-9]+)\s*$", route, re.M)
+    require(len(interfaces) == 1, "missing guest physical interface")
+    interface = interfaces[0]
+    source = subprocess.check_output(["/usr/sbin/ipconfig", "getifaddr", interface],
+                                     text=True, timeout=3).strip()
     pf = pfrules.PF()
     require(pf.enabled() and 'label "ng_direct"' in pf.anchor_rules(),
             "integration matrix not active")
+    require(not pf.foreign_permits(strict=True), "guest inbound or outbound permits conflict")
     # The single-use control socket owns and removes only its own point-to-point
     # test interface, with no changes to the default route, DHCP or DNS.
     with socket.socket(socket.AF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL) as tun:
@@ -50,7 +58,8 @@ def main():
         require(name.startswith("utun") and name[4:].isdigit(), "missing utun")
         subprocess.run(["/sbin/ifconfig", name, "inet", "198.18.0.1", "198.18.0.2", "up"],
                        check=True, timeout=3)
-        active = {"mode": "active", "tun": name, "peer_ips": [peer], "peer_port": 443}
+        active = {"mode": "active", "tun": name, "peer_ips": [peer], "peer_port": 443,
+                  "interface": interface, "source_ip": source}
         closed = {"mode": "blocked"}
         # Return control to integration.sh's cleanup on errors, including timeout.
         def deadline(*_):
@@ -84,6 +93,7 @@ def main():
                 pf.load(pfrules.render(cfg, 0, gid))
                 with socket.create_connection((peer, 443), timeout=3) as tcp, \
                         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    require(tcp.getsockname()[0] == source, "unexpected guest route source")
                     udp.connect((peer, 53))
                     udp.send(b"ng")
                     raw = pf._pf("-s", "states").stdout
@@ -96,10 +106,13 @@ def main():
                     blocked("existing UDP", lambda: udp.send(b"ng"))
                     blocked("existing TCP", lambda: tcp.send(b"ng"))
                     print("PASS strict closed: pre-existing TCP and UDP states removed, packets denied")
+                install(dict(active, source_ip="192.0.2.123"))
+                blocked("wrong physical source", lambda: assert_refused("-core", peer, 443))
                 install(active)
                 before = pf.packet_count("ng_strict_peer")
                 with socket.create_connection((peer, 443), timeout=3) as tcp, \
                         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    require(tcp.getsockname()[0] == source, "pinned source changed")
                     require(pf.packet_count("ng_strict_peer") > before, "pinned peer not reached")
                     # A TCP handshake must work without a persistent PF state.
                     src = "%s:%s" % tcp.getsockname()
@@ -113,7 +126,7 @@ def main():
                     udp.send(b"strict-active")
                     wait_for_payload(tun, b"strict-active", True)
                     require(pf.packet_count("ng_strict_tun") > 0, "TUN pass rule did not match")
-                    print("PASS strict active: pinned core TCP and real utun only; denied user, peer, port and DNS")
+                    print("PASS strict active: pinned physical core TCP and real utun only; denied source, user, peer, port and DNS")
                     install(closed)
                     # Prove the original open sockets are blocked even before
                     # cleanup, because both strict permit rules are stateless.

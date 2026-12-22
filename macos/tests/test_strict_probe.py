@@ -105,11 +105,38 @@ class StrictProbe(unittest.TestCase):
         self.assertEqual(pin["peer_ips"], [PEER, SECOND])
         self.assertEqual(pin["peer_port"], 4343)
         self.assertEqual(pin["tun"], "utun5")
+        self.assertEqual(pin["interface"], "en0")
+        self.assertEqual(pin["source_ip"], "192.0.2.10")
         self.assertRegex(pin["identity"], "^[0-9a-f]{64}$")
         self.assertTrue(all(cmd[0] in (paths.ROUTE, paths.IFCONFIG, strict.NETSTAT)
                             for cmd in self.calls))
         self.sockets = HEADER + row()
         self.assertEqual(strict.local(self.cfg, pin), pin)
+
+    def test_declines_shared_physical_address_or_source_pin_drift(self):
+        pin = strict.local(self.cfg)
+        for iface in ("bridge1", "awdl0"):
+            with patch(__name__ + ".IFCONFIG", IFCONFIG.replace("en0", iface)):
+                with self.assertRaises(RuntimeError):
+                    strict.local(self.cfg, pin)
+                if iface == "bridge1":
+                    self.assertEqual(strict.local(self.cfg)["interface"], iface)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        strict.local(self.cfg)
+        with patch(__name__ + ".IFCONFIG", IFCONFIG + IFCONFIG.split("utun")[0].replace("en0", "en1")):
+            with self.assertRaises(RuntimeError):
+                strict.local(self.cfg)
+        for source in ("0.0.0.0", "224.0.0.1", "169.254.1.1", "198.18.0.2", "255.255.255.255", "10.0.0.2"):
+            self.sockets = HEADER + row(source=source)
+            with patch(__name__ + ".IFCONFIG", IFCONFIG.replace("192.0.2.10", source)):
+                with self.assertRaises(RuntimeError):
+                    strict.local(self.cfg, pin)
+                if source == "10.0.0.2":
+                    self.assertEqual(strict.local(self.cfg)["source_ip"], source)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        strict.local(self.cfg)
 
     def test_declines_unproven_or_ambiguous_peer(self):
         for rows in ("", row(port=443), row(owner="other:101"), row(port=4646),

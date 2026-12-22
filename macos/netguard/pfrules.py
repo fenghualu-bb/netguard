@@ -54,17 +54,24 @@ def _strict_tail(cfg, strict, gid):
             "",
         ]
     tun, ips, port = strict.get("tun"), strict.get("peer_ips"), strict.get("peer_port")
+    interface, source = strict.get("interface"), strict.get("source_ip")
     if (not isinstance(tun, str) or not re.fullmatch(r"utun[0-9]{1,6}", tun)
+            or not isinstance(interface, str) or not re.fullmatch(r"(?:en|bridge)[0-9]{1,6}", interface)
+            or not isinstance(source, str)
             or not isinstance(ips, (list, tuple)) or not 1 <= len(ips) <= 8
             or type(port) is not int or not (port == 443 or 1024 < port <= 65535)
             or port in (5353, 5355) or not 0 < gid < 2**31):
         raise PFError("无法限定高级防护的代理入口")
     try:
+        src = ipaddress.IPv4Address(source)
         peers = [ipaddress.IPv4Address(ip) for ip in ips if isinstance(ip, str)]
-        excluded = [ipaddress.ip_network(net) for net in cfg["anthropic_v4"] + [cfg["tun_v4"]]]
+        excluded = [ipaddress.ip_network(net) for net in cfg["anthropic_v4"] + [cfg["tun_v4"], "198.18.0.0/15"]]
     except ValueError:
         raise PFError("高级防护入口地址格式错误") from None
-    if (len(peers) != len(ips) or len(set(peers)) != len(peers)
+    if (str(src) != source or src.is_multicast or src.is_reserved or src.is_loopback
+            or src.is_link_local or src.packed[0] == 0 or any(src in net for net in excluded)
+            or len(peers) != len(ips) or len(set(peers)) != len(peers)
+            or any(str(ip) != raw or ip == src for ip, raw in zip(peers, ips))
             or any(not ip.is_global or ip.is_multicast or ip.is_reserved
                    or any(ip in net for net in excluded) for ip in peers)):
         raise PFError("高级防护入口地址不符合要求")
@@ -72,8 +79,8 @@ def _strict_tail(cfg, strict, gid):
         'block return out all label "ng_block_all"',
         'pass out on %s inet from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v4"]),
         'pass out on %s inet6 from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v6"]),
-        'pass out on ! %s inet proto tcp to %s port = %d user 0 group %d flags any no state label "ng_strict_peer"'
-        % (tun, _list([str(ip) for ip in sorted(peers)]), port, gid),
+        'pass out on %s inet proto tcp from %s to %s port = %d user 0 group %d flags any no state label "ng_strict_peer"'
+        % (interface, src, _list([str(ip) for ip in sorted(peers)]), port, gid),
         "",
     ]
 
@@ -229,12 +236,21 @@ def foreign_permit(rule, after_netguard, tunnel=None, strict=False):
     words = rule.split()
     if not words or words[0] != "pass":
         return False
-    if len(words) > 1 and words[1] == "in":
-        return False
+    # Labels do not describe packet matches or state policy.
+    words = words[:words.index("label")] if "label" in words else words
+    direction = words[1] if len(words) > 1 else ""
     exempt = ("lo0",) if strict else _IGNORED_IFACES + ((tunnel,) if tunnel else ())
     for i, word in enumerate(words[:-1]):
         if word == "on" and words[i + 1] in exempt:
             return False
+    # Darwin pass defaults to keep state. Strict active filtering has no
+    # inbound override, so even an earlier non-quick inbound permit could
+    # create a floating state that passes outbound replies without our rules.
+    if strict and direction != "out" and not any(
+            words[i:i + 2] == ["no", "state"] for i in range(len(words) - 1)):
+        return True
+    if direction == "in":
+        return False
     return after_netguard or "quick" in words
 
 
@@ -369,8 +385,8 @@ class PF:
         pf evaluates the main ruleset in order and expands `anchor "com.apple/*"` in name
         order, so zz.NetGuard comes last among Apple's anchors. A rule can defeat it if it
         is a `pass ... quick` evaluated before it, or any `pass` evaluated after it (last
-        match wins). Inbound-only rules and loopback/AirDrop interfaces cannot carry Claude's
-        traffic out and are ignored. In direct mode every NetGuard block is `quick`, so only
+        match wins). Strict mode also checks inbound state creation and other interfaces
+        including AirDrop and the TUN. In direct mode every NetGuard block is `quick`, so only
         quick permits before it matter. Returns [(anchor or "main", rule)].
         """
         found = []

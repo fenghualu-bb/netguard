@@ -8,7 +8,7 @@ from netguard import config, paths, pfrules
 
 CFG = config.validate({})
 ACTIVE = {"mode": "active", "tun": "utun42", "peer_port": 24443,
-          "peer_ips": CFG["bypass_probe_targets"]}
+          "interface": "en7", "source_ip": "192.0.2.14", "peer_ips": CFG["bypass_probe_targets"]}
 BLOCKED = {"mode": "blocked"}
 
 
@@ -28,12 +28,20 @@ class StrictRendering(unittest.TestCase):
         for index, key in [(1, "tun_v4"), (2, "tun_v6")]:
             self.assertIn("out on utun42 ", passes[index])
             self.assertIn("from %s no state" % CFG[key], passes[index])
-        self.assertIn("pass out on ! utun42 inet proto tcp to { ", passes[3])
+        self.assertIn("pass out on en7 inet proto tcp from 192.0.2.14 to { ", passes[3])
         self.assertIn('port = 24443 user 0 group 20 flags any no state label "ng_strict_peer"', passes[3])
         for host in ACTIVE["peer_ips"]:
             self.assertIn(host, passes[3])
         self.assertLess(text.index("ng_block_all"), text.index("ng_strict_tun"))
         self.assertEqual(text, rules(dict(ACTIVE, peer_ips=list(reversed(ACTIVE["peer_ips"])))))
+
+    def test_private_source_allowed_and_pin_is_mandatory(self):
+        for source in ("10.0.1.2", "100.64.0.3"):
+            self.assertIn("out on bridge12 inet proto tcp from " + source,
+                          rules(dict(ACTIVE, interface="bridge12", source_ip=source)))
+        for key in ("source_ip", "interface"):
+            with self.assertRaises(pfrules.PFError):
+                rules({k: v for k, v in ACTIVE.items() if k != key})
 
     def test_closed_blocks_in_and_out_has_no_peer_or_dns_permit(self):
         text = rules(BLOCKED)
@@ -56,6 +64,11 @@ class StrictRendering(unittest.TestCase):
     def test_malformed_policy_cannot_render_or_inject_permit(self):
         cases = [{}, [], "blocked", False, dict(ACTIVE, mode="off"), dict(ACTIVE, tun=123)]
         cases += [dict(ACTIVE, tun=name) for name in ("utun", "en0", "utun0\npass out all", "lo0", "utunノ")]
+        cases += [dict(ACTIVE, interface=name) for name in (
+            None, 1, "", "lo0", "en", "utun42", "bridge", "awdl0", "en0\npass out all")]
+        cases += [dict(ACTIVE, source_ip=src) for src in (
+            None, 3, "192.0.2.1/24", "192.0.2.1\npass out all", "::1", "0.0.0.0", "0.1.1.1",
+            "127.0.0.1", "169.254.0.2", "198.18.0.1", "198.19.0.1", "224.0.0.1", "255.255.255.255", ACTIVE["peer_ips"][0])]
         cases += [dict(ACTIVE, peer_ips=ips) for ips in (
             [], None, [1], ["1.2.3.4/0"], ["203.0.113.2\npass out all"], ["::1"], ["127.0.0.1"],
             ["10.0.0.1"], ["169.254.0.1"], ["224.0.0.1"], ["255.255.255.255"], ["0.0.0.0"],
@@ -88,6 +101,18 @@ class StrictRendering(unittest.TestCase):
             "pass out quick on %s all" % iface for iface in ("lo0", "utun42", "awdl0", "llw0"))
         self.assertEqual(pf.foreign_permits(tunnel="utun42"), [])
         self.assertEqual(len(pf.foreign_permits(tunnel="utun42", strict=True)), 3)
+
+
+    def test_inbound_stateful_permits_could_create_floating_reply_states(self):
+        for rule in ("pass in all", "pass in quick on awdl0 inet keep state", "pass all",
+                     'pass in proto tcp label "x no state x"', "pass in on ! lo0 all"):
+            for after in (False, True):
+                with self.subTest(rule=rule, after=after):
+                    self.assertTrue(pfrules.foreign_permit(rule, after, strict=True))
+        for rule in ("pass in on lo0 all", "pass in quick all no state", "pass out all",
+                     "pass on lo0 all", 'anchor "com.apple/*"', "block in all"):
+            self.assertFalse(pfrules.foreign_permit(rule, False, strict=True))
+        self.assertFalse(pfrules.foreign_permit("pass in quick all", True))
 
 
 class StrictStateTests(unittest.TestCase):

@@ -32,6 +32,13 @@ def _public(value):
             and not address.is_reserved and not address.is_unspecified)
 
 
+def _source(value):
+    address = ipaddress.IPv4Address(value)
+    return (str(address) == value and not address.is_multicast and not address.is_reserved
+            and not address.is_loopback and not address.is_link_local and address.packed[0] != 0
+            and address not in ipaddress.IPv4Network("198.18.0.0/15"))
+
+
 def _profile(probe):
     # Only the generated block format is supported. This is a cross-check
     # of port membership, not a YAML interpreter or a source of peer IPs.
@@ -113,7 +120,7 @@ def _peers(table, pid, physical, ports):
             # Old DoH sockets may remain ESTABLISHED after PF revocation.
             # Never include any such endpoint in the candidate permissions.
             continue
-        _require(row[0] == "tcp4" and src in physical and _public(dest)
+        _require(row[0] == "tcp4" and physical.get(src) and _source(src) and _public(dest)
                  and 1024 < port <= 65535 and port not in (5353, 5355) and port in ports)
         pair = dest, port
         seen.add(pair)
@@ -156,9 +163,13 @@ def local(cfg, expected=None, *, _deadline=None):
         _require(tun and re.fullmatch(r"utun[0-9]+", tun) and p.route_interface() == tun)
         binding = p.tun_binding(tun)
         _require(binding)
-        physical = {ip: name for name, info in p.interfaces().items()
-                    if re.fullmatch(r"(?:en|bridge)[0-9]+", name) and "UP" in info["flags"]
-                    and info["status"] in (None, "active") for ip in info["inet"]}
+        physical = {}
+        for name, info in p.interfaces().items():
+            if (re.fullmatch(r"(?:en|bridge)[0-9]+", name) and "UP" in info["flags"]
+                    and info["status"] in (None, "active")):
+                for ip in info["inet"]:
+                    # The socket table alone cannot disambiguate shared addresses.
+                    physical[ip] = name if ip not in physical else None
         table = p.runner([NETSTAT, "-anvlW", "-p", "tcp"]).stdout
         ips, port, source = _peers(table, core["pid"], physical, ports)
         if expected is not None:
@@ -171,6 +182,7 @@ def local(cfg, expected=None, *, _deadline=None):
         context = [core["pid"], core["start"], core["gid"], stamp, policy.config_key(cfg),
                    tun, binding, source, ips, port]
         result = {"tun": tun, "peer_ips": ips, "peer_port": port,
+                  "interface": source[0], "source_ip": source[1],
                   "identity": hashlib.sha256(json.dumps(context).encode()).hexdigest()}
         _require((expected is None or result == expected) and time.monotonic() < deadline)
         return result
