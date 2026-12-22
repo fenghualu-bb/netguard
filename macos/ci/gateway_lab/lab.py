@@ -498,6 +498,8 @@ def main():
     from pathlib import Path as LocalPath
     here = LocalPath(__file__).resolve().parent
     sys.path[:0] = [str(here.parents[1]), str(here)]
+    import dhcp_lab
+    dhcp_lab.exercise_cold()
     client, gw, sink = Node(), Node(), Node()
     topology(client, gw, sink)
     try:
