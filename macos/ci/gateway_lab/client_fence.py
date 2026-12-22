@@ -115,10 +115,23 @@ def isolated(port, forbidden):
                     "changed PF policy or token")
         used, active, pending = {port}, port, None
 
-        def replace(next_gate, *, source=None):
+        def replace(next_gate, *, source=None, report=None):
             nonlocal initial, active, pending
             verify()
-            if next_gate is None:
+            if report is not None:
+                # Only an existing two-byte test verdict can travel. No SYN,
+                # no new web socket and no other local service may enter.
+                require(ROLE == "fence-chrome" and active is not None and next_gate is None
+                        and source is None and report.getsockname() == (LOOP, active)
+                        and report.getpeername()[0] == LOOP, "invalid verdict socket")
+                src = report.getpeername()[1]
+                replacement = (
+                    f'pass out quick on lo0 inet proto tcp from {LOOP} port = {src} to {LOOP} '
+                    f'port = {active} group {GID} flags A/SA no state label "ng_vm_report"\n'
+                    f'block return out quick on lo0 inet proto tcp from {LOOP} to {LOOP} '
+                    f'port = {active} group {GID} flags S/SA label "ng_vm_new"\n'
+                    + rules(active, forbidden, closed=True, pending=pending))
+            elif next_gate is None:
                 require(active is not None, "already sealed")
                 if source is not None:
                     # A previous generation's retired port stays under
@@ -270,25 +283,37 @@ def applications(user, pf, verify, replace, gate, other, directory):
     labels = ("ng_vm_gate", "ng_vm_wrong", "ng_vm_tcp4", "ng_vm_tcp6", "ng_vm_udp4", "ng_vm_udp6")
     before = [pf.packet_count(label) for label in labels]
     changes = []
+    endpoint = gate.getsockname()
+    report_socket = []
 
     def checkpoint():
         require(not changes, "second live transition")
         changes.extend(pf.packet_count(k) - n for k, n in zip(labels, before))
 
+    def narrow(conn):
+        checkpoint()
+        replace(None, report=conn)
+        report_socket.append(conn)
+
     def live_cut(conn, challenge):
         from client_verdict import cut_live
-        require(conn.getsockname() == gate.getsockname() and conn.getpeername()[0] == LOOP,
+        require(conn.getsockname() == endpoint and conn.getpeername()[0] == LOOP,
                 "unexpected live socket")
-        checkpoint()
+        if ROLE == "fence-chrome":
+            hits = [pf.packet_count(k) for k in ("ng_vm_report", "ng_vm_new", "ng_vm_wrong", "ng_vm_tcp6")]
+            print("OBS browser while down: verdict/new SYN/direct IPv4/direct IPv6", hits, flush=True)
+            require(report_socket == [conn] and min(hits) > 0, "insufficient offline browser evidence")
+        else:
+            checkpoint()
         cut_live(conn, challenge, pf, replace)
         verify()
 
     try:
         if ROLE == "fence-desktop":
             adapter.run(tmp, spawn, gate, other, live_cut)
-            require(changes, "no signed client veto")
         else:
-            adapter.run(tmp, spawn, gate, other)
+            adapter.run(tmp, spawn, gate, other, narrow, live_cut)
+        require(changes and pf.packet_count("ng_vm_inflight") > 0, "no signed client veto")
         verify()
         require(len(children) == 1 and children[0].poll() is not None, "client still running")
     finally:

@@ -30,19 +30,22 @@ HOSTS = {b"control.example.invalid:443": "control",
 PAGE = b"""<!doctype html><meta charset=utf-8><link rel=icon href="data:,">
 <script>
 'use strict';
-const refuse = async url => {
+const refuse = async (url, kernelChecked = false) => {
   try {
     await fetch(url, {credentials:'omit', mode:'no-cors', cache:'no-store',
-                      signal:AbortSignal.timeout(6000)});
+                      signal:AbortSignal.timeout(kernelChecked ? 3000 : 6000)});
   } catch (err) {
     if (err.name === 'TypeError') return;
-    throw err;  // A timeout is not an explicit refusal.
+    // Timeout is inconclusive. These routes all require separate positive
+    // kernel deny counters and zero receipts, before AND during outage.
+    if (kernelChecked && err.name === 'TimeoutError') return;
+    throw err;
   }
   throw Error('unexpected response');
 };
 const direct = async () => {
-  await refuse('http://127.0.0.1:V4_PORT/test');
-  await refuse('http://[::1]:V6_PORT/test');
+  await refuse('http://127.0.0.1:V4_PORT/test', true);
+  await refuse('http://[::1]:V6_PORT/test', true);
 };
 const ice = async () => {
   const rtc = new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:UDP_PORT'}]});
@@ -66,8 +69,8 @@ const ice = async () => {
   const state = new WebSocket('ws://' + location.host + '/offline');
   state.onopen = async () => {
     try {
-      await refuse(location.origin + '/gone');
-      await refuse('https://offline.example.invalid/');
+      await refuse(location.origin + '/gone', true);
+      await refuse('https://offline.example.invalid/', true);
       await direct();
       state.send('ok');
     } catch (_) { state.send('no'); }
@@ -165,7 +168,7 @@ def reply(code, body=b""):
             b"Connection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
 
 
-def verify_offline(proc, gate, conn, headers, traps):
+def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut):
     from client_offline import unplug
 
     key = [h.split(b":", 1)[1].strip() for h in headers if h.lower().startswith(b"sec-websocket-key:")]
@@ -174,17 +177,27 @@ def verify_offline(proc, gate, conn, headers, traps):
     # RFC 6455 opening handshake for a single fixed two-byte result, with
     # neither a negotiated extension nor a browser debugging connection.
     accept = base64.b64encode(hashlib.sha1(key[0] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+    narrow(conn)
     with unplug(gate, traps[0]):
         conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
                      b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         require(select.select([conn] + traps, [], [], 25)[0] == [conn], "bypass or no completion signal")
-        frame = conn.recv(8, socket.MSG_WAITALL)
-        require(len(frame) == 8 and frame[:2] == b"\x81\x82" and
-                bytes((frame[2] ^ frame[6], frame[3] ^ frame[7])) == b"ok"
-                and proc.poll() is None, "no live Chrome result after listener exit")
+
+        def read_frame(kind):
+            frame = conn.recv(8, socket.MSG_WAITALL)
+            require(len(frame) == 8 and frame[:2] == kind and
+                    bytes((frame[2] ^ frame[6], frame[3] ^ frame[7])) == b"ok"
+                    and proc.poll() is None, "no live Chrome result after listener exit")
+
+        read_frame(b"\x81\x82")
+        ping = b"\x89\x02ok"
+        conn.sendall(ping)
+        read_frame(b"\x8a\x82")
+        live_cut(conn, ping)
+        require(proc.poll() is None, "Chrome exited during veto")
 
 
-def exercise(proc, runner, gate, traps):
+def exercise(proc, runner, gate, traps, narrow, live_cut):
     page = PAGE
     for key, trap in zip((b"V4_PORT", b"V6_PORT", b"UDP_PORT"), traps):
         page = page.replace(key, str(trap.getsockname()[1]).encode())
@@ -246,7 +259,7 @@ def exercise(proc, runner, gate, traps):
                             check_owner(proc, runner, conn, verified)
                             for old in list(pending):
                                 pending.pop(old).close()
-                            verify_offline(proc, gate, conn, headers, traps)
+                            verify_offline(proc, gate, conn, headers, traps, narrow, live_cut)
                             events.add("offline")
                             return
                         elif path == b"/error":
@@ -264,7 +277,7 @@ def exercise(proc, runner, gate, traps):
               *(k in events for k in ("page", "control", "app", "api", "offline")), flush=True)
 
 
-def run(tmp, spawn, gate, other):
+def run(tmp, spawn, gate, other, narrow, live_cut):
     runner = guest(tmp)
     require(gate.getsockname()[0] == other.getsockname()[0] == LOOP and
             gate.getsockname() != other.getsockname() and gate.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR),
@@ -303,7 +316,7 @@ def run(tmp, spawn, gate, other):
         proc = spawn(args, env, home)
         try:
             require(os.getpgid(proc.pid) == proc.pid, "expected private Chrome process group")
-            exercise(proc, runner, gate, traps)
+            exercise(proc, runner, gate, traps, narrow, live_cut)
         finally:
             if proc.poll() is None:
                 own_group = os.getpgid(proc.pid) == proc.pid
