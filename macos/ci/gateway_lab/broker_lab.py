@@ -59,8 +59,10 @@ class Readiness:
             require(result == b"OK", "unexpected business response")
             return "delivered"
         except Denied:
-            self.veto("failed transaction")
-            return "failed"
+            # No automatic retry even when the writer failed to obtain an
+            # acknowledgement. Absence of a receipt is not proof of absence.
+            self.veto("unconfirmed transaction")
+            return "unconfirmed"
 
     def snapshot(self):
         return self.candidate(), self.attempts, self.vetoes, self.reason
@@ -172,6 +174,16 @@ def exercise(client, sink, observer, relay, tls):
             print("PASS opaque auto-recovery", reason, "two fresh checks, no queued body or manual reopen", flush=True)
 
         require(operation("submit") == "delivered", "post-recovery transaction failed")
+        n, v = expect(True)
+        initial = log()[1]
+        fault("lost_ack")
+        require(operation("submit") == "unconfirmed" and log()[1] == initial + 1,
+                "ambiguous completion classified as undelivered")
+        fault(None)
+        expect(True, n + 2, v + 1)
+        require(log()[1] == initial + 1, "unconfirmed transaction replayed on recovery")
+        print("PASS lost ACK: one completion, sender reports unconfirmed, no replay after fresh checks",
+              flush=True)
         closed, n, v, status = operation("hold")
         time.sleep(.5)
         require(not closed and status == "held" and operation() == (False, n, v, "held")
@@ -179,10 +191,11 @@ def exercise(client, sink, observer, relay, tls):
         events, _ = log()
         sample = events[offset:]
         bodies = [(i, cid, addr) for i, (cid, addr, tag) in enumerate(sample) if tag == "business"]
-        require(len(bodies) == 5 and any(addr == B for _, addr, _ in sample), "missing test event")
+        require(len(bodies) == 6 and any(addr == B for _, addr, _ in sample), "missing test event")
         for i, cid, addr in bodies:
             require(addr == A and sample[i-2:i] == [(cid, A, "trace")] * 2, "business on unchecked stream")
-        print("PASS opaque controller: five fresh bodies on A, zero on B, existing hold preserved", flush=True)
+        print("PASS opaque controller: six fresh bodies on A including lost ACK, zero on B, hold preserved",
+              flush=True)
     # Deliberate loss of the sole helper leaves the ordinary caller denied.
     blocked(client, sink, relay)
     print("PASS broker exit leaves kernel fence closed", flush=True)
