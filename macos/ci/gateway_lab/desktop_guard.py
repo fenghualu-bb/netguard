@@ -166,7 +166,7 @@ for af, host, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREAM, o
 
 
 @contextlib.contextmanager
-def signed_child(tmp, phase, permit, proxy_port):
+def signed_child(tmp, phase, permit, other):
     from desktop import desktop
     from netguard.launcher import verify_signature
 
@@ -174,12 +174,12 @@ def signed_child(tmp, phase, permit, proxy_port):
     pristine_home()
     verify_signature(APP, False)
     folder = tmp / phase
-    env = environment(folder)
-    # Same entry point as the ordinary guest smoke test. Only the requested
-    # proxy may change. Every phase gets a new, empty user home.
-    args = [str(EXECUTABLE)]
-    if proxy_port is not None:
-        args.append("--proxy-server=http://127.0.0.1:%d" % proxy_port)
+    folder.mkdir(mode=0o700)
+    # Exactly one launch on an unused hosted guest. Never reuse its profile.
+    # The fault injection offers a second loopback-only proxy. The sandbox
+    # can only use the first, even when its listener disappears.
+    env = {key: os.environ[key] for key in ("USER", "HOME", "LOGNAME", "TMPDIR", "PATH", "LANG")}
+    args = [str(EXECUTABLE), "--proxy-server=http://127.0.0.1:%d,http://127.0.0.1:%d" % (permit, other)]
     print("VM signed Desktop", phase, flush=True)
     proc = subprocess.Popen(desktop_sandbox(permit) + args, env=env, cwd=folder, start_new_session=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -326,7 +326,7 @@ def experiment(tmp):
     with listener() as gate, listener() as canary, socket.socket() as reserved:
         sandbox_controls(tmp, gate, canary)
         port, other = gate.getsockname()[1], canary.getsockname()[1]
-        with signed_child(tmp, "proxy", port, port) as proc:
+        with signed_child(tmp, "proxy", port, other) as proc:
             positive(proc, gate, canary, True)
             observe(proc, port, canary, 4, reject=gate)
             gate.close()
@@ -337,10 +337,7 @@ def experiment(tmp):
             with socket.socket() as control:
                 control.settimeout(2)
                 require(control.connect_ex((LOOP, port)) == errno.ECONNREFUSED, "gate still listening")
-            observe(proc, port, canary, 5)
-        require(not select.select([canary], [], [], .2)[0], "late bypass after gate exit")
-        with signed_child(tmp, "wrong-port", port, other) as proc:
-            seen = observe(proc, port, canary, 10)
+            seen = observe(proc, port, canary, 14)
         # Include late attempts until the entire app tree has exited. Never
         # reuse an old queued connection as the positive control below.
         require(not select.select([canary], [], [], .5)[0], "late direct connection")
@@ -351,9 +348,11 @@ def experiment(tmp):
         denied = sum(b"deny" in row and any(b"(%d)" % pid in row for pid in seen)
                      for row in records.stdout.splitlines())
         print("OBS wrong-port matching kernel denial count", denied, flush=True)
-        # Reuse the identical destination on a new positive-control launch.
-        with listener() as unused, signed_child(tmp, "canary", other, other) as proc:
-            positive(proc, canary, unused, True)
+        with socket.create_connection((LOOP, other), timeout=2) as client:
+            client.sendall(b"control")
+            with canary.accept()[0] as pair:
+                pair.settimeout(2)
+                require(pair.recv(7, socket.MSG_WAITALL) == b"control", "inactive wrong-port trap")
         require(records.returncode == 0 and denied > 0, "no explicit wrong-port denial evidence")
     print("PASS logged-out signed Desktop loopback controls only; no external destination tested", flush=True)
 
