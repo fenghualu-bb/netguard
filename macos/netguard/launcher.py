@@ -141,12 +141,19 @@ def environment(port, source):
 def supervise(gate, path, args, before_launch):
     relay = tunnel.Relay(gate)
     child = None
-    previous = signal.getsignal(signal.SIGINT)
+    previous = {}
+
+    def cancel(*_):
+        # A Python signal may interrupt a thread holding a relay lock. The
+        # next liveness check performs the actual shutdown outside the handler.
+        relay.cancelled = True
+
     try:
         relay.renew()
         command = sandbox(relay.port) + [str(path)] + list(args)
         # Only the foreground CLI handles terminal interrupts. exec resets the caught handler.
-        signal.signal(signal.SIGINT, lambda *_: None)
+        for sig, handler in ((signal.SIGINT, lambda *_: None), (signal.SIGTERM, cancel), (signal.SIGHUP, cancel)):
+            previous[sig] = signal.signal(sig, handler)
         env = environment(relay.port, os.environ)
         before_launch(gate)
         check(relay.live(), "启动前核验已过期，拒绝启动。")
@@ -162,16 +169,25 @@ def supervise(gate, path, args, before_launch):
                 pass
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:
-        relay.close()
-        signal.signal(signal.SIGINT, previous)
-        if child is not None and child.poll() is None:
-            print("NetGuard 已撤销转发并停止本次启动的 Claude Code。", file=sys.stderr)
-            child.terminate()
-            try:
-                child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+        # Stop existing streams first. Keep the permitted address bound until
+        # the child exits, including the grace period before a forced stop.
+        try:
+            relay.withdraw()
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                try:
+                    print("NetGuard 已撤销转发并停止本次启动的 Claude Code。", file=sys.stderr)
+                except (OSError, ValueError):
+                    pass  # The foreground terminal may already be gone.
+        finally:
+            relay.close()
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def launch(target, args):

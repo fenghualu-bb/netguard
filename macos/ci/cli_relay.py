@@ -1,8 +1,11 @@
 """End-to-end in a disposable macOS VM. All peers bind to IPv4 loopback."""
 import contextlib
+import errno
 import os
 import re
 from pathlib import Path
+import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -15,6 +18,72 @@ from test_direct_mode import enabled
 from netguard import launcher, paths, tunnel
 from netguard.launch_gate import Gate, Refused
 from peer_shape import schema
+
+
+def shutdown_control(case, home):
+    """Hang up only this test launcher. Its sandboxed fixture ignores TERM."""
+    gate = mock.Mock()
+    relay = tunnel.Relay(gate)
+    address = ("127.0.0.1", relay.port)
+    ready = home / "child-ready"
+    script = ("import pathlib, signal, sys, time\n"
+              "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+              "pathlib.Path(sys.argv[1]).touch()\n"
+              "time.sleep(15)\n")
+    original = subprocess.Popen
+    prior = signal.getsignal(signal.SIGHUP)
+    children, events = [], []
+    deadline = time.monotonic() + 7
+
+    def bound():
+        with socket.socket() as test:
+            try:
+                test.bind(address)
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    return True
+                raise
+        return False
+
+    def observe(method, stage):
+        def action():
+            try:
+                events.append((stage, relay.stop.is_set(), bound()))
+            finally:
+                method()
+        return action
+
+    def start(*args, **kwargs):
+        child = original(*args, **kwargs)
+        children.append(child)
+        child.terminate = observe(child.terminate, "term")
+        child.kill = observe(child.kill, "kill")
+        return child
+
+    def verify():
+        case.assertLess(time.monotonic(), deadline)
+        if ready.is_file():
+            case.assertTrue(callable(signal.getsignal(signal.SIGHUP)) and signal.getsignal(signal.SIGHUP) != prior)
+            signal.raise_signal(signal.SIGHUP)
+
+    gate.verify.side_effect = verify
+    env = {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}
+    try:
+        with mock.patch.object(tunnel, "Relay", return_value=relay), mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(launcher.subprocess, "Popen", side_effect=start):
+            with case.assertRaisesRegex(Refused, "受限连接已关闭"):
+                launcher.supervise(gate, Path(sys.executable), ["-IB", "-c", script, str(ready)], lambda _: None)
+        case.assertEqual(signal.getsignal(signal.SIGHUP), prior)
+        case.assertTrue(ready.is_file() and len(children) == 1 and children[0].returncode == -signal.SIGKILL)
+        case.assertEqual(events, [("term", True, True), ("kill", True, True)])
+        case.assertFalse(bound())
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.send_signal(signal.SIGKILL)
+                child.wait(timeout=3)
+        relay.close()
+    print("PASS HUP revoked relay, port held across TERM and KILL, reusable only after child exit", flush=True)
 
 
 def refused_peer_control(case):
@@ -96,6 +165,7 @@ def verify_relay(case, tmp, client_env, arguments):
     refused_peer_control(case)
     home = tmp / "relay"
     home.mkdir(mode=0o700)
+    shutdown_control(case, home)
     # A throwaway self-signed test certificate, trusted only by the two test clients.
     cfg = home / "server.cnf"
     cfg.write_text("[req]\ndistinguished_name=dn\nx509_extensions=leaf\nprompt=no\n"
@@ -307,3 +377,25 @@ for family, addr, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREA
             peer, _ = tcp.accept()
             peer.close()
     print("PASS child IPv4, IPv6, UDP denied; independent TCP client still connected")
+    # The earlier IPv6 probe used a different port. Test the permitted port
+    # separately, in this guest only, without sending any application bytes.
+    with socket.socket(socket.AF_INET6) as alias:
+        alias.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        alias.bind(("::1", port))
+        alias.listen(1)
+        script = ("import errno, socket, sys\n"
+                  "with socket.socket(socket.AF_INET6) as s:\n"
+                  "    s.settimeout(2)\n"
+                  "    rc = s.connect_ex(('::1', int(sys.argv[1])))\n"
+                  "    sys.exit(0 if rc in (errno.EPERM, errno.EACCES) else 73 if rc == 0 else 1)\n")
+        result = subprocess.run(launcher.sandbox(port) + [sys.executable, "-IB", "-c", script, str(port)],
+                                timeout=8, capture_output=True)
+        received = bool(select.select([alias], [], [], .25)[0])
+        if result.returncode == 73 and received:
+            with alias.accept()[0] as accepted:
+                accepted.settimeout(1)
+                case.assertEqual(accepted.recv(1), b"")
+            print("LIMIT sandbox allows IPv6 loopback on the approved port, zero application bytes", flush=True)
+        else:
+            case.assertTrue(result.returncode == 0 and not received)
+            print("PASS sandbox rejected IPv6 loopback on the approved IPv4 port", flush=True)

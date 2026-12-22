@@ -1,6 +1,8 @@
 """Deterministic relay expiry checks. No real clients, sockets or route probes."""
 import os
+import signal
 import socket
+import subprocess
 from pathlib import Path
 import threading
 import unittest
@@ -158,6 +160,66 @@ class RelayExpiry(unittest.TestCase):
         final.assert_called_once_with(self.gate)
         process.Popen.assert_not_called()
         self.socket.return_value.close.assert_called_once()
+
+    def test_hangup_or_termination_during_setup_cannot_start_the_cli(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            handlers = {}
+            with self.subTest(sig=sig), mock.patch.object(launcher, "subprocess") as process, \
+                    mock.patch.object(launcher.signal, "signal", side_effect=lambda s, h: handlers.setdefault(s, h)):
+                with self.assertRaises(Refused):
+                    launcher.supervise(self.gate, Path("fixture"), [], lambda _: handlers[sig]())
+                process.Popen.assert_not_called()
+
+    def test_listener_held_until_reap_even_if_terminal_is_gone(self):
+        for delayed in (False, True):
+            events = []
+            relay = tunnel.Relay(self.gate)
+            relay.listener.close.side_effect = lambda: events.append("close")
+            child = mock.Mock(pid=9001)
+            child.poll.return_value = None
+
+            def stopped():
+                self.assertTrue(relay.stop.is_set())
+                self.assertFalse(relay.live())
+                events.append("term")
+
+            def reap(timeout=None):
+                if delayed and timeout is not None:
+                    raise subprocess.TimeoutExpired(["fixture"], timeout)
+                events.append("reap")
+
+            child.terminate.side_effect = stopped
+            child.wait.side_effect = reap
+            child.kill.side_effect = lambda: events.append("kill")
+            self.gate.verify.side_effect = Refused("locked")
+            old = {key: signal.getsignal(key) for key in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+            handlers = dict(old)
+
+            def install(sig, handler):
+                previous = handlers[sig]
+                handlers[sig] = handler
+                return previous
+
+            with self.subTest(delayed=delayed), mock.patch.object(tunnel, "Relay", return_value=relay), \
+                    mock.patch.object(launcher.subprocess, "Popen", return_value=child), \
+                    mock.patch.object(launcher.threading, "Thread"), mock.patch.object(launcher.signal, "signal", install), \
+                    mock.patch("builtins.print", side_effect=BrokenPipeError()):
+                with self.assertRaisesRegex(Refused, "locked"):
+                    launcher.supervise(self.gate, Path("fixture"), [], mock.Mock())
+            self.assertEqual(events, ["term"] + (["kill"] if delayed else []) + ["reap", "close"])
+            self.assertEqual(handlers, old)
+
+    def test_cancel_during_lookup_prevents_a_connect_and_closes_live_peers(self):
+        relay = self.relay()
+        relay.renew()
+        stream = mock.Mock()
+        with relay.track(stream), mock.patch.object(tunnel, "confirm_peer"):
+            self.gate.verify.side_effect = lambda: setattr(relay, "cancelled", True)
+            with self.assertRaises(Refused):
+                tunnel.connect(self.gate, "claude.ai", relay=relay)
+        self.socket.return_value.sendall.assert_not_called()
+        stream.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.assert_revoked(relay)
 
     def test_blocked_probe_cannot_delay_expiry_or_reactivate_on_return(self):
         entered, resume = threading.Event(), threading.Event()

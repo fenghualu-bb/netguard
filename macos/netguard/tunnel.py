@@ -164,6 +164,7 @@ class Relay:
     def __init__(self, gate):
         self.gate = gate
         self.stop = threading.Event()
+        self.cancelled = False
         self.slots = threading.BoundedSemaphore(16)
         self.client = None
         self._streams_lock = threading.Lock()
@@ -188,7 +189,7 @@ class Relay:
         # Serialize enrollment with withdrawal. Use the socket object, never
         # an fd number that could be recycled after another thread exits.
         with self._streams_lock:
-            check(not self.stop.is_set(), "本次转发已关闭。")
+            check(not self.cancelled and not self.stop.is_set(), "本次转发已关闭。")
             self._streams.add(stream)
         try:
             yield
@@ -208,6 +209,9 @@ class Relay:
 
     def _sample_locked(self):
         """Serialize both clock reads with expiry checks, including across worker threads."""
+        if self.cancelled:
+            self.withdraw()
+            return None
         if self.stop.is_set():
             return None
         try:
