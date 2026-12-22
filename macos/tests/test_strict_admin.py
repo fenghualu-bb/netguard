@@ -25,7 +25,7 @@ class StrictAdminTests(unittest.TestCase):
         self.mock(updater, "run", side_effect=AssertionError("unexpected process"))
         self.mock(cli, "Service", return_value=self.svc)
         self.mock(cli, "_is_root", return_value=True)
-        self.mock(strict, "time").monotonic.side_effect = self.clock
+        self.mock(strict, "_lease_clock", side_effect=self.clock)
         self.alive = self.mock(strict, "alive", return_value=True)
         config.save(self.svc.cfg)
         self.svc.reload_config()

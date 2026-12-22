@@ -18,7 +18,7 @@ import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
-from . import strict, continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
+from . import egress_review, strict, continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -834,6 +834,9 @@ class Service:
         now = self.clock()
         obs = guard["observations"]
         grant = policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, now)
+        if previous_strict is not None and not grant:
+            # A rejected renewal must not supersede the generation being revoked.
+            return False
         if grant:
             changed = self.inspector().confirm_path(obs)
             if self._config_stamp() != self._cfg_stamp or not policy.fresh(obs["checked_at"], self.clock()):
@@ -1245,6 +1248,9 @@ class Service:
             status["flow_authorized"] = False
             if status["phase"] == "protected":
                 status["phase"] = "unverified"
+        # Read-only assessment. Never use an observation to issue a grant.
+        status["egress_review"] = egress_review.assess_snapshot(
+            state, guard, self.cfg, target=strict.target(self.cfg), now=self.clock(), status=status)
         status["desktop_continuity"] = bool(self.direct_on(state) and continuity.enabled(self.cfg))
         status["continuity_pending"] = bool(
             status["desktop_continuity"] and status["phase"] == "unverified"

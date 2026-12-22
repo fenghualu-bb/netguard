@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from legacy_activation import activate_fixture
 from fakes import make_service
 from netguard import config, paths, policy, state, strict, util
 
@@ -29,7 +30,7 @@ class StrictTests(unittest.TestCase):
         self.alive = self.mock("strict.alive", return_value=True)
         self.measure = self.mock("strict_probe.measure", return_value=PIN)
         self.local = self.mock("strict_probe.local", return_value=PIN)
-        self.mock("strict.time").monotonic.side_effect = self.clock
+        self.mock("strict._lease_clock", side_effect=self.clock)
 
     def mock(self, fn, **kwargs):
         p = patch("netguard." + fn, **kwargs)
@@ -37,7 +38,7 @@ class StrictTests(unittest.TestCase):
         return p.start()
 
     def start(self):
-        strict.change(self.svc, "on")
+        activate_fixture(self.svc)
         st, _, grant = state.read_with_grant()
         self.assertEqual(strict.mode(st), "active")
         self.assertEqual(grant["ttl"], strict.TTL)

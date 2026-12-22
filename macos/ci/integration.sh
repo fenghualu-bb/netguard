@@ -82,6 +82,20 @@ check "安装没有加载任何断网规则" anchor_empty
 check "安装后网络可用" net_ok
 check "代码目录 root 所有、他人不可写" bash -c "[ \"\$(stat -f '%Su %Sp' $ROOT/lib/netguard/service.py)\" = 'root -rw-r--r--' ]"
 check "普通用户能读 status" sudo -u "$RUNNER" /Library/NetGuard/bin/netguard status
+# Read-only preflight works for a non-admin. A negative admission is expected.
+preflight_refused() {
+    local out rc
+    out=$(sudo -u "$RUNNER" "$ROOT/bin/netguard" preflight --json); rc=$?
+    [ "$rc" = 1 ] && echo "$out" | /usr/bin/python3 -IB -c '
+import json,sys
+s=json.load(sys.stdin)
+assert s["can_activate"] is False and s["matched"] is False
+assert s["code"] in ("unavailable","no_target","unconfirmed","isolated")
+assert not any(k in s for k in ("observations","target","whitelist","guard"))'
+}
+check "无权限只读预检拒绝激活" preflight_refused
+check "只读预检不添加规则" anchor_empty
+check "只读预检不写入接管标记" test ! -e "$ROOT/strict.required"
 for target in desktop code; do
     out=$(sudo -u "$RUNNER" "$ROOT/bin/netguard" launch "$target" 2>&1); rc=$?
     if [ "$rc" -eq 2 ] && [[ "$out" == *"NetGuard 拒绝放行"* ]]; then
@@ -365,17 +379,40 @@ check "规则生效时普通用户直连被拦截" bash -c "! sudo -u $RUNNER cu
 
 section "5b. 主进程离线时，独立 LaunchDaemon 必须在暂停到期后阻断"
 check "仅移除虚拟机内主进程，保留独立监测" launchctl bootout system/com.netguard.daemon
-check "建立还剩约三秒的暂停记录（合成时间戳）" py "
+check "建立还剩约八秒的暂停记录（合成时间戳）" py "
 import time
 from netguard import state, strict, util
 with util.StateLock():
     st, gd = state.read()
     assert st['killswitch'] and st['core_gid'] == $GID
     st['strict'] = strict._record('paused', time.time())
-    st['strict']['since'] -= 897
-    st['strict']['mono'] -= 897
+    elapsed = strict.PAUSE - 8
+    st['strict']['since'] -= elapsed
+    st['strict']['mono'] -= elapsed
     state.commit(st, gd)
     util.write_text(strict.path('required'), '1', mode=0o600)"
+# Use two actual interpreter launches. A process-relative clock used to make
+# the watchdog close immediately, which an eventual-block-only check missed.
+sleep 7
+check "相隔七秒的新进程确认监测心跳已更新、暂停未提前结束且基础规则仍在" py "
+import os, time
+from netguard import pfrules, state, strict
+st, _ = state.read()
+rec = st['strict']
+now = time.time()
+expires = rec['since'] + strict.PAUSE
+assert 0 < expires - now <= 1
+assert strict.mode(st) == 'paused' and strict.current(rec, now)
+beat = os.stat(strict.path('heartbeat')).st_mtime
+assert beat > expires - 8 and strict.alive(time.time())
+rules = pfrules.PF().anchor_rules()
+assert 'ng_block_all' in rules and 'ng_strict_' not in rules
+remaining = expires - time.time()
+assert remaining > 0
+time.sleep(remaining)
+after, _ = state.read()
+if strict.mode(after) != 'paused':
+    assert after['strict']['mode'] == 'blocked' and after['strict']['since'] >= expires"
 strict_closed() { /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q ng_strict_closed; }
 for _ in $(seq 1 40); do strict_closed && break; sleep 0.25; done
 check "主进程不在时独立监测实际加载阻断" strict_closed

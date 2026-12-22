@@ -37,6 +37,8 @@ class RecoveryTests(unittest.TestCase):
         self.patch(updater, "WORK", str(self.root / "updates"))
         self.pointer = self.root / "last-backup"
         self.patch(updater, "LAST_BACKUP", str(self.pointer))
+        self.patch(updater, "WATCHDOG_PLIST", self.root / "com.netguard.strict.plist")
+        self.patch(updater, "RECOVERY_COMMAND", self.root / "restore.command")
         self.run = self.patch(updater, "run", side_effect=AssertionError("unexpected command"))
         self.patch(updater, "github", side_effect=AssertionError("unexpected network"))
         self.state = {"installed": OLD}
@@ -67,6 +69,94 @@ class RecoveryTests(unittest.TestCase):
         (b / "source.json").write_text(json.dumps(self.before["source"]))
         (self.root / "source.json").write_text(json.dumps({"commit": NEW}))
         return b
+
+    def release_backup(self):
+        backup = self.backup()
+        for name in ("uninstall.sh", updater.RECOVERY_COMMAND.name):
+            (backup / name).write_text("old script")
+            (self.root / name).write_text("new script")
+        (backup / "strict.absent").write_text("absent-v1\n")
+        updater.WATCHDOG_PLIST.write_text("new watchdog")
+        live = dict(killswitch=True, claude_block=True, direct=False,
+                    guard=dict(enabled=True, lockdown=True, manual_required=True))
+        (self.root / "state.json").write_text(json.dumps(live))
+        (self.root / "guard.json").write_text(json.dumps(live["guard"]))
+        (backup / "state.json").write_text("{}")
+        self.patch(updater, "ensure_services", return_value=True)
+        return backup
+
+    def test_legacy_restore_removes_only_new_watchdog_and_restores_scripts(self):
+        self.release_backup()
+        before = (self.root / "state.json").read_bytes()
+        self.run.side_effect = [result(), result(), result(), result(113)]
+        self.assertTrue(updater.rollback("revert")[0])
+        self.assertEqual(self.run.call_args_list[0].args[0],
+                         [updater.paths.PFCTL, "-a", updater.paths.ANCHOR, "-sr"])
+        self.assertEqual([c.args[0][1:] for c in self.run.call_args_list[1:]],
+                         [[action, "system/com.netguard.strict"] for action in ("print", "bootout", "print")])
+        self.assertFalse(updater.WATCHDOG_PLIST.exists())
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+        for script in (self.root / "uninstall.sh", updater.RECOVERY_COMMAND):
+            self.assertEqual(script.read_text(), "old script")
+            self.assertEqual(script.stat().st_mode & 0o777, 0o755)
+
+    def test_prior_watchdog_reinstated_and_verified(self):
+        backup = self.release_backup()
+        (backup / "strict.absent").unlink()
+        (backup / updater.WATCHDOG_PLIST.name).write_text("prior plist")
+        self.run.side_effect = [result(), result(), result(), result(113), result(), result()]
+        self.assertTrue(updater.rollback("revert")[0])
+        self.assertEqual(updater.WATCHDOG_PLIST.read_text(), "prior plist")
+        self.assertEqual([c.args[0][1] for c in self.run.call_args_list[1:]],
+                         ["print", "bootout", "print", "bootstrap", "print"])
+
+    def test_missing_plist_never_implies_permission_to_remove_watchdog(self):
+        backup = self.release_backup()
+        absent = backup / "strict.absent"
+        absent.unlink()
+        self.assertFalse(updater.rollback("missing evidence")[0])
+        absent.symlink_to(self.root / "missing")
+        self.assertFalse(updater.rollback("symlink")[0])
+        absent.unlink()
+        absent.write_text("absent-v1\n")
+        (backup / updater.WATCHDOG_PLIST.name).write_text("conflicting")
+        self.assertFalse(updater.rollback("conflict")[0])
+        self.run.assert_not_called()
+        self.assertEqual(updater.WATCHDOG_PLIST.read_text(), "new watchdog")
+        self.assertEqual((self.root / "bin/version").read_text(), "new")
+
+    def test_legacy_rollback_refused_if_restrictions_or_maintenance_present(self):
+        self.release_backup()
+        for name in ("strict.required", "strict.target", "strict.fault", "strict.maintenance", "anchor.rules"):
+            with self.subTest(name=name):
+                flag = self.root / name
+                flag.write_text("ng_strict_closed")
+                self.assertFalse(updater.rollback("blocked")[0])
+                self.assertTrue(flag.exists())
+                flag.unlink()
+        snap = self.root / "state.json"
+        for state in ('{"strict":{"mode":"blocked"}}', '{"pending":{}}', '{'):
+            snap.write_text(state)
+            self.assertFalse(updater.rollback("uncertain")[0])
+            self.assertEqual(snap.read_text(), state)
+        self.run.assert_not_called()
+        self.assertEqual(updater.WATCHDOG_PLIST.read_text(), "new watchdog")
+        self.assertEqual((self.root / "bin/version").read_text(), "new")
+
+    def test_incomplete_lock_export_blocks_legacy_rollback(self):
+        self.release_backup()
+        (self.root / "guard.json").write_text('{"enabled":true,"lockdown":false}')
+        self.assertFalse(updater.rollback("guard incomplete")[0])
+        self.run.assert_not_called()
+        self.assertEqual((self.root / "bin/version").read_text(), "new")
+
+    def test_active_rules_or_unverified_job_block_legacy_rollback(self):
+        self.release_backup()
+        for responses in ([result(1)], [result(0, "ng_strict_closed")], [result(), result(1)]):
+            self.run.side_effect = responses
+            self.assertFalse(updater.rollback("uncertain")[0])
+            self.assertTrue(updater.WATCHDOG_PLIST.exists())
+            self.assertEqual((self.root / "bin/version").read_text(), "new")
 
     def test_registered_service_must_be_running_with_pid(self):
         self.run.side_effect = [result(0, "state = waiting\n"), result(0, "state = running\n"),

@@ -300,7 +300,10 @@ def exercise(core, port, pid, upstream, tmp):
 def main():
     require(sys.platform == 'darwin' and os.geteuid() != 0 and pwd.getpwuid(os.getuid()).pw_name == 'runner'
             and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
-            and os.environ.get('GITHUB_REF') == 'refs/heads/test/macos-pf-ne-20261217'
+            and os.environ.get('GITHUB_EVENT_NAME') == 'push'
+            and os.environ.get('GITHUB_REF') in (
+                'refs/heads/test/macos-pf-ne-20261217',
+                'refs/heads/codex/single-egress-independent-20261222')
             and os.environ.get('GITHUB_RUN_ID') and not ROOT.exists() and not desktop(), STAGE)
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp, Upstream((LOOP, 0), Target) as server:
         server.confirmed = set()

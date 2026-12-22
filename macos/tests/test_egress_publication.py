@@ -1,0 +1,74 @@
+"""Publication and CLI boundary. No live endpoints or privileged operations."""
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from fakes import make_service
+from netguard import cli, config, paths, policy, state, strict
+
+A = "203.0.113.10"
+B = "203.0.113.11"
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.svc, self.pf, pr, self.clock, _, _ = make_service(
+            self, whitelist=[A, B], proxy_down="block", require_claudeguard=False)
+        config.save(self.svc.cfg)
+        self.svc.reload_config()
+        pr.egress_ip = pr.claude_ip = A
+        self.svc.enable(out=lambda *_: None)
+        self.svc.tick()
+        target = patch.object(strict, "target", return_value=A)
+        self.addCleanup(target.stop)
+        target.start()
+
+    def test_age_begins_at_measurement_never_at_repaint(self):
+        original = self.svc.write_status()
+        record = original["egress_review"]
+        self.assertEqual(record["code"], "observed", record)
+        self.assertFalse(record["can_activate"])
+        self.assertFalse(original["strict"]["available"])
+        self.clock.advance(5)
+        other = self.svc.write_status()
+        self.assertEqual(record["valid_until"], other["egress_review"]["valid_until"])
+        for now in (record["valid_until"], other["updated_at"] - 1):
+            stale = policy.status_view(other, now)
+            self.assertFalse(stale["egress_review"]["matched"])
+            self.assertFalse(stale["flow_authorized"])
+        self.assertTrue(other["egress_review"]["matched"])
+
+    def test_nonadmin_preflight_reports_only_diagnostics(self):
+        self.svc.write_status()
+        out = io.StringIO()
+        with patch.object(cli.time, "time", side_effect=self.clock), patch("sys.stdout", out), \
+                patch.object(cli, "_is_root", return_value=False), patch.object(cli, "Service", side_effect=AssertionError), \
+                patch("subprocess.Popen", side_effect=AssertionError):
+            self.assertNotEqual(cli.main(["preflight", "--json"]), 0)
+        info = json.loads(out.getvalue())
+        self.assertEqual(info["code"], "observed")
+        self.assertFalse(info["can_activate"])
+        self.assertNotIn(A, out.getvalue())
+        self.assertNotIn(B, out.getvalue())
+
+    def test_reject_before_any_change_even_with_live_legacy_grant(self):
+        before = Path(paths.STATE).read_bytes(), self.pf.anchor_text
+        self.assertTrue(state.read_with_grant()[2])
+        with patch.object(self.svc, "apply_rules", side_effect=AssertionError), \
+                patch.object(self.svc, "kill_claude", side_effect=AssertionError), \
+                patch.object(strict.strict_probe, "measure", side_effect=AssertionError), \
+                patch.object(state, "commit", side_effect=AssertionError):
+            with self.assertRaisesRegex(strict.Refused, "末端未验证"):
+                strict.change(self.svc, "on")
+        self.assertEqual(before, (Path(paths.STATE).read_bytes(), self.pf.anchor_text))
+        self.assertFalse(strict.required())
+
+    def test_lock_survives_passive_review(self):
+        self.svc.isolate(out=lambda *_: None)
+        before = Path(paths.STATE).read_bytes()
+        result = self.svc.write_status()["egress_review"]
+        self.assertIn(result["code"], ("isolated", "unconfirmed"))
+        self.assertFalse(result["can_activate"])
+        self.assertEqual(before, Path(paths.STATE).read_bytes())

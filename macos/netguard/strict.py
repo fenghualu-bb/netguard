@@ -1,4 +1,4 @@
-"""Optional one-exit gate. Only the foreground admin command can open it.
+"""Legacy one-exit lifecycle. New activations are rejected without side effects.
 
 The ordinary daemon renews a short lease using fresh measurements. An
 independent launchd job, never an opener, checks expiry and path identity.
@@ -13,9 +13,8 @@ import re
 import time
 import uuid
 
-from . import claude, config, events, paths, pfrules, policy, state as snapshots, util
+from . import config, events, paths, pfrules, policy, state as snapshots, util
 from . import strict_probe
-from .isolation_dns import inventory
 
 TTL = policy.STRICT_TTL
 PAUSE = 900
@@ -81,17 +80,28 @@ def mode(st):
     return rec["mode"] if rec.get("mode") in ("active", "paused", "blocked") else "blocked"
 
 
+_ANY = object()
+_CLOCK_SOURCE = "clock_gettime_monotonic"
+
+
+def _lease_clock():
+    # On macOS system Python 3.9 monotonic() uses a per-interpreter
+    # epoch. Only persist a value with the same epoch in all processes.
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
 def current(rec, now):
     """Both clocks must agree. Wall time includes sleep on Darwin."""
     try:
         if (not isinstance(rec, dict) or rec.get("mode") not in ("active", "paused", "blocked")
+                or rec.get("clock_source") != _CLOCK_SOURCE
                 or any(type(rec.get(k)) not in (int, float) for k in ("since", "mono"))):
             return False
         wall = now - rec["since"]
-        mono = time.monotonic() - rec["mono"]
+        mono = _lease_clock() - rec["mono"]
         limit = PAUSE if rec["mode"] == "paused" else TTL
         return 0 <= wall < limit and 0 <= mono < limit and abs(wall - mono) < 2
-    except (ValueError, TypeError, KeyError, OverflowError):
+    except (ValueError, TypeError, KeyError, OverflowError, OSError, AttributeError):
         return False
 
 
@@ -101,12 +111,10 @@ def status(svc, st, guard, now):
         rec = {}
     name = mode(st)
     address = target(svc.cfg)
-    available = bool(address and alive(now) and not guard.get("manual_required") and st["killswitch"] and not st["direct"]
-                     and guard["enabled"] and not st["pending"] and not guard["lockdown"]
-                     and not st["claude_block"] and not svc._config_error)
+    available = False
     reason = rec.get("reason") or ""
-    if name == "off" and not available:
-        reason = ("尚未登记指定出口" if not address else "等待基础防护、解锁及独立监测就绪")
+    if name == "off":
+        reason = "末端未验证，保持原策略" if address else "尚未登记指定出口"
     remaining = 0
     if name in ("active", "paused") and (not current(rec, now) or not alive(now)):
         name, reason = "blocked", "核验或暂停已过期，等待核实阻断"
@@ -173,7 +181,7 @@ def _clear(name):
 
 
 def _record(name, now, reason="", **kw):
-    return dict(mode=name, since=now, mono=time.monotonic(), reason=reason,
+    return dict(mode=name, since=now, mono=_lease_clock(), clock_source=_CLOCK_SOURCE, reason=reason,
                 generation=uuid.uuid4().hex, **kw)
 
 
@@ -291,77 +299,45 @@ def _restore(svc, st, guard, pause):
 
 
 def change(svc, op):
+    # An ordinary SOCKS endpoint supplies no enforceable proof of final egress.
+    # Refuse before a snapshot, marker, rule, DNS lookup or isolation action.
+    # An existing installation can still use its original offline recovery.
+    if op not in ("pause", "off"):
+        raise Refused("末端未验证，不能启用整机固定出口。未更改网络或锁定，请查看 netguard preflight。")
     with util.StateLock():
         svc.reload_config()
-        st, guard, issued = snapshots.read_with_grant()
+        st, guard, _ = snapshots.read_with_grant()
         previous = mode(st)
         if os.path.lexists(path("maintenance")):
             raise Refused("正在维护，请等待完成。")
-        if op in ("pause", "off"):
-            if previous == "off":
-                raise Refused("高级防护尚未开启。")
-            if op == "pause" and (previous == "paused" or not alive(svc.clock())):
-                raise Refused("无法计时暂停。请检查独立监测，或只关闭高级防护。")
-            _restore(svc, st, guard, op == "pause")
-            return
-        if op != "on" or previous not in ("off", "paused"):
-            raise Refused("当前无法直接开启。阻断后请先暂停并通过基础防护核验。")
-        _base(svc, st, guard)
-        _integrity(svc, st)
-        if not issued or issued != policy.flow_grant(st, guard, svc.cfg, svc._cfg_stamp, svc.clock()):
-            raise Refused("等待一次完整的基础核验后再开启。")
-        address = target(svc.cfg)
         if previous == "off":
-            util.write_text(path("required"), "1\n", mode=0o600)
-        try:
-            if os.path.lexists(path("maintenance")):
-                raise Refused("正在维护，请等待完成。")
-            # A command interrupted here cannot silently revert to basic mode.
-            cache = st.get("strict", {}).get("deny", [])
-            st["strict"] = _record("blocked", svc.clock(), "正在核验，尚未授权", arming=True, deny=cache)
-            snapshots.commit(st, guard)
-            tun = svc.probes.tun_interface()
-            deny, missing = inventory(claude.DOMAINS, svc.probes.isolation_records(claude.DOMAINS, tun))
-            if not deny or missing:
-                raise Refused("隔离地址未准备好")
-            rec = _record("active", svc.clock(), target=address, deny=sorted(deny))
-            st["strict"]["deny"] = rec["deny"]
-            pin = strict_probe.measure(svc.cfg, address)
-            util.write_json(path("peers"), pin, mode=0o600)
-            rec["pin_hash"] = _digest(pin)
-            _base(svc, st, guard)
-            if (not current(rec, svc.clock()) or os.path.lexists(path("fault"))
-                    or not current(st["strict"], svc.clock())):
-                raise Refused("核验超时")
-            st["dns_block"] = True
-            st["rules_fp"] = svc.apply_rules(st["core_gid"], st)
-            if not current(rec, svc.clock()) or not alive(svc.clock()):
-                raise Refused("授权已失效")
-            preflight = st["strict"]
-            st["strict"] = rec
-            st["rules_fp"] = svc.apply_rules(st["core_gid"], st)
-            # Recheck both observations with the actual narrowed PF policy.
-            # An initial success under the base rules cannot prove these work.
-            post = svc.clock()
-            post_mono = time.monotonic()
-            if strict_probe.measure(svc.cfg, address, pin) != pin:
-                raise Refused("收紧规则后路径改变")
-            rec.update(since=post, mono=post_mono)
-            _grant(svc, st, guard, address, post, preflight)
-            events.add("strict_on", "已启用高级防护，普通与 Claude 出口匹配同一固定目标")
-        except Exception as exc:
-            _close(svc, st, guard, "开启高级防护时未能确认唯一出口或规则")
-            raise Refused("开启核验未通过，已请求阻断。必要时可单独暂停高级防护。") from exc
+            raise Refused("没有需要恢复的旧版整机策略。")
+        if op == "pause" and (previous == "paused" or not alive(svc.clock())):
+            raise Refused("无法确认暂停时限，已保持原策略。")
+        _restore(svc, st, guard, op == "pause")
 
 
-def trip(svc, reason, generation=None, timeout=1.0):
-    with util.StateLock(timeout=timeout):
-        st, guard = snapshots.read()
+def trip(svc, reason, generation=_ANY, timeout=1.0):
+    # A reader can see required immediately before the arming snapshot.
+    # Missing generation is a specific observation, not an unconditional trip.
+    def replaced(st):
         rec = st.get("strict") or {}
-        if generation and isinstance(rec, dict) and rec.get("generation") != generation:
+        return (generation is not _ANY and isinstance(rec, dict)
+                and rec.get("generation") != generation)
+
+    lock = util.StateLock(timeout=timeout)
+    try:
+        lock.__enter__()
+    except util.CommandError:
+        if replaced(snapshots.read()[0]):
             return
-        if mode(st) != "off":
+        raise
+    try:
+        st, guard = snapshots.read()
+        if not replaced(st) and mode(st) != "off":
             _close(svc, st, guard, reason)
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def _transition(rec, now):
@@ -405,7 +381,7 @@ def sample(svc):
         if address != rec["target"]:
             raise Refused("目标改变")
         start = svc.clock()
-        mono = time.monotonic()
+        mono = _lease_clock()
         pin = strict_probe.measure(svc.cfg, address, _pin(rec))
         with util.StateLock(timeout=.5):
             st, guard = snapshots.read()
@@ -424,7 +400,7 @@ def sample(svc):
 
 def inspect_deadline(svc):
     """One independent watchdog pass. Its only PF action is a tighter fence."""
-    st, guard = snapshots.read()
+    st, guard, issued = snapshots.read_with_grant()
     rec = st.get("strict") or {}
     name = mode(st)
     if name == "off":
@@ -442,6 +418,8 @@ def inspect_deadline(svc):
         try:
             svc.reload_config()
             _base(svc, st, guard)
+            if not issued or issued != policy.flow_grant(st, guard, svc.cfg, svc._cfg_stamp, svc.clock()):
+                raise Refused("高级防护缺少当轮授权")
             _integrity(svc, st)
             pin = _pin(rec)
             if (target(svc.cfg) == rec["target"]

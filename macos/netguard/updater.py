@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tarfile
 import time
@@ -30,6 +31,8 @@ STATE = paths.p("update-state.json")
 WORK = paths.p("updates")
 PIN = os.path.join(paths.ROOT, "lib", "upstream", "claudeguard.json")
 LAST_BACKUP = paths.p("last-backup")
+WATCHDOG_PLIST = Path("/Library/LaunchDaemons/com.netguard.strict.plist")
+RECOVERY_COMMAND = Path("/Applications/NetGuard 紧急恢复.command")
 API = "https://api.github.com/"
 DEFAULT_POLICY = {"enabled": True, "repo": "fenghualu-bb/netguard", "branch": "main", "soak_hours": 24,
                   "workflow": "macOS NetGuard",
@@ -465,14 +468,94 @@ def _fresh_backup(since):
     return Path(backup) if fresh else None
 
 
+def _release_files(backup):
+    """Only an explicit, trusted absence record authorizes removing a new job."""
+    saved = backup / WATCHDOG_PLIST.name
+    absent = backup / "strict.absent"
+    scripts = (backup / "uninstall.sh", backup / RECOVERY_COMMAND.name)
+    if not any(os.path.lexists(f) for f in (*scripts, saved, absent, WATCHDOG_PLIST)):
+        return None  # legacy upgrade with no watchdog on either side
+    remove = os.path.lexists(absent)
+    if remove == os.path.lexists(saved):
+        raise UpdateError("备份中的监测服务信息缺失或冲突")
+    contents = []
+    for file in (*scripts, absent if remove else saved):
+        info = file.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or not 0 < info.st_size <= 1024 * 1024):
+            raise UpdateError("维护文件备份权限或类型异常")
+        contents.append(file.read_text(encoding="utf-8"))
+    if remove:
+        if contents[2] != "absent-v1\n" or (backup / "lib/netguard/strict.py").exists():
+            raise UpdateError("无法确认旧版没有独立监测服务")
+        contents[2] = None
+    return contents
+
+
+def _watchdog_loaded():
+    result = run([paths.LAUNCHCTL, "print", "system/com.netguard.strict"], timeout=10)
+    if result.returncode not in (0, 3, 113):
+        raise UpdateError("无法确认独立监测服务状态")
+    return result.returncode == 0
+
+
+def _restore_watchdog(saved, loaded):
+    job = "system/com.netguard.strict"
+    if loaded:
+        if run([paths.LAUNCHCTL, "bootout", job], timeout=15).returncode:
+            raise UpdateError("无法停止当前版本的独立监测服务")
+        for _ in range(50):
+            if not _watchdog_loaded():
+                break
+            time.sleep(.1)
+        else:
+            raise UpdateError("独立监测服务仍在运行")
+    if saved is None:
+        WATCHDOG_PLIST.unlink(missing_ok=True)
+    else:
+        util.write_text(WATCHDOG_PLIST, saved, mode=0o644)
+        if run([paths.LAUNCHCTL, "bootstrap", "system", str(WATCHDOG_PLIST)], timeout=30).returncode or not _watchdog_loaded():
+            raise UpdateError("无法恢复原独立监测服务")
+
+
 def rollback(note, since=0):
-    """Restore the backup this install made; never an older one (that would downgrade)."""
-    if _pinned():
+    """Serialize with install/recovery and enrollment, including a manual rollback."""
+    try:
+        maintenance = Path(paths.STATE).with_name("maintenance.lock")
+        with util.StateLock(maintenance, timeout=0), util.StateLock(strict.path("admin.lock"), timeout=0):
+            return _rollback_locked(note, since)
+    except (OSError, util.CommandError, UpdateError, ValueError) as exc:
+        return False, "未确认回滚，" + (str(exc) if isinstance(exc, UpdateError) else type(exc).__name__)
+
+
+def _rollback_locked(note, since):
+    if _pinned() or os.path.lexists(strict.path("maintenance")):
         return False, STRICT_HOLD
     backup = _fresh_backup(since)
     if not backup:
         ensure_services()
         return False, "未确认回滚，找不到本次有效备份，请核对原版本未受影响"
+    files = _release_files(backup)
+    if files:
+        with util.StateLock(timeout=30):
+            current = util.read_json(paths.STATE)
+            anchor = Path(paths.ANCHOR_FILE)
+            if (_pinned() or not isinstance(current, dict) or current.get("pending") is not None
+                    or (anchor.exists() and "ng_strict_" in anchor.read_text(encoding="utf-8"))):
+                return False, STRICT_HOLD
+            # Old releases consult guard.json separately. An interrupted compatibility
+            # export must not turn an active lock into an unlocked legacy session.
+            if files[2] is None:
+                guard = current.get("guard")
+                legacy = util.read_json(paths.GUARD)
+                if (not isinstance(guard, dict) or not isinstance(legacy, dict)
+                        or any(guard.get(k) is True and legacy.get(k) is not True
+                               for k in ("enabled", "lockdown", "manual_required"))):
+                    return False, "未确认回滚，旧版无法核对现有锁定"
+            rules = run([paths.PFCTL, "-a", paths.ANCHOR, "-sr"], timeout=10)
+            if rules.returncode or "ng_strict_" in rules.stdout:
+                return False, STRICT_HOLD
+            loaded = _watchdog_loaded()
     problem = ""
     try:
         for name in ("lib", "bin"):
@@ -485,6 +568,11 @@ def rollback(note, since=0):
         app = Path(backup, "NetGuard.app")
         if app.is_dir():
             _restore_directory(app, Path("/Applications/NetGuard.app"), bundle=True)
+        if files:
+            uninstall, recover, plist = files
+            util.write_text(paths.p("uninstall.sh"), uninstall, mode=0o755)
+            util.write_text(RECOVERY_COMMAND, recover, mode=0o755)
+            _restore_watchdog(plist, loaded)
     except Exception as exc:
         problem = str(exc) if isinstance(exc, UpdateError) else "恢复文件失败（%s）" % type(exc).__name__
     if not ensure_services() or problem:

@@ -34,13 +34,10 @@ def print_status(status, out=print):
     label = {"initializing": "等待首次核验", "protected": "核验通过", "unverified": "出口待核验",
              "isolated": "隔离已核验", "degraded": "保护未完整核验", "off": "保护未全部开启"}
     out("  防护状态  " + label.get(phase, "未知"))
-    advanced = status.get("strict") or {}
-    if advanced:
-        name = advanced.get("mode")
-        description = {"off": "已关闭", "paused": "已暂停", "blocked": "已请求整机阻断"}.get(name, "待核验")
-        if name == "active" and phase == "protected" and status.get("flow_authorized"):
-            description = "固定出口核验通过"
-        out("  高级防护  %s %s" % (description, advanced.get("reason") or ""))
+    info = status.get("egress_review") or policy.expired_review()
+    out("  固定出口  " + info["headline"])
+    out("  " + info["detail"])
+    out("  " + info["next_step"])
     if guard.get("check_error"):
         out("  " + guard["check_error"])
     obs = status.get("observations") or {}
@@ -91,9 +88,9 @@ def print_status(status, out=print):
     else:
         out("  代理断开时：整机断网（只剩局域网）")
     advanced = status.get("strict")
-    if advanced:
-        out("  高级防护：%s   目标 %s   %s" % (
-            {"off": "关", "active": "固定出口", "paused": "暂停，剩余 %d 秒" % advanced["remaining"],
+    if advanced and advanced.get("mode") != "off":
+        out("  旧整机策略  %s   目标 %s   %s" % (
+            {"off": "关", "active": "运行中，末端未验证", "paused": "暂停，剩余 %d 秒" % advanced.get("remaining", 0),
              "blocked": "已请求整机阻断"}.get(advanced["mode"], "未确认"),
             advanced.get("target") or "未登记", advanced.get("reason", "")))
     cl = status.get("claude") or {}
@@ -148,7 +145,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="netguard", description="NetGuard for macOS %s" % VERSION)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("status", help="显示状态").add_argument("--json", action="store_true")
-    sub.add_parser("strict", help="固定出口高级防护，暂停 15 分钟或只关闭高级层").add_argument(
+    sub.add_parser("preflight", help="只读检查固定出口证据，不发起联网或变更防护").add_argument("--json", action="store_true")
+    sub.add_parser("strict", help="兼容旧整机策略恢复。新启用已停用，先查看 preflight").add_argument(
         "op", choices=("on", "off", "pause", "enroll"))
     sub.add_parser("strict-watch", help="独立监测固定出口的核验时效")
     launch = sub.add_parser("launch", help="以当前用户核验后启动 Claude 桌面版或受限的原生 Claude Code")
@@ -207,6 +205,17 @@ def main(argv=None):
             for r in e.get("reasons") or []:
                 print("      - %s（%s）" % (r.get("text"), r.get("level")))
         return 0
+    if command == "preflight":
+        saved = policy.status_view(util.read_json(paths.STATUS, None), time.time()) or {}
+        info = saved.get("egress_review") or policy.expired_review()
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            print(info["headline"])
+            print(info["detail"])
+            print(info["next_step"])
+            print("尚未具备末端强制能力，未切换策略。")
+        return 1  # An observation is not authorization to deploy.
     if command == "status":
         status = policy.status_view(util.read_json(paths.STATUS, None), time.time())
         if args.json:
@@ -278,8 +287,8 @@ def _dispatch(args):
                 except Exception:
                     pass
                 raise
-            print({"on": "已启用固定出口高级防护", "pause": "已暂停高级防护 15 分钟，到期阻断",
-                   "off": "已关闭高级防护，保留基础保护和原防护锁"}[args.op])
+            print({"pause": "已暂停旧整机策略 15 分钟，到期阻断",
+                   "off": "已退出旧整机策略，保留原断网保护和防护锁"}[args.op])
     elif command == "enable":
         svc.enable()
     elif command == "disable":

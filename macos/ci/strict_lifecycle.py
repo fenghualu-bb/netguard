@@ -23,6 +23,7 @@ def main():
     from netguard import config, pfrules, service, state, strict, strict_probe
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tests"))
     import fakes
+    from legacy_activation import activate_fixture
 
     case = unittest.TestCase()
     pf = pfrules.PF()
@@ -61,15 +62,20 @@ def main():
             strict.enroll(svc, hashlib.sha256(target.encode("ascii")).hexdigest())
             with patch.object(strict_probe, "measure", return_value=pin), \
                     patch.object(strict_probe, "local", return_value=pin), \
-                    patch.object(strict, "alive", return_value=True), patch.object(strict, "time") as tm:
-                tm.monotonic.side_effect = clock
-                strict.change(svc, "on")
+                    patch.object(strict, "alive", return_value=True), patch.object(strict, "_lease_clock", side_effect=clock):
+                before = state.read_with_grant(), pf.anchor_rules()
+                with case.assertRaises(strict.Refused):
+                    strict.change(svc, "on")
+                assert not strict.required() and before == (state.read_with_grant(), pf.anchor_rules())
+                assert svc.write_status()["egress_review"]["can_activate"] is False
+                print("PASS fixed exit: unsupported gateway refusal leaves actual rules and snapshot unchanged")
+                activate_fixture(svc)
                 assert "ng_strict_peer" in pf.anchor_rules()
                 clock.advance(3)
                 svc.tick()
                 strict.inspect_deadline(svc)
                 assert state.read_with_grant()[2]["ttl"] == strict.TTL
-                print("PASS strict service: real PF activation and lease renewal with synthetic exit")
+                print("PASS legacy fixture: real PF activation and lease renewal with synthetic exit")
                 strict.change(svc, "pause")
                 assert "ng_strict_" not in pf.anchor_rules() and "ng_block_all" in pf.anchor_rules()
                 assert state.read_with_grant()[2] is None

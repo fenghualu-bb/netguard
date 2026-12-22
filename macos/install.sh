@@ -136,7 +136,18 @@ if [ -d "$ROOT/lib" ]; then
     [ ! -e "$ROOT/backup-$STAMP" ] || die "同名备份已存在，保留当前安装"
     install -d -o root -g wheel -m 755 "$ROOT/backup-$STAMP"
     cp -pR "$ROOT/lib" "$ROOT/bin" "$ROOT/backup-$STAMP/" || die "旧版程序备份不完整，停止更新"
-    if [ -f "$STRICT_PLIST" ]; then cp -p "$STRICT_PLIST" "$ROOT/backup-$STAMP/"; fi
+    # Record absence explicitly. A missing file in a damaged backup must never
+    # be treated as permission to remove a watchdog during rollback.
+    for item in "$STRICT_PLIST" "$ROOT/uninstall.sh" "$RECOVER_CMD"; do
+        [ ! -L "$item" ] || die "维护文件是符号链接，停止更新"
+        if [ -f "$item" ]; then
+            cp -pP "$item" "$ROOT/backup-$STAMP/"
+        elif [ "$item" = "$STRICT_PLIST" ] && [ ! -e "$item" ]; then
+            printf 'absent-v1\n' > "$ROOT/backup-$STAMP/strict.absent"
+        else
+            die "无法备份现有维护文件，停止更新"
+        fi
+    done
     for f in config.json state.json guard.json source.json python-path; do
         if [ -f "$ROOT/$f" ]; then cp -p "$ROOT/$f" "$ROOT/backup-$STAMP/$f"; fi
     done

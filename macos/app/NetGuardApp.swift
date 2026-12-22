@@ -438,7 +438,55 @@ struct NGQuick: Decodable {
     }
 }
 
-/// Independent of the Claude isolation lock. The backend owns the target and the timer.
+/// This read-only report can never authorize an operation, including on newer daemons.
+struct EgressReview: Decodable {
+    enum Code: String, Decodable {
+        case observed, mismatch, unavailable, noTarget = "no_target", isolated, unconfirmed
+    }
+
+    let code: Code
+    let headline: String
+    let detail: String
+    let nextStep: String
+    let validUntil: Double?
+
+    var tone: Tone { code == .mismatch ? .bad : .warn }
+
+    private enum CodingKeys: String, CodingKey {
+        case code, headline, detail, nextStep = "next_step", validUntil = "valid_until", canActivate = "can_activate"
+    }
+
+    // A damaged or unfamiliar report must not hide existing isolation or local recovery controls.
+    init(from decoder: Decoder) throws {
+        guard let fields = try? decoder.container(keyedBy: CodingKeys.self),
+              (try? fields.decode(Bool.self, forKey: .canActivate)) == false,
+              let code = try? fields.decode(Code.self, forKey: .code),
+              let headline = try? fields.decode(String.self, forKey: .headline), !headline.isEmpty,
+              let detail = try? fields.decode(String.self, forKey: .detail), !detail.isEmpty,
+              let next = try? fields.decode(String.self, forKey: .nextStep), !next.isEmpty else {
+            self = .missing
+            return
+        }
+        self.code = code
+        self.headline = code == .observed ? "出口抽查匹配，末端未验证" : headline
+        self.detail = detail
+        self.nextStep = next
+        self.validUntil = try? fields.decode(Double.self, forKey: .validUntil)
+    }
+
+    private init(_ headline: String, _ detail: String) {
+        code = .unavailable
+        self.headline = headline
+        self.detail = detail
+        nextStep = "请等待后台返回新的预检结果。"
+        validUntil = nil
+    }
+
+    static let missing = EgressReview("单一出口未验证", "后台未提供可用的单一出口预检结果。")
+    static let expired = EgressReview("出口抽查待更新", "当前没有有效的出口抽查结果，无法确认整机公网出口。")
+}
+
+/// Legacy policy only. The backend owns the target and the timer.
 struct NGStrict: Decodable {
     var mode: String?
     var reason: String?
@@ -456,7 +504,7 @@ enum StrictState: Equatable {
         switch self {
         case .unavailable: return "后台未提供"
         case .off: return "未开启"
-        case .active: return "已核验"
+        case .active: return "旧规则运行中"
         case .blocked: return "已请求阻断"
         case .paused(let remaining): return String(format: "暂停中 · %02d:%02d", remaining / 60, remaining % 60)
         case .unknown: return "状态待核实"
@@ -465,47 +513,59 @@ enum StrictState: Equatable {
 
     var tone: Tone {
         switch self {
-        case .active: return .ok
         case .blocked: return .bad
-        case .unknown, .paused: return .warn
+        case .active, .unknown, .paused: return .warn
         case .off, .unavailable: return .neutral
         }
     }
 
     var message: String {
         switch self {
-        case .unavailable: return "当前后台未提供高级防护状态。"
-        case .off: return "仅允许指定 IP。普通或 Claude 出口无法确认时，将锁定 Claude 并请求阻断整机公网。"
-        case .active: return "最近一次核验中，普通和 Claude 出口均匹配指定 IP。任一核验失败时将锁定 Claude 并请求阻断整机公网。"
-        case .blocked: return "先暂停或关闭高级防护。确认代理和指定出口后，点「核验并解锁」解除 Claude 锁定，再点「核验并开启」。"
-        case .paused: return "暂时沿用基础防护，出口可能改变。请在倒计时结束前重新开启，否则到期将请求阻断公网。"
-        case .unknown: return "高级防护状态异常或核验已过期，无法确认公网是否已阻断。"
+        case .unavailable, .off: return ""
+        case .active: return "旧版出口限制仍在运行。暂停或关闭后，此界面无法重新开启。"
+        case .blocked: return "已请求阻断公网。仅在需要恢复网络时暂停或关闭旧版限制。出口可能改变，Claude 锁定仍须核验并解锁。"
+        case .paused: return "旧版限制暂停期间出口可能改变。到期将请求阻断公网并锁定 Claude。此界面无法重新开启旧版限制。"
+        case .unknown: return "旧版限制状态异常或核验已过期，无法确认公网是否已阻断。"
         }
     }
 }
 
 enum StrictAction: String {
-    case on, pause, off
+    case pause, off
 
     var label: String {
         switch self {
-        case .on: return "核验并开启"
-        case .pause: return "暂停 15 分钟"
-        case .off: return "关闭高级防护"
+        case .pause: return "暂停旧版限制 15 分钟"
+        case .off: return "关闭旧版限制"
         }
     }
 
     var warning: String {
+        let precaution = "请先保存工作并退出浏览器、Claude 和其他联网应用。"
         switch self {
-        case .on: return "请先保存工作并退出浏览器和 Claude。核验失败可能立即断网，并锁定和退出 Claude。离线时仍可在此暂停或关闭高级防护。"
-        case .pause: return "暂停期间可能使用其他代理出口。请在 15 分钟内核验并开启，超时将请求阻断公网并锁定 Claude。基础断网保护和现有 Claude 锁定保留。"
-        case .off: return "关闭后可能使用其他代理出口，直至手动重新开启。基础断网保护和现有 Claude 锁定保留。"
+        case .pause: return precaution + "暂停后可能使用其他代理出口。15 分钟后将请求阻断公网并锁定 Claude。断网保护和现有 Claude 锁定保留。此界面无法重新开启旧版限制。"
+        case .off: return precaution + "关闭后可能长期使用其他代理出口。断网保护和现有 Claude 锁定保留。此界面无法重新开启旧版限制。"
         }
     }
 }
 
 struct NGStatus: Decodable {
     var strict: NGStrict?
+    private var egressReview: EgressReview?
+
+    func review(at now: Double) -> EgressReview {
+        guard let review = egressReview else { return .missing }
+        guard let stamp = updatedAt, stamp > 0, stamp <= now, now - stamp < 30 else { return .expired }
+        if let deadline = review.validUntil, deadline > 0, now >= deadline { return .expired }
+        guard review.code == .observed else { return review }
+        guard let deadline = review.validUntil, deadline.isFinite, deadline > now,
+              ready(at: now), freshObservation(at: now), direct == false,
+              let o = observations, o.egress_checked == true,
+              let ordinary = o.egress, !ordinary.isEmpty, ordinary == o.claude_egress,
+              whitelist?.contains(ordinary) == true
+        else { return .expired }
+        return review
+    }
 
     var strictConfigured: Bool { strict != nil && strict?.mode != "off" }
 
@@ -532,15 +592,10 @@ struct NGStatus: Decodable {
 
     /// Keep local pause/off available even if network checks or the heartbeat fail.
     var strictActions: [StrictAction] {
-        guard let policy = strict else { return [] }
-        let now = Date().timeIntervalSince1970
-        let enable: [StrictAction] = policy.available == true && policy.target?.isEmpty == false &&
-            direct == false && observations?.flclash?.mode == "global" &&
-            strictState(at: now) != .unknown && baseReady(at: now) ? [.on] : []
-        switch policy.mode {
-        case "off": return enable
-        case "paused": return enable + [.off]
-        default: return [.pause, .off]
+        switch strict?.mode {
+        case "paused": return [.off]
+        case "active", "blocked": return [.pause, .off]
+        default: return []
         }
     }
 
@@ -710,6 +765,7 @@ struct NGStatus: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case status_version, flow_authorized, strict
+        case egressReview = "egress_review"
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
         case timeoutRecovery = "timeout_recovery"
@@ -771,8 +827,8 @@ func modeName(_ m: String?) -> String {
 }
 
 let eventNames: [String: String] = [
-    "strict_block": "请求整机阻断", "strict_on": "开启高级防护",
-    "strict_off": "关闭高级防护", "strict_pause": "暂停高级防护",
+    "strict_block": "请求整机阻断", "strict_on": "开启旧版出口限制",
+    "strict_off": "关闭旧版出口限制", "strict_pause": "暂停旧版出口限制",
     "trigger": "触发保护", "suspect": "发现异常", "recovered": "已恢复", "release": "解除锁定",
     "release_refused": "解除被拒", "grace": "宽限暂缓", "config": "设置", "isolate": "隔离 Claude",
     "unisolate": "解除隔离", "rules_restored": "规则恢复", "rollback": "自动回滚", "recover": "紧急恢复",
@@ -866,17 +922,23 @@ final class Model: ObservableObject {
     private var timer: Timer?
     private var eventsModified: Date?
     /// Last cleanup already shown, so a restart of the menu app never replays an old alert.
-    private var lastCleanupSeen = UserDefaults.standard.double(forKey: "lastCleanupSeen")
+    private var lastCleanupSeen = 0.0
 
     init(monitor: Bool = true) {
         guard monitor else { return }
+        lastCleanupSeen = UserDefaults.standard.double(forKey: "lastCleanupSeen")
         reload()
-        // Refresh strict expiry and pause countdown every second. Retain the
-        // original three-second cadence when advanced protection is off.
+        // Refresh the legacy countdown once a second. Local expiry also applies
+        // between daemon polls while the menu is tracking.
         var ticks = 0
         let poll = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             ticks = (ticks + 1) % 3
-            if ticks == 0 || self?.strictConfigured == true { self?.reload() }
+            if ticks == 0 || self?.strictConfigured == true {
+                self?.reload()
+            } else {
+                self?.objectWillChange.send()
+                self?.didReload()
+            }
         }
         RunLoop.main.add(poll, forMode: .common)
         timer = poll
@@ -969,6 +1031,14 @@ final class Model: ObservableObject {
 
     var strictState: StrictState { status?.strictState(at: Date().timeIntervalSince1970) ?? .unavailable }
     var strictConfigured: Bool { status?.strictConfigured == true }
+    var egressReview: EgressReview { status?.review(at: Date().timeIntervalSince1970) ?? .missing }
+
+    // The daemon's Claude authorization remains independent of whole-device evidence.
+    // A successful local check alone never earns a green shield.
+    var indicator: Overall {
+        guard overall == .ok else { return overall }
+        return egressReview.code == .mismatch ? .bad : .warn
+    }
 
     var badge: String {
         guard overall != .stale else { return overall.word }
@@ -982,8 +1052,9 @@ final class Model: ObservableObject {
             return cause == .timeout || cause == .missing ? "预防性锁定" : "已锁定"
         }
         if overall == .bad { return "需要检查" }
-        if case .paused = strictState { return "高级防护暂停" }
-        if partialCoverage != nil { return "新连接已授权" }
+        if case .paused = strictState { return "旧版限制暂停" }
+        if partialCoverage != nil { return "Claude 已授权" }
+        if overall == .ok { return egressReview.code == .mismatch ? "出口不符" : "出口待验证" }
         return overall.word
     }
 
@@ -993,7 +1064,7 @@ final class Model: ObservableObject {
             status?.guardInfo?.check_error == nil && (lockCause == .timeout || lockCause == .missing) {
             return adaptive(0xA85A07, 0xFFAB51)
         }
-        return overall == .ok ? adaptive(0x097954, 0x43CF9B) : overall.swiftColor
+        return indicator.swiftColor
     }
 
     /// The control probe may return an allowed IP even while Claude remains isolated.
@@ -1097,15 +1168,15 @@ final class Model: ObservableObject {
         let guardStatus = claudeGuardStatus(s)
         if guardStatus.tone != .ok && guardStatus.tone != .neutral { return "ClaudeGuard · " + guardStatus.text }
         if overall != .ok { return "缺少完整的保护核验结果" }
-        return "当前检查通过（未做断线测试）"
+        return egressReview.headline
     }
 
     var summaryTitle: String {
-        if strictState == .unknown { return "高级防护待核实" }
+        if strictState == .unknown { return "旧版出口限制待核实" }
         if overall == .stale { return "验证结果已过期或不可用" }
         if status?.directCheck?.anomaly == true { return "Claude 主站地址异常" }
         if status?.phase == "degraded" { return "保护未完整核验" }
-        if strictState == .blocked { return "高级防护已请求阻断整机公网" }
+        if strictState == .blocked { return "已请求阻断整机公网" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
         if reviewingDNS { return (reviewDetail ?? "出口未确认") + " · 暂停启动" }
@@ -1118,7 +1189,7 @@ final class Model: ObservableObject {
         }
         if let step = timeoutProgress { return "出口超时 · 自动复核 \(step)/2" }
         if let cause = lockCause { return cause.title }
-        if case .paused = strictState { return "高级防护" + strictState.label }
+        if case .paused = strictState { return "旧版限制" + strictState.label }
         if overall == .warn {
             if status?.realip == true { return "真实 IP 模式" }
             if status?.claudeBlock == true { return "Claude 已隔离" }
@@ -1128,9 +1199,13 @@ final class Model: ObservableObject {
             if let coverage = partialCoverage { return "主站域名已核验 \(coverage) · 其余待复查" }
             if status?.directPending == true { return status?.directSummary.text ?? "主站地址待核验" }
         }
-        if overall == .ok && strictState == .active { return "高级防护 · 双出口匹配" }
         switch overall {
-        case .ok: return status?.desktopContinuity == true ? "Claude 出口已确认 · 桌面会话优先" : "Claude 出口已确认"
+        case .ok:
+            let review = egressReview
+            if status?.desktopContinuity == true && review.code == .unavailable {
+                return review.headline + " · 桌面会话优先"
+            }
+            return review.headline
         case .warn: return "保护需要关注"
         case .bad: return "断网保护规则不完整"
         case .off: return "断网保护未开启"
@@ -1260,7 +1335,7 @@ final class Model: ObservableObject {
     func changeStrict(_ action: StrictAction) {
         guard !busy, status?.strictActions.contains(action) == true else { return }
         let alert = NSAlert()
-        alert.messageText = (action == .on ? "核验并开启高级防护" : action.label) + "？"
+        alert.messageText = action.label + "？"
         alert.informativeText = action.warning
         alert.alertStyle = .warning
         alert.addButton(withTitle: "取消").keyEquivalent = "\r"
@@ -1742,7 +1817,7 @@ extension Overall {
     /// Short protection verdict used across the workbench, menu and mini monitor.
     var word: String {
         switch self {
-        case .ok: return "受保护"
+        case .ok: return "本机检查通过"
         case .warn: return "需要关注"
         case .bad: return "已拦截"
         case .off: return "未开启"
@@ -1910,7 +1985,7 @@ struct ProtectionCard: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 9) {
-                    Image(systemName: model.lockCause != nil ? "lock.shield.fill" : model.overall.symbol)
+                    Image(systemName: model.lockCause != nil ? "lock.shield.fill" : model.indicator.symbol)
                         .font(.system(size: 26, weight: .semibold)).foregroundStyle(color)
                     Text(model.badge).font(.system(size: 32, weight: .bold)).kerning(-0.6).foregroundStyle(color)
                         .lineLimit(1).minimumScaleFactor(0.6)
@@ -2031,7 +2106,7 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     }
     let exitDetail = retrying ? "持续复测中" : (reviewing ? "复核中" : (shownExit ?? shownWhy ?? "未取得"))
     return [
-        ChainNode(symbol: "laptopcomputer", title: "本机", detail: "所有流量", tone: .ok),
+        ChainNode(symbol: "laptopcomputer", title: "本机", detail: "本机检查", tone: .ok),
         ChainNode(symbol: "point.3.connected.trianglepath.dotted", title: proxyName,
                   detail: proxyOff ? "代理已断开" : (proxyOK ? "TUN \(o?.tun ?? "") · \(modeName(o?.flclash?.mode))" : "链路未就绪"),
                   tone: proxyOff ? .warn : (proxyOK ? .ok : .bad)),
@@ -2285,7 +2360,7 @@ struct ProcessesView: View {
                 }
                 Spacer(minLength: 0)
                 Button { model.page = .overview } label: {
-                    Label(model.badge, systemImage: model.overall.symbol)
+                    Label(model.badge, systemImage: model.indicator.symbol)
                         .foregroundStyle(model.displayColor).font(.callout.weight(.semibold))
                 }.buttonStyle(.plain).help("查看网络保护")
             }
@@ -2452,42 +2527,50 @@ struct LockPanel: View {
     }
 }
 
-struct StrictCard: View {
+struct EgressReviewCard: View {
     @ObservedObject var model: Model
 
     var body: some View {
+        let review = model.egressReview
         let state = model.strictState
         let policy = model.status?.strict
         let actions = model.status?.strictActions ?? []
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                SectionHeading(title: "高级防护", icon: "lock.shield")
+                SectionHeading(title: "单一出口预检", icon: "globe")
                 Spacer(minLength: 0)
-                Chip(text: state.label, tone: state.tone).monospacedDigit()
+                Text("仅供查看").font(.caption).foregroundStyle(quietText)
             }
+            Label(review.headline, systemImage: review.tone.symbol)
+                .font(.callout.weight(.semibold)).foregroundStyle(review.tone.color)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(review.detail).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Text(review.nextStep).font(.callout).foregroundStyle(quietText)
+                .fixedSize(horizontal: false, vertical: true)
             if let target = policy?.target, !target.isEmpty {
                 HStack(spacing: 8) {
                     Text("指定出口").foregroundStyle(quietText)
                     Text(target).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                    if state == .active {
+                    if review.code == .observed {
                         Spacer(minLength: 0)
-                        Text("核验于 " + fmtTime(policy?.verified_at).suffix(8)).foregroundStyle(quietText)
+                        Text("抽查于 " + fmtTime(model.status?.observations?.checked_at).suffix(8)).foregroundStyle(quietText)
                     }
                 }.font(.system(.caption, design: .monospaced))
             }
-            if let reason = policy?.reason, !reason.isEmpty, policy?.mode != "active", policy?.mode != "paused" {
-                Text(reason).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-            }
-            Text(state.message).font(.callout).foregroundStyle(quietText)
-                .fixedSize(horizontal: false, vertical: true)
-            if (policy?.mode == "off" || policy?.mode == "paused") && !actions.contains(.on) {
-                Text(model.status?.guardInfo?.lockdown == true
-                     ? "Claude 仍锁定。确认代理和指定出口后，请先点「核验并解锁」。"
-                     : "请先确认指定出口已配置，并等待基础防护核验通过。")
-                    .font(.caption).foregroundStyle(quietText).fixedSize(horizontal: false, vertical: true)
+            if model.strictConfigured {
+                Divider()
+                HStack {
+                    Text("旧版出口限制").font(.callout.weight(.semibold))
+                    Spacer()
+                    Chip(text: state.label, tone: state.tone).monospacedDigit()
+                }
+                if state == .blocked, let reason = policy?.reason, !reason.isEmpty {
+                    Text(reason).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                Text(state.message).font(.callout).foregroundStyle(quietText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if !actions.isEmpty {
-                Divider()
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 9) { controls(actions) }.fixedSize()
                     VStack(alignment: .leading, spacing: 8) { controls(actions) }
@@ -2495,7 +2578,7 @@ struct StrictCard: View {
             }
         }
         .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-        .card(tint: state.tone == .neutral ? nil : state.tone.color)
+        .card(tint: state == .blocked ? state.tone.color : review.tone.color)
     }
 
     private func controls(_ actions: [StrictAction]) -> some View {
@@ -2542,7 +2625,7 @@ struct OverviewView: View {
                         ProtectionCard(model: model)
                     }
                 }
-                if s?.strict != nil { StrictCard(model: model) }
+                EgressReviewCard(model: model)
                 if model.overall == .stale {
                     VStack(alignment: .leading, spacing: 9) {
                         Label("等待后台更新", systemImage: "clock.arrow.circlepath").font(.headline)
@@ -2970,7 +3053,7 @@ struct WhitelistView: View {
                         Label("出口已匹配白名单，主站域名已核验 \(coverage)，无需重复添加。", systemImage: "clock")
                             .font(.callout).foregroundStyle(.orange)
                     }
-                    Text(model.strictConfigured ? "高级防护使用单独指定的出口。此处的基础白名单不能更换高级防护的目标。" : "填入已确认属于代理节点的出口 IP 或 CIDR 网段。")
+                    Text(model.strictConfigured ? "旧版出口限制仍有效或待核实，暂不能修改白名单。" : "仅填入已确认的代理出口 IP 或 CIDR 网段。白名单不会更改单一出口的预检目标。")
                         .font(.callout).foregroundStyle(.secondary)
                     HStack(spacing: 8) {
                         TextField("节点出口 IP 或网段", text: $newIP)
@@ -3073,7 +3156,7 @@ struct MaintenanceView: View {
         let check = s?.directSummary
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                StrictCard(model: model)
+                if model.strictConfigured { EgressReviewCard(model: model) }
                 SettingsGroup(title: "外观") {
                     SettingRow(title: "界面外观", detail: "仅应用于 NetGuard") {
                         Picker("", selection: $appearance) {
@@ -3397,7 +3480,7 @@ struct WorkbenchView: View {
             }
             Text(model.badge).font(.caption.weight(.semibold)).foregroundStyle(color)
             Spacer(minLength: 0)
-            Image(systemName: model.overall.symbol).font(.caption).foregroundStyle(color)
+            Image(systemName: model.indicator.symbol).font(.caption).foregroundStyle(color)
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(panelFill))
@@ -3446,12 +3529,12 @@ struct WorkbenchView: View {
             Button("完整自检…") { model.verify() }
                 .buttonStyle(PillButtonStyle())
                 .disabled(model.busy || model.strictConfigured)
-                .help(model.strictConfigured ? "高级防护期间不执行物理网卡探测" : "运行完整自检")
+                .help(model.strictConfigured ? "旧版出口限制期间不执行物理网卡探测" : "运行完整自检")
             if model.status?.guardInfo?.lockdown == true {
                 Button("核验并解锁") { model.releaseWithoutPassword() }
                     .buttonStyle(InkButtonStyle())
                     .disabled(model.busy || model.strictState == .blocked || model.strictState == .unknown)
-                    .help(model.strictState == .blocked ? "已请求阻断整机公网。请先查看高级防护。" : "重新检查出口、代理和保护规则后解除锁定")
+                    .help(model.strictState == .blocked ? "已请求阻断整机公网。请先在监控台查看旧版出口限制。" : "重新检查出口、代理和保护规则后解除锁定")
             } else if model.overall == .off {
                 Button("开启保护…") { model.changeKillswitch(true) }
                     .buttonStyle(InkButtonStyle())
@@ -3483,7 +3566,7 @@ struct MenuHeader: View {
             HStack(spacing: 10) {
                 Kicker("Claude 进程")
                 Spacer()
-                Label(model.badge, systemImage: model.overall.symbol)
+                Label(model.badge, systemImage: model.indicator.symbol)
                     .font(.caption.weight(.semibold)).foregroundStyle(model.displayColor)
             }
             HStack(alignment: .lastTextBaseline, spacing: 12) {
@@ -3524,7 +3607,7 @@ struct MenuHeader: View {
             }.frame(height: 52, alignment: .top)
             if model.strictConfigured {
                 HStack {
-                    Text("高级防护").font(.caption).foregroundStyle(quietText)
+                    Text("旧版出口限制").font(.caption).foregroundStyle(quietText)
                     Spacer()
                     Chip(text: model.strictState.label, tone: model.strictState.tone).monospacedDigit()
                 }.frame(height: 28)
@@ -3544,7 +3627,7 @@ struct MenuHeader: View {
     @ViewBuilder private var detail: some View {
         let o = model.status?.displayedExits
         if model.strictState == .blocked || model.strictState == .unknown {
-            Text(model.strictState == .blocked ? "先暂停或关闭高级防护，确认代理后核验解锁 Claude，再重新开启。" : model.strictState.message)
+            Text(model.strictState == .blocked ? "请查看监控台的旧版出口限制。恢复网络可能改变出口，现有 Claude 锁定保留。" : model.strictState.message)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         } else if model.overall == .stale || model.lockCause != nil || model.reviewingTimeout || model.checkingContinuity {
             Text(model.overall == .stale ? model.headline : model.resolution)
@@ -3564,7 +3647,7 @@ struct MenuHeader: View {
     private var chainSummary: String {
         let all = nodes
         let bad = all.filter { $0.tone != .ok }.map { $0.title }
-        let head = "防护链路 \(all.count - bad.count)/\(all.count) 正常"
+        let head = "本机检查 \(all.count - bad.count)/\(all.count) 正常"
         return bad.isEmpty ? head : head + " · " + bad.joined(separator: "、") + " 需关注"
     }
 
@@ -3650,7 +3733,7 @@ struct MiniMonitor: View {
             .accessibilityValue(sample.count == nil ? sample.desktopLabel : "\(sample.countText) 个进程，\(sample.desktopLabel)")
             Rectangle().fill(hairline).frame(height: 1)
             HStack(spacing: 6) {
-                Label(model.badge, systemImage: model.overall.symbol)
+                Label(model.badge, systemImage: model.indicator.symbol)
                     .font(.caption.weight(.semibold)).foregroundStyle(model.displayColor)
                 Spacer()
                 Text(sample.isStale ? "上次采样" : "采样")
@@ -3742,7 +3825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateIcon() {
         guard let button = item.button else { return }
-        let o = model.overall
+        let o = model.indicator
         let symbol = model.lockCause == nil ? o.symbol : "lock.shield.fill"
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "NetGuard")
         image?.isTemplate = true
@@ -3797,7 +3880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addMenuItem("出口白名单", symbol: "list.bullet", action: #selector(openWhitelist), key: "4", to: operations)
         operations.addItem(.separator())
         if model.strictConfigured {
-            operations.addItem(withTitle: "高级防护期间保留基础断网保护", action: nil, keyEquivalent: "")
+            operations.addItem(withTitle: "旧版出口限制期间保留断网保护", action: nil, keyEquivalent: "")
         } else if s?.wantedKillswitch == true {
             addMenuItem("关闭断网保护…", symbol: "shield.slash", action: #selector(disableKillswitch), to: operations)
         } else {
@@ -3812,26 +3895,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func addStrictMenu(to menu: NSMenu) {
+        guard model.strictConfigured else { return }
         let submenu = NSMenu()
-        addMenuItem("查看高级防护", symbol: "gearshape", action: #selector(openSettings), to: submenu)
+        addMenuItem("查看出口限制", symbol: "square.grid.2x2", action: #selector(openOverview), to: submenu)
         for action in model.status?.strictActions ?? [] {
             let selector: Selector
             let symbol: String
             switch action {
-            case .on: selector = #selector(strictOn); symbol = "lock.shield"
             case .pause: selector = #selector(strictPause); symbol = "pause.circle"
             case .off: selector = #selector(strictOff); symbol = "power"
             }
             addMenuItem(action.label + "…", symbol: symbol, action: selector, to: submenu)
         }
         // Status lives in the observed menu header, not a snapshot frozen while the menu is open.
-        let item = NSMenuItem(title: "高级防护", action: nil, keyEquivalent: "")
+        let item = NSMenuItem(title: "旧版出口限制", action: nil, keyEquivalent: "")
         item.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: nil)
         item.submenu = submenu
         menu.addItem(item)
     }
 
-    @objc func strictOn() { model.changeStrict(.on) }
     @objc func strictPause() { model.changeStrict(.pause) }
     @objc func strictOff() { model.changeStrict(.off) }
 

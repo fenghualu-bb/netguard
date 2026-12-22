@@ -29,7 +29,35 @@ def fresh(at, now):
     return type(at) in (int, float) and 0 < at <= 2**53 and math.isfinite(at) and 0 <= now - at < EXIT_TTL
 
 
+def expired_review():
+    return dict(code="unavailable", headline="暂无有效出口证据",
+                detail="请等待后台重新核验，不能沿用历史结果。",
+                next_step="如已处于隔离状态，请保持锁定并检查本地服务。",
+                matched=False, can_activate=False, valid_until=0)
+
+
 def status_view(status, now):
+    view = _status_view(status, now)
+    if view is None or "egress_review" not in view:
+        return view
+    info = view["egress_review"]
+    until = info.get("valid_until") if isinstance(info, dict) else None
+    if (type(until) not in (int, float) or not now < until <= now + EXIT_TTL
+            or not fresh(view.get("updated_at"), now) or info.get("can_activate") is not False
+            or view.get("phase") != status.get("phase")):
+        return dict(view, egress_review=expired_review())
+    if info.get("code") == "observed" or info.get("matched"):
+        obs = view.get("observations")
+        if (view.get("phase") != "protected" or view.get("flow_authorized") is not True
+                or not isinstance(obs, dict) or not obs.get("egress")
+                or obs.get("egress") != obs.get("claude_egress") or obs.get("egress_checked") is not True
+                or not fresh(obs.get("checked_at"), now)
+                or now - obs["checked_at"] >= (STRICT_TTL if (view.get("strict") or {}).get("mode") == "active" else EXIT_TTL)):
+            return dict(view, egress_review=expired_review())
+    return view
+
+
+def _status_view(status, now):
     """Re-evaluate a saved result at read time, including for CLI JSON clients."""
     if not isinstance(status, dict):
         return None

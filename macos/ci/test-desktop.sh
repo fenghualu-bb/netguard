@@ -3,7 +3,9 @@
 set -euo pipefail
 if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] ||
    [ "${RUNNER_OS:-}" != macOS ] || [ -z "${GITHUB_RUN_ID:-}" ] ||
-   [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] || [ "$EUID" -eq 0 ] ||
+   [ "${GITHUB_EVENT_NAME:-}" != push ] || [ "$EUID" -eq 0 ] ||
+   { [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] &&
+     [ "${GITHUB_REF:-}" != refs/heads/codex/single-egress-independent-20261222 ]; } ||
    [ "$(id -un)" != runner ] || [ "$(uname -m)" != x86_64 ] ||
    [ -e /Library/NetGuard ] || [ -e /Applications/NetGuard.app ] ||
    [ -e /Applications/Claude.app ] || [ -e /Applications/FlClash.app ] ||

@@ -49,6 +49,7 @@ class Base(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.root = root
+        mock.patch.object(updater, "WATCHDOG_PLIST", Path(root) / "watchdog.plist").start()
         Path(updater.paths.SOURCE).write_text(json.dumps({"commit": SHA_OLD}))
         Path(updater.POLICY).write_text(json.dumps(POLICY))
         mock.patch.object(updater, "tell", lambda *a: None).start()

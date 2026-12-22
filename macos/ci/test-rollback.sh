@@ -3,7 +3,9 @@
 set -Eeuo pipefail
 if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] ||
    [ "${RUNNER_OS:-}" != macOS ] || [ -z "${GITHUB_RUN_ID:-}" ] ||
-   [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] || [ "$EUID" -eq 0 ] ||
+   [ "${GITHUB_EVENT_NAME:-}" != push ] || [ "$EUID" -eq 0 ] ||
+   { [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] &&
+     [ "${GITHUB_REF:-}" != refs/heads/codex/single-egress-independent-20261222 ]; } ||
    [ "$(id -un)" != runner ] || [ -e /Library/NetGuard ] || [ -e /Applications/NetGuard.app ]; then
     echo 'Requires an empty hosted Mac.' >&2
     exit 2
@@ -80,7 +82,8 @@ pid() {
 }
 previous_pid=$(pid)
 test -n "$previous_pid"
-mkdir -p "$tmp/broken/app"
+mkdir -p "$tmp/broken/app" "$tmp/broken/launchd"
+cp macos/launchd/com.netguard.strict.plist "$tmp/broken/launchd/"
 cp macos/install.sh "$tmp/broken/"
 echo '#error("deliberate guest-only compile failure")' > "$tmp/broken/app/NetGuardApp.swift"
 if sudo bash "$tmp/broken/install.sh" --ci > "$tmp/compile" 2>&1; then
@@ -108,7 +111,15 @@ backup=$(sudo /bin/cat "$root/last-backup")
 case "$backup" in /Library/NetGuard/backup-*) ;; *) exit 1;; esac
 sudo /bin/test -d "$backup/NetGuard.app"
 sudo /bin/test -f "$backup/lib/netguard/__init__.py"
-unchanged | cmp "$tmp/initial" -
+# The upgrade intentionally replaces both maintenance scripts and introduces
+# one watchdog. Verify each against the checked-out release. The full original
+# manifest, including those files and the set of jobs, must match after rollback.
+cmp macos/uninstall.sh "$root/uninstall.sh"
+cmp macos/scripts/recover.command '/Applications/NetGuard 紧急恢复.command'
+cmp macos/launchd/com.netguard.strict.plist /Library/LaunchDaemons/com.netguard.strict.plist
+launchctl print system/com.netguard.strict > /dev/null
+grep -vE '/uninstall[.]sh$|/NetGuard 紧急恢复[.]command$' "$tmp/initial" > "$tmp/stable"
+unchanged | grep -vE '/uninstall[.]sh$|/NetGuard 紧急恢复[.]command$|/com[.]netguard[.]strict[.]plist$' | cmp "$tmp/stable" -
 echo 'PASS upgrade, automatic backup, lockdown, policies, services, ordinary HTTPS'
 # Exercise the installed updater with a stale cache and the previous release as
 # the simulated branch head. Never invoke a real update on the guest.
@@ -163,6 +174,10 @@ if not ok:
 PY
 status 1.3.8-mac "$old" "$now"
 check_state
+if launchctl print system/com.netguard.strict > /dev/null 2>&1; then
+    echo 'FAIL new watchdog administratively present after rollback'
+    exit 1
+fi
 unchanged | cmp "$tmp/initial" -
 for file in lib bin source.json python-path; do
     sudo /usr/bin/diff -qr -x __pycache__ "$backup/$file" "$root/$file" >/dev/null
