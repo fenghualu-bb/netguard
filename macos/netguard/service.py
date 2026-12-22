@@ -542,10 +542,37 @@ class Service:
         if self._approval:
             self._approval.retire()
 
+    def _check_route_queue(self):
+        # The wake-up timer can coalesce events for several seconds. A
+        # queued address or interface change already invalidates the pair,
+        # even if route and interface names have since returned to normal.
+        if not (self._approval and self._approval.stamp and self._route_events):
+            return False
+        if not self._approval.current(self.clock()) and not strict.current_stamp():
+            return False  # No controlled session or registration to revoke.
+        if self._route_events.interrupted():
+            self._approval.retire(force=True)
+            return True
+        return False
+
+    def _compare_approval(self, **fields):
+        self._approval.compare(**fields)
+        self._check_route_queue()
+
+    def _wait_for_route(self, delay):
+        # A burst can defer a full resample but must not extend permission.
+        controlled = self._approval and self._approval.current(self.clock())
+        if self._route_events.wait(min(delay, .25) if controlled else delay):
+            self._retire_approval()
+            return True
+        if controlled:
+            self._check_route_queue()
+        return False
+
     def inspector(self):
         return Inspector(self.cfg, self.probes, self.pf, self.clock, enrollment=strict.current_stamp,
                          watch_stamp=self._watch_stamp,
-                         compare=self._approval.compare if self._approval else None)
+                         compare=self._compare_approval if self._approval else None)
 
     def observe(self, state, integ=None, require=False):
         return self.inspector().observe(state, integ, require)
@@ -1249,7 +1276,9 @@ class Service:
                     self._approval.published(status, self.clock())
                 return status
         except Exception:
-            self._retire_approval()
+            # Even the first successful rename can precede a later I/O error.
+            if self._approval and self._approval.stamp:
+                self._approval.retire(force=True)
             raise
 
     def _publish(self):
@@ -1305,6 +1334,7 @@ class Service:
         # Read-only assessment. Never use an observation to issue a grant.
         if self._approval:
             self._approval.current(self.clock())
+            self._check_route_queue()
         status["egress_review"] = egress_review.assess_snapshot(
             state, guard, self.cfg, target=registered[1], now=self.clock(), status=status,
             watch_stamp=self._watch_stamp)
@@ -1314,6 +1344,13 @@ class Service:
             and not issued and guard["observations"].get("continuity_pending")
             and not state["claude_block"] and not guard["lockdown"])
         util.write_json(paths.STATUS, status, mode=0o644)
+        if status["egress_review"].get("matched") and self._check_route_queue():
+            # A notification may have arrived during serialization or rename.
+            # Retire the already-visible writer before correcting the display.
+            status["egress_review"] = egress_review.assess_snapshot(
+                state, guard, self.cfg, target=registered[1], now=self.clock(), status=status,
+                watch_stamp=None)
+            util.write_json(paths.STATUS, status, mode=0o644)
         return status
 
     @staticmethod
@@ -1403,6 +1440,7 @@ class Service:
             stamp = self._watch_stamp
             if self._approval:
                 self._approval.inspect(self.clock(), self._path_changed)
+                self._check_route_queue()
             return self._fast_egress() or stamp != self._watch_stamp
         except Exception:
             self._retire_approval()
@@ -1438,7 +1476,7 @@ class Service:
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
             if self._approval:
                 # Keep the original escalation below for an unlisted address.
-                self._approval.compare(egress=ip)
+                self._compare_approval(egress=ip)
         elif state["killswitch"]:
             stats = {}
             start = time.monotonic()
@@ -1525,7 +1563,7 @@ class Service:
                             break
                         if self.clock() - start >= 4 or self.clock() < start:
                             break
-                        if route_events is not None and route_events.wait(.25):
+                        if route_events is not None and self._wait_for_route(.25):
                             self._path_changed = True
                             break
                         if route_events is None:
@@ -1576,7 +1614,7 @@ class Service:
                     delay = until_fast
                 if route_events is None:
                     self.sleep(delay)
-                elif route_events.wait(delay):
+                elif self._wait_for_route(delay):
                     self._path_changed = True
                     break
             if not forever:

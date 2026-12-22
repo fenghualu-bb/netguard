@@ -189,6 +189,12 @@ def check_exit(gate):
             check(_binding(gate) == binding, "准备期间出口或代理发生变化。")
         if check_image is not None:
             check_image()
+            # Bundle traversal and signature checks can span a withdrawal.
+            # Re-read the live authorization after the last filesystem access
+            # while the CLI child is still waiting and Desktop has not opened.
+            _remaining(budget)
+            gate.verify()
+            check(_binding(gate) == binding, "检查应用版本期间出口或代理发生变化。")
         _remaining(budget)
 
     return before_launch

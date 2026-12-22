@@ -168,6 +168,7 @@ def observe(proc, user, gate, other, live_cut, sample):
                     print("PASS confined signed Desktop, live app-owned CONNECT and local ClientHello", flush=True)
                 elif not denied:
                     require(not sample("quick"), "quick mismatch ignored during a current publication")
+                    require(not sample("route") and not sample("observer"), "interrupted path accepted")
                     require(not sample("mismatch") and not sample("missing"), "stale enrollment accepted")
                     require(not sample("crash"), "dead fixture writer accepted")
                     require((owner, start) == peer_owner(proc, user, conn, observed), "owner changed during denial")

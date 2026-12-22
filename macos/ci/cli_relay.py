@@ -652,7 +652,7 @@ def verify_signed_relay(case, tmp, client_env, arguments):
                     with conn:
                         conn.settimeout(8)
                         name = tunnel.target(tunnel.header(conn))
-                        if attempt < 2 and name != "claude.ai":
+                        if attempt < 3 and name != "claude.ai":
                             raise RuntimeError("Unexpected local CONNECT target")
                         observed.append("connect")
                         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -664,7 +664,7 @@ def verify_signed_relay(case, tmp, client_env, arguments):
                                 if not chunk:
                                     break
                                 buf += chunk
-                            if attempt < 2:
+                            if attempt < 3:
                                 for step in range(2):
                                     if step:
                                         buf = b""
@@ -748,6 +748,30 @@ def verify_signed_relay(case, tmp, client_env, arguments):
                     denied.Popen.assert_not_called()
                 case.assertEqual(observed, ["connect", "tls", "trace"])
                 print("PASS expired TLS pair denied before exec, replay refused with green daemon", flush=True)
+                interrupted = measured_check(gate, port)
+                files = [Path(paths.STATE), Path(paths.STATUS)]
+                saved = [f.read_bytes() for f in files]
+
+                def revoke_in_image():
+                    case.assertTrue(launcher.image_stamp(binary, True) == signed)
+                    probes.egress_ip = None
+                    case.assertTrue(service.fast_egress_due())
+                    case.assertTrue(saved == [f.read_bytes() for f in files])
+
+                with case.assertRaisesRegex(Refused, "后台进程"):
+                    interrupted(gate, check_image=revoke_in_image)
+                with case.assertRaisesRegex(Refused, "不可重复"):
+                    interrupted(gate)
+                case.assertEqual(observed, ["connect", "tls", "trace"] * 2)
+                probes.egress_ip = probes.claude_ip
+                service.tick()
+                case.assertEqual(service.write_status()["egress_review"]["code"], "observed")
+                with case.assertRaises(Refused):
+                    gate.verify()
+                gate = Gate(True, root=Path(paths.STATE).parent, owner=os.getuid(), clock=clock,
+                            factory=lambda _: probes)
+                print("PASS signed image check interrupted after TLS pair, stale display and replay refused, "
+                      "fresh gate required before launch", flush=True)
                 final = measured_check(gate, port)
 
             def unchanged():
@@ -770,8 +794,8 @@ def verify_signed_relay(case, tmp, client_env, arguments):
                 with case.assertRaisesRegex(Refused, "不可重复"):
                     final(gate)
             worker.join(timeout=6)
-        case.assertEqual(observed[:6], ["connect", "tls", "trace"] * 2)
-        case.assertEqual(observed[6:7], ["image"])
+        case.assertEqual(observed[:9], ["connect", "tls", "trace"] * 3)
+        case.assertEqual(observed[9:10], ["image"])
         case.assertEqual(observed[-3:], ["connect", "tls", "post"])
         case.assertTrue(cut.is_set() and not worker.is_alive() and not errors)
         case.assertTrue(probe_stalled.is_set())

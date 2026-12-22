@@ -111,7 +111,10 @@ def fixed_service(case, *, second_entry=False):
 
 def admission_steps(case):
     """One temporary daemon fixture, including replacement across a live session."""
+    import struct
+    from unittest.mock import Mock
     from netguard.launch_gate import Gate, Refused
+    from netguard.route_events import RouteEvents, REOPEN_AFTER
 
     svc, _, probes, clock, *_ = fixed_service(case, second_entry=True)
     root = Path(paths.STATE).parent
@@ -156,6 +159,46 @@ def admission_steps(case):
     with case.assertRaises(Refused):
         sleeper.verify()
     launch().verify()
+
+    # No real socket or route here. The ordinary receiver must consume
+    # a queued interrupt even when its regular wake-up is throttled.
+    observer, replacement = Mock(), Mock()
+    observer.recv.side_effect = replacement.recv.side_effect = BlockingIOError()
+    listener = RouteEvents(observer, clock, connect=lambda: replacement)
+    svc._route_events = listener
+    listener.next_allowed = clock() + 3
+    before_route = launch()
+
+    def first(*args, **kwargs):
+        observer.recv.side_effect = [struct.pack("=HBB4xI", 12, 5, 13, 0), BlockingIOError()]
+        return probes.egress_ip
+
+    with patch.object(probes, "egress", side_effect=first), \
+            patch.object(probes, "claude_egress", return_value=probes.claude_ip):
+        svc.tick()
+    observer.recv.side_effect = BlockingIOError()
+    review("unavailable")
+    yield denied()
+    svc.tick()
+    review("observed")
+    with case.assertRaises(Refused):
+        before_route.verify()
+    before_loss = launch()
+    observer.recv.side_effect = OSError("fixture closed")
+    svc.tick()
+    review("unavailable")
+    observer.close.assert_called_once()
+    yield denied()
+    clock.advance(REOPEN_AFTER)
+    case.assertTrue(listener.wait(.001))
+    case.assertIs(listener.stream, replacement)
+    denied()
+    svc.tick()
+    review("observed")
+    with case.assertRaises(Refused):
+        before_loss.verify()
+    launch().verify()
+
     clock.advance(1)
     probes.egress_ip = probes.claude_ip = "203.0.113.11"
     svc.tick()

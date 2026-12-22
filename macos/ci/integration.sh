@@ -62,6 +62,11 @@ PFSTATUS_BEFORE=$(/sbin/pfctl -s info 2>/dev/null | awk '/^Status:/ { print $2 }
 echo "pf 状态：${PFSTATUS_BEFORE}；macOS $(sw_vers -productVersion) $(uname -m)；runner=$RUNNER gid=$(id -g "$RUNNER")"
 echo "主规则集："; printf '%s\n' "$MAIN_BEFORE" | sed 's/^/    /'
 check "安装前网络可用" net_ok
+if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REPOSITORY:-}" = fenghualu-bb/netguard ] &&
+   [ "${GITHUB_REF:-}" = refs/heads/codex/single-egress-independent-20261222 ]; then
+    check "真实路由通知在双出口检查中撤销旧连接，恢复只接受新连接" /usr/bin/python3 -IB "$HERE/route_approval.py"
+    check "测试接口关闭后普通网络仍可用" net_ok
+fi
 
 # ------------------------------------------------------------------------------
 section "1. 安装"

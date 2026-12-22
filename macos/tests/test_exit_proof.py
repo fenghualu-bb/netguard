@@ -147,6 +147,39 @@ class Preflight(unittest.TestCase):
                 with self.assertRaisesRegex(Refused, "不可重复"):
                     final(self.gate)
 
+    def test_revocation_or_replacement_in_image_scan_cannot_dispatch(self):
+        for setup in (None, mock.Mock()):
+            for kind in ("revoke", "replace"):
+                with self.subTest(armed=setup is not None, kind=kind):
+                    self.gate.verify.side_effect = None
+                    self.gate.pid = 47
+                    final = self.run_pair(reply(ONE), reply(TWO))
+
+                    def image():
+                        if kind == "revoke":
+                            self.gate.verify.side_effect = Refused("revoked in image scan")
+                        else:
+                            self.gate.pid = 48
+
+                    with self.assertRaises(Refused):
+                        final(self.gate, check_image=image, arm=setup)
+                    with self.assertRaisesRegex(Refused, "不可重复"):
+                        final(self.gate)
+
+    def test_last_authorization_read_is_within_original_deadline(self):
+        with mock.patch.object(proof, "time") as clock:
+            clock.monotonic.return_value, clock.time.return_value = 100, 1000
+            final = self.run_pair(reply(ONE), reply(TWO))
+
+            def slow():
+                clock.monotonic.return_value, clock.time.return_value = 105, 1005
+
+            def image():
+                self.gate.verify.side_effect = slow
+
+            with self.assertRaisesRegex(Refused, "已过期"):
+                final(self.gate, check_image=image)
+
     def test_late_final_connect_fragment_cannot_extend_the_deadline(self):
         with mock.patch.object(proof, "time") as clock:
             clock.monotonic.return_value, clock.time.return_value = 100, 1000
