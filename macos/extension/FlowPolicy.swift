@@ -142,16 +142,21 @@ struct FlowStore {
         for flag in ["strict.required", "strict.fault", "strict.maintenance"] {
             guard fstatat(dir, flag, &info, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT else { return false }
         }
-        if fstatat(dir, "strict.target", &info, AT_SYMLINK_NOFOLLOW) != 0 {
-            return errno == ENOENT && status.matches(nil, now: now)
-        }
-        guard info.st_uid == owner, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
-              (info.st_mode & 0o077) == 0, info.st_size == 64 || info.st_size == 65 else { return false }
         func ns(_ t: timespec) -> String {
             String(format: "%lld%09ld", Int64(t.tv_sec), t.tv_nsec)
         }
-        let stamp = "\(info.st_dev)-\(info.st_ino)-\(ns(info.st_mtimespec))-\(ns(info.st_ctimespec))"
-        return status.matches(stamp, now: now)
+        var stamps = [String]()
+        for name in ["strict.target", "strict.bound"] {
+            if fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { continue }
+                return false
+            }
+            guard info.st_uid == owner, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+                  (info.st_mode & 0o077) == 0, info.st_size == 64 || info.st_size == 65 else { return false }
+            stamps.append("\(info.st_dev)-\(info.st_ino)-\(ns(info.st_mtimespec))-\(ns(info.st_ctimespec))")
+        }
+        if stamps.isEmpty { return status.matches(nil, now: now) }
+        return stamps.count == 2 && status.matches(stamps.joined(separator: "/"), now: now)
     }
 
     func permits(now: Double = Date().timeIntervalSince1970,

@@ -22,7 +22,8 @@ def enrollment_fixture(case):
     case.assertNotEqual(str(root), "/Library/NetGuard")
     case.assertTrue(svc.write_status()["flow_authorized"])
     (root / "before-marker").write_bytes(Path(paths.STATUS).read_bytes())
-    util.write_text(str(root / "strict.target"), "a" * 64 + "\n", mode=0o600)
+    for name in ("strict.bound", "strict.target"):
+        util.write_text(str(root / name), "a" * 64 + "\n", mode=0o600)
     # Only fake the public address eligibility. The real daemon publishes
     # the review, file stamp, integrity evidence, status and grant.
     with patch.object(strict, "target", return_value=b):

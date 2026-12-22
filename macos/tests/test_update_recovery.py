@@ -127,7 +127,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_legacy_rollback_refused_if_restrictions_or_maintenance_present(self):
         self.release_backup()
-        for name in ("strict.required", "strict.target", "strict.fault", "strict.maintenance", "anchor.rules"):
+        for name in ("strict.required", "strict.target", "strict.bound", "strict.fault", "strict.maintenance", "anchor.rules"):
             with self.subTest(name=name):
                 flag = self.root / name
                 flag.write_text("ng_strict_closed")

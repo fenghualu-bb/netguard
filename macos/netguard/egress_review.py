@@ -112,6 +112,9 @@ def assess_snapshot(state, guard, cfg, *, target, now, status):
     try:
         result = evaluate(state, guard, cfg, target=target, now=now, phase=status["phase"],
                           authorized=status["flow_authorized"], integrity=status["integrity"])
+        if result["code"] == "no_target" and status.get("strict", {}).get("enrolled"):
+            result = _result("unavailable", "指定出口登记异常", "未能核对两份登记文件与原白名单。",
+                             "保持现有保护，核对原始登记，暂勿启动 Claude。")
         ttl = status["verification_ttl"]
         origins = [status["updated_at"]]
         if result["matched"]:

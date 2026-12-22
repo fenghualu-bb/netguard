@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from legacy_activation import activate_fixture
 from fakes import make_service
-from netguard import config, paths, policy, state, strict, util
+from netguard import cli, config, paths, policy, state, strict, util
 
 EXIT = "203.0.113.10"
 OTHER = "203.0.113.12"
@@ -103,6 +103,45 @@ class StrictTests(unittest.TestCase):
         self.assertIn("ng_strict_closed", self.pf.anchor_text)
         self.svc.tick()
         self.closed()
+
+    def test_torn_ordinary_snapshot_does_not_create_a_new_machine_lock(self):
+        for name in ("target", "bound"):
+            util.write_text(strict.path(name), "a" * 64 + "\n", mode=0o600)
+        before = self.pf.anchor_text
+        Path(paths.STATE).write_text("{")
+        strict.emergency(self.svc.pf)
+        self.assertFalse(strict.required())
+        self.assertFalse(os.path.lexists(strict.path("fault")))
+        self.assertEqual(self.pf.anchor_text, before)
+        self.assertNotIn("ng_strict_", before)
+        with self.assertRaises(state.SnapshotError):
+            state.read()
+        self.assertEqual(self.svc.write_status()["phase"], "degraded")
+        # Evidence of a previous real whole-machine restriction always wins.
+        Path(paths.STATE).write_text('{"strict":{')
+        strict.emergency(self.svc.pf)
+        self.assertTrue(strict.required())
+        self.assertIn("ng_strict_closed", self.pf.anchor_text)
+
+    def test_lost_legacy_marker_never_downgrades_from_saved_or_live_rules(self):
+        for name in ("target", "bound"):
+            util.write_text(strict.path(name), "a" * 64 + "\n", mode=0o600)
+        Path(paths.STATE).write_text("{")
+        self.assertTrue(strict._base_only(self.svc.pf))
+        saved = Path(paths.ANCHOR_FILE)
+        original = saved.read_text()
+        saved.write_text(original + '\nblock drop in all label "ng_strict_closed"\n')
+        self.assertFalse(strict._base_only(self.svc.pf))
+        saved.write_text(original)
+        Path(strict.path("peers")).touch()
+        self.assertFalse(strict._base_only(self.svc.pf))
+        Path(strict.path("peers")).unlink()
+        with patch.object(self.svc.pf, "anchor_rules", side_effect=OSError):
+            self.assertFalse(strict._base_only(self.svc.pf))
+        self.pf.anchor_text += '\npass out all label "ng_strict_peer"\n'
+        strict.emergency(self.svc.pf)
+        self.assertTrue(strict.required())
+        self.assertIn("ng_strict_closed", self.pf.anchor_text)
 
     def test_changed_pin_at_grant_boundary(self):
         self.local.return_value = dict(PIN, tun="utun9")
@@ -255,6 +294,71 @@ class StrictTests(unittest.TestCase):
 
 
 class TargetTests(unittest.TestCase):
+    def enrolled(self):
+        a, b = config.DEFAULTS["bypass_probe_targets"][:2]
+        svc = make_service(self, whitelist=[a, b])[0]
+        config.save(svc.cfg)
+        values = [hashlib.sha256(value.encode("ascii")).hexdigest() for value in (a, b)]
+        return svc, a, values[0], values[1], Path(strict.path("target")), Path(strict.path("bound"))
+
+    def test_interrupted_enrollment_cannot_change_target_or_grant(self):
+        svc, a, one, two, primary, witness = self.enrolled()
+        write = util.write_text
+
+        def interrupted(filename, data, mode):
+            if filename == str(primary):
+                raise OSError()
+            return write(filename, data, mode)
+
+        with patch.object(util, "write_text", side_effect=interrupted), self.assertRaises(OSError):
+            strict.enroll(svc, one)
+        self.assertFalse(primary.exists())
+        self.assertEqual(witness.read_text().strip(), one)
+        self.assertEqual(strict.registration(svc.cfg), ("", None))
+        self.assertFalse(strict.required())
+        with self.assertRaises(strict.Refused):
+            strict.enroll(svc, two)
+        strict.enroll(svc, one)
+        self.assertEqual(strict.target(svc.cfg), a)
+        self.assertNotEqual(primary.stat().st_ino, witness.stat().st_ino)
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+
+    def test_legacy_migration_only_copies_valid_previous_digest_under_install_lock(self):
+        svc, a, one, two, primary, witness = self.enrolled()
+        util.write_text(str(primary), one + "\n", mode=0o600)
+        self.assertEqual(strict.registration(svc.cfg), ("", None))
+        self.assertFalse(witness.exists())
+        with util.StateLock():
+            self.assertEqual(cli._init_config(), 0)
+        stamp, target = strict.registration(svc.cfg)
+        self.assertEqual(target, a)
+        self.assertNotIn(one, stamp)
+        self.assertEqual(witness.read_text().strip(), one)
+        util.write_text(str(primary), two + "\n", mode=0o600)
+        self.assertIsNone(strict.target(svc.cfg))
+        with util.StateLock():
+            self.assertEqual(cli._init_config(), 0)
+        self.assertIsNone(strict.target(svc.cfg))
+        self.assertEqual(witness.read_text().strip(), one)
+        for digest in (one, two):
+            with self.assertRaises(strict.Refused):
+                strict.enroll(svc, digest)
+
+    def test_binding_rejects_damaged_and_aliased_witness(self):
+        svc, _, one, two, primary, witness = self.enrolled()
+        strict.enroll(svc, one)
+        for invalid in (two, "x" * 64, one + "\r", one + "\n\n"):
+            util.write_text(str(witness), invalid, mode=0o600)
+            self.assertIsNone(strict.target(svc.cfg))
+            with self.assertRaises(strict.Refused):
+                strict.enroll(svc, one)
+        for make_link in (os.symlink, os.link):
+            witness.unlink()
+            make_link(primary, witness)
+            self.assertEqual(strict.registration(svc.cfg), ("", None))
+            with self.assertRaises(strict.Refused):
+                strict.enroll(svc, one)
+
     def test_enrollment_is_exact_and_immutable(self):
         a, b = config.DEFAULTS["bypass_probe_targets"][:2]
         svc = make_service(self, whitelist=[a, b])[0]

@@ -197,6 +197,17 @@ def main():
             run_peer(port, tmp, target_root, at, stage, "target deny", True)
             run_peer(port, tmp, target_root, at, stage, "control allow", False)
         print("PASS enrollment and same-list mismatch on live peers, receiver only, NE NOT LOADED.")
+        # Simulate a stale ordinary status alongside either surviving file.
+        # The signed client is a new process each time, with no prior history.
+        review.write_bytes((target_root / "before-marker").read_bytes())
+        for name in ("strict.target", "strict.bound"):
+            marker = target_root / name
+            marker.unlink()
+            run_peer(port, tmp, target_root, at, name + "-missing", "target deny", True)
+            run_peer(port, tmp, target_root, at, name + "-missing", "control allow", False)
+            marker.write_text("a" * 64 + "\n")
+            marker.chmod(0o600)
+        print("PASS fresh signed peer denied with either registration file missing, control allowed")
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from cli_relay import verify_relay
         verify_relay(case, tmp, client_env, arguments)

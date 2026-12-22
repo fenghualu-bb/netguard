@@ -444,7 +444,7 @@ class Service:
             # Preserve legacy offline recovery for corrupt snapshots only
             # where neither disk nor the kernel indicates strict operation.
             raw = util.read_json(paths.STATE)
-            if (not recovery or any(os.path.lexists(strict.path(name)) for name in ("target", "required", "fault"))
+            if (not recovery or any(os.path.lexists(strict.path(name)) for name in ("target", "bound", "required", "fault"))
                     or (isinstance(raw, dict) and "strict" in raw)):
                 raise UserError("保护记录损坏，无法排除高级防护，保留规则。") from None
             try:
@@ -1255,7 +1255,8 @@ class Service:
                 self._timeout_recovery = None
         stamp = self._cfg_stamp if self._config_stamp() == self._cfg_stamp else None
         status = reporting.project(state, guard, issued, self.cfg, stamp, integ, self.clock(), details)
-        status["strict"] = strict.status(self, state, guard, self.clock())
+        registered = strict.registration(self.cfg)
+        status["strict"] = strict.status(self, state, guard, self.clock(), registered=registered)
         if status["strict"]["mode"] == "active":
             status["exit_check"] = "both"
             status["interval"] = 3
@@ -1272,7 +1273,7 @@ class Service:
                 status["phase"] = "unverified"
         # Read-only assessment. Never use an observation to issue a grant.
         status["egress_review"] = egress_review.assess_snapshot(
-            state, guard, self.cfg, target=strict.target(self.cfg), now=self.clock(), status=status)
+            state, guard, self.cfg, target=registered[1], now=self.clock(), status=status)
         status["desktop_continuity"] = bool(self.direct_on(state) and continuity.enabled(self.cfg))
         status["continuity_pending"] = bool(
             status["desktop_continuity"] and status["phase"] == "unverified"

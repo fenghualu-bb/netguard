@@ -60,7 +60,7 @@ class UpdateHeld(UpdateError):
 
 def _pinned():
     """Enrollment survives pause/off. A missing marker alone cannot undo it."""
-    if any(os.path.lexists(strict.path(name)) for name in ("target", "required", "fault")):
+    if any(os.path.lexists(strict.path(name)) for name in ("target", "bound", "required", "fault")):
         return True
     if not os.path.lexists(paths.STATE):
         return False

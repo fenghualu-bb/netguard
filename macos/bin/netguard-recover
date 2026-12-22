@@ -112,7 +112,7 @@ if [ -n "$token" ]; then
     /sbin/pfctl -X "$token" >/dev/null 2>&1 || true
 fi
 if [ -d "$ROOT" ]; then
-    # Keep strict.target and the original whitelist. No old lease or heartbeat may survive.
+    # Keep strict.target, strict.bound and the whitelist. No old lease or heartbeat may survive.
     /bin/rm -f "$ROOT/pf-token" "$ROOT/anchor.rules" "$ROOT/strict.heartbeat" \
         "$ROOT/strict.peers" "$ROOT/strict.fault" || exit 1
     /bin/rm -f "$ROOT/strict.required" || exit 1

@@ -208,7 +208,10 @@ class StrictAdminTests(unittest.TestCase):
             with self.assertRaises(updater.UpdateHeld):
                 updater.install_netguard({}, "a" * 40, {}, self.clock())
             self.assertFalse(updater.rollback("test")[0])
+            Path(strict.path("bound")).touch()
             Path(strict.path("target")).unlink()
+            self.assertEqual(updater.run_once(True)["netguard"]["action"], "hold")
+            Path(strict.path("bound")).unlink()
             self.mark("blocked", marker=False)
             self.assertEqual(updater.run_once(True)["netguard"]["action"], "hold")
             update.assert_not_called()

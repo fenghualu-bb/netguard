@@ -33,18 +33,48 @@ def required():
     return os.path.lexists(path("required"))
 
 
-def enrollment_stamp(filename, owner):
-    """Public metadata only. None means absent, an empty string means unsafe."""
-    try:
-        info = os.lstat(filename)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return ""
+def _stamp(info, owner):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o077
             or info.st_nlink != 1 or info.st_size not in (64, 65)):
         return ""
     return "%d-%d-%d-%d" % (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _file_stamp(filename, owner):
+    try:
+        return _stamp(os.lstat(filename), owner)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+
+
+def enrollment_stamp(filename, owner):
+    """Public metadata only. A lone file never means there is no enrollment."""
+    primary = _file_stamp(filename, owner)
+    witness = _file_stamp(os.path.join(os.path.dirname(filename), "strict.bound"), owner)
+    if primary is None and witness is None:
+        return None
+    return primary + "/" + witness if primary and witness else ""
+
+
+def _read_digest(name):
+    """Private daemon read. Refuse unreadable files, aliases and concurrent replacements."""
+    filename, owner = path(name), os.geteuid()
+    before = _file_stamp(filename, owner)
+    if before is None:
+        return None
+    if not before:
+        raise ValueError()
+    with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if before != _stamp(os.fstat(stream.fileno()), owner):
+            raise ValueError()
+        raw = stream.read(66).decode("ascii")
+        if before != _stamp(os.fstat(stream.fileno()), owner):
+            raise ValueError()
+    if before != _file_stamp(filename, owner) or not re.fullmatch("[0-9a-f]{64}\n?", raw):
+        raise ValueError()
+    return raw.rstrip("\n")
 
 
 def target(cfg, digest=None):
@@ -54,12 +84,10 @@ def target(cfg, digest=None):
             before = enrollment_stamp(path("target"), os.geteuid())
             if not before:
                 return None
-            fd = os.open(path("target"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                raw = stream.read(66).decode("ascii")
-            if before != enrollment_stamp(path("target"), os.geteuid()):
+            digest = _read_digest("target")
+            if (not digest or _read_digest("bound") != digest
+                    or before != enrollment_stamp(path("target"), os.geteuid())):
                 return None
-            digest = raw[:-1] if raw.endswith("\n") else raw
         except (OSError, ValueError):
             return None
     if not re.fullmatch("[0-9a-f]{64}", digest):
@@ -75,15 +103,36 @@ def target(cfg, digest=None):
     return None
 
 
+def migrate_enrollment(cfg):
+    """Administrative init-config only, while holding StateLock. Never infer a new address."""
+    if _file_stamp(path("bound"), os.geteuid()) is not None or not os.path.lexists(path("target")):
+        return
+    try:
+        digest = _read_digest("target")
+    except (OSError, ValueError):
+        return  # A damaged legacy marker keeps launch denied.
+    if digest and target(cfg, digest):
+        util.write_text(path("bound"), digest + "\n", mode=0o600)
+
+
 def enroll(svc, digest):
     with util.StateLock():
         svc.reload_config()
         if (os.path.lexists(path("maintenance")) or mode(snapshots.read()[0]) != "off"
                 or svc._config_error or not target(svc.cfg, digest)):
             raise Refused("请先核对原白名单中的唯一固定目标。")
-        if os.path.lexists(path("target")) and target(svc.cfg) != target(svc.cfg, digest):
+        try:
+            primary, witness = _read_digest("target"), _read_digest("bound")
+        except (OSError, ValueError):
+            raise Refused("指定出口登记文件异常，拒绝覆盖。") from None
+        if any(old is not None and old != digest for old in (primary, witness)):
             raise Refused("原固定目标不能被替换。")
+        # An interruption between writes leaves a veto, never an unbound launch.
+        if witness is None:
+            util.write_text(path("bound"), digest + "\n", mode=0o600)
         util.write_text(path("target"), digest + "\n", mode=0o600)
+        if target(svc.cfg) != target(svc.cfg, digest):
+            raise Refused("未能核实指定出口登记。")
 
 
 def alive(now):
@@ -127,13 +176,20 @@ def current(rec, now):
         return False
 
 
-def status(svc, st, guard, now):
+def registration(cfg):
+    before = enrollment_stamp(path("target"), os.geteuid())
+    address = target(cfg)
+    if before != enrollment_stamp(path("target"), os.geteuid()):
+        return "", None
+    return before, address
+
+
+def status(svc, st, guard, now, *, registered=None):
     rec = st.get("strict") or {}
     if not isinstance(rec, dict):
         rec = {}
     name = mode(st)
-    stamp = enrollment_stamp(path("target"), os.geteuid())
-    address = target(svc.cfg)
+    stamp, address = registered if registered is not None else registration(svc.cfg)
     enrolled = stamp is not None or bool(address)
     available = False
     reason = rec.get("reason") or ""
@@ -178,15 +234,48 @@ def pf_lock():
     return util.StateLock(path("pf.lock"), timeout=3)
 
 
+def _base_only(pf):
+    """Classify a torn ordinary snapshot without authorizing any traffic.
+
+    Under pf_lock, require durable registration, no legacy intent, and
+    both the saved and loaded normal kill switch. Never repair or reload
+    from these observations. Ambiguity keeps the old emergency behavior.
+    """
+    def read(filename):
+        with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            info = os.fstat(f.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o022 or not 0 < info.st_size <= 524288):
+                raise ValueError()
+            data = f.read(info.st_size + 1)
+            if len(data) != info.st_size:
+                raise ValueError()
+            return data.decode("utf-8")
+
+    try:
+        if (not enrollment_stamp(path("target"), os.geteuid())
+                or any(_file_stamp(path(name), os.geteuid()) is not None for name in ("required", "fault", "peers"))
+                or re.search(r'"strict"\s*:', read(paths.STATE))):
+            return False
+        for ruleset in (read(paths.ANCHOR_FILE), pf.anchor_rules()):
+            labels = set(re.findall(r'label "([^"]+)"', ruleset))
+            if ("ng_strict_" in ruleset or "ng_direct" in labels
+                    or not {"ng_block_all", "ng_core", "ng_lan", "ng_tun"}.issubset(labels)):
+                return False
+        return pf.enabled() and bool(pfrules.MAIN_ANCHOR_RE.search(pf.main_rules())) and not required()
+    except Exception:
+        return False
+
+
 def emergency(pf):
-    """Only tighten. No reads from the potentially broken application snapshot."""
+    """Only tighten. Enrollment alone is not intent to replace a proven base policy."""
     with pf_lock():
         if not required():
             try:
                 if "strict" not in snapshots.read()[0]:
                     return
             except snapshots.SnapshotError:
-                if not os.path.lexists(path("target")):
+                if not os.path.lexists(path("target")) or _base_only(pf):
                     return
             util.write_text(path("required"), "1\n", mode=0o600)
         try:

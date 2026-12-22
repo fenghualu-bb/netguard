@@ -127,11 +127,12 @@ def _init_config():
         migrated, changes = config.migrate(raw)
         if changes:
             util.write_text(paths.CONFIG + ".bak-v1", json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
-            config.save(migrated)
+            cfg = config.save(migrated)
             print("已升级配置（旧文件备份为 config.json.bak-v1）：" + "；".join(changes))
         else:
-            config.load()  # validates the kept configuration
+            cfg = config.load()  # validates the kept configuration
             print("保留现有配置 %s" % paths.CONFIG)
+        strict.migrate_enrollment(cfg)
         return 0
     cfg = config.validate({})
     user = os.environ.get("NETGUARD_INSTALL_USER") or ""

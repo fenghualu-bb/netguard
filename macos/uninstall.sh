@@ -27,7 +27,8 @@ if [ -x "$ROOT/bin/netguard-recover" ]; then
     # The recovery script rechecks strict.required under the state lock before any bootout.
     "$ROOT/bin/netguard-recover" --stop || { echo "未能确认恢复，已停止卸载。"; exit 1; }
 else
-    if [ -e "$ROOT/strict.target" ] || [ -L "$ROOT/strict.target" ]; then
+    if [ -e "$ROOT/strict.target" ] || [ -L "$ROOT/strict.target" ] ||
+       [ -e "$ROOT/strict.bound" ] || [ -L "$ROOT/strict.bound" ]; then
         echo "已登记高级防护且恢复脚本缺失，请先修复安装。"
         exit 1
     fi
@@ -57,8 +58,8 @@ if [ -d "$ROOT" ]; then
     KEEP="/Library/NetGuard.removed-$(date +%Y%m%d-%H%M%S)"
     if [ "$PURGE" -eq 0 ]; then
         mkdir -p "$KEEP"
-        for f in config.json events.jsonl netguard.log strict.target; do
-            if [ -f "$ROOT/$f" ]; then cp -p "$ROOT/$f" "$KEEP/"; fi
+        for f in config.json events.jsonl netguard.log strict.target strict.bound; do
+            if [ -f "$ROOT/$f" ] && [ ! -L "$ROOT/$f" ]; then cp -p "$ROOT/$f" "$KEEP/" || exit 1; fi
         done
         echo "==> 配置和保护记录已保留在 $KEEP"
     fi

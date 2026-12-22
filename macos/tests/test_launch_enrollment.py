@@ -18,6 +18,7 @@ class EnrolledLaunch(unittest.TestCase):
             self, whitelist=[A, B], require_claudeguard=False, exit_check="both", proxy_down="block")
         self.root = Path(paths.STATE).parent
         self.marker = self.root / "strict.target"
+        self.witness = self.root / "strict.bound"
         self.p.boot = int(self.now()) - 200_000_000
         self.p.flclash_ports = lambda *args: [7890]
         config.save(self.s.cfg)
@@ -26,6 +27,8 @@ class EnrolledLaunch(unittest.TestCase):
         self.s.tick()
         self.s.write_status()
         self.gate = self.make(True)
+        self.before = Path(paths.STATUS).read_bytes()
+        util.write_text(str(self.witness), "a" * 64 + "\n", mode=0o600)
         util.write_text(str(self.marker), "a" * 64 + "\n", mode=0o600)
 
     def make(self, code):
@@ -58,6 +61,7 @@ class EnrolledLaunch(unittest.TestCase):
         code, desktop = self.make(True), self.make(False)
         self.marker.unlink()
         self.assertTrue(self.s.write_status()["flow_authorized"])
+        self.denied()
         for gate in (code, desktop):
             with self.assertRaises(Refused):
                 gate.verify()
@@ -69,6 +73,37 @@ class EnrolledLaunch(unittest.TestCase):
         self.make(True)
         self.make(False)
 
+    def test_fresh_launcher_cannot_downgrade_after_either_file_disappears(self):
+        for missing in (self.marker, self.witness):
+            with self.subTest(missing=missing.name):
+                self.publish()
+                self.make(True)
+                missing.unlink()
+                # Replaying a healthy pre-enrollment status must fail too.
+                Path(paths.STATUS).write_bytes(self.before)
+                self.denied()
+                status = self.s.write_status()
+                self.assertTrue(status["strict"]["enrolled"])
+                self.assertEqual(status["strict"]["enrollment_stamp"], "")
+                self.assertEqual(status["egress_review"]["code"], "unavailable")
+                self.denied()
+                util.write_text(str(missing), "a" * 64 + "\n", mode=0o600)
+                self.denied()
+        self.publish()
+        self.make(False)
+
+    def test_publication_cannot_mix_target_and_file_identities(self):
+        def replace(_cfg):
+            util.write_text(str(self.witness), "b" * 64 + "\n", mode=0o600)
+            return A
+
+        with patch.object(strict, "target", side_effect=replace) as read:
+            status = self.s.write_status()
+        read.assert_called_once()
+        self.assertEqual(status["strict"]["enrollment_stamp"], "")
+        self.assertEqual(status["egress_review"]["code"], "unavailable")
+        self.denied()
+
     def test_guard_transition_even_with_a_still_green_display(self):
         self.publish()
         for flag in ("required", "fault", "maintenance"):
@@ -79,8 +114,8 @@ class EnrolledLaunch(unittest.TestCase):
         self.make(True)
 
     def test_replacement_while_checking_invalidates_the_whole_read(self):
-        self.publish()
-        for name in ("state.json", "status.json", "strict.target"):
+        for name in ("state.json", "status.json", "strict.target", "strict.bound"):
+            self.publish()
             gate = self.make(True)
             original = gate._check_enrollment
             def replace(status, obs):

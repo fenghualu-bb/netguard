@@ -6,6 +6,7 @@ races with the unrelated baseline daemon tests in the same guest.
 """
 import hashlib
 import os
+from pathlib import Path
 import signal
 import sys
 import unittest
@@ -20,7 +21,7 @@ def main():
             and os.path.isfile("/tmp/ngci/prober-core")):
         raise SystemExit("Only for a disposable macOS integration guest")
     sys.path.insert(0, "/Library/NetGuard/lib")
-    from netguard import config, pfrules, service, state, strict, strict_probe
+    from netguard import config, paths, pfrules, service, state, strict, strict_probe
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tests"))
     import fakes
     from legacy_activation import activate_fixture
@@ -60,6 +61,21 @@ def main():
             svc.enable(out=lambda *_: None)
             svc.tick()
             strict.enroll(svc, hashlib.sha256(target.encode("ascii")).hexdigest())
+            snapshot = Path(paths.STATE)
+            assert snapshot.parent != Path("/Library/NetGuard") and not strict.required()
+            assert strict.target(svc.cfg) == target and os.path.isfile(strict.path("bound"))
+            prior, saved = pf.anchor_rules(), snapshot.read_bytes()
+            try:
+                snapshot.write_bytes(b"{")
+                assert strict._base_only(pf)
+                strict.emergency(pf)
+                assert not strict.required() and not os.path.lexists(strict.path("fault"))
+                assert svc.write_status()["phase"] == "degraded"
+                assert pf.anchor_rules() == prior and pf.enabled()
+            finally:
+                snapshot.write_bytes(saved)
+            assert svc.integrity(state.read()[0])["complete"]
+            print("PASS torn enrolled base snapshot: degraded status, no new whole-machine fence or PF change")
             with patch.object(strict_probe, "measure", return_value=pin), \
                     patch.object(strict_probe, "local", return_value=pin), \
                     patch.object(strict, "alive", return_value=True), patch.object(strict, "_lease_clock", side_effect=clock):

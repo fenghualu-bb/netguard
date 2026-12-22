@@ -144,12 +144,13 @@ fake_jobs() {
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS BSD locks")
     def test_explicit_emergency_recovery_preserves_target_and_restarts_both_jobs(self):
-        for name in ("strict.target", "strict.heartbeat", "strict.fault", "strict.peers",
+        for name in ("strict.target", "strict.bound", "strict.heartbeat", "strict.fault", "strict.peers",
                      "strict.maintenance", "config.json", "com.netguard.daemon.plist", STRICT + ".plist"):
             (self.root / name).write_text("fixture")
         p = self.shell("netguard-recover", answer="RECOVER\n")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual((self.root / "strict.target").read_text(), "fixture")
+        self.assertEqual((self.root / "strict.bound").read_text(), "fixture")
         self.assertEqual((self.root / "config.json").read_text(), "fixture")
         for name in ("strict.required", "strict.heartbeat", "strict.fault", "strict.peers", "strict.maintenance"):
             self.assertFalse((self.root / name).exists())

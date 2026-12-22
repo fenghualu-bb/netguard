@@ -14,6 +14,42 @@ from unittest import mock
 from test_direct_mode import enabled
 from netguard import launcher, paths, tunnel
 from netguard.launch_gate import Gate, Refused
+from peer_shape import schema
+
+
+def measured_check(gate, port):
+    """Explain guest PID refusals without printing an address or changing a verdict."""
+    confirm, owner = tunnel.confirm_peer, tunnel.owner
+
+    def observed(sock, pid):
+        remote, local = sock.getpeername(), sock.getsockname()
+        if (pid != os.getpid() or remote != ("127.0.0.1", port) or local[0] != "127.0.0.1"):
+            raise Refused("unexpected fixture peer")
+
+        def parse(table, a, b):
+            result = owner(table, a, b)
+            if result != pid:
+                print("OBS refused guest schema", schema(table, a, b, pid), flush=True)
+            return result
+
+        try:
+            with mock.patch.object(tunnel, "owner", parse):
+                confirm(sock, pid)
+        except Refused:
+            # A second look may distinguish delayed accept from a persistent
+            # format change. It never authorizes a second attempt or a write.
+            result = tunnel.util.run(["/usr/sbin/netstat", "-anv", "-p", "tcp"], timeout=2)
+            fields = tunnel.util.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-iTCP",
+                                      "-sTCP:ESTABLISHED", "-Fpn"], timeout=2)
+            name = "n127.0.0.1:%d->127.0.0.1:%d" % (port, local[1])
+            match = (fields.returncode == 0 and fields.stdout.splitlines().count(name) == 1)
+            print("OBS diagnostic only, descriptor", match, "inventory", result.returncode == 0,
+                  "owner", result.returncode == 0 and owner(result.stdout, port, local[1]) == pid,
+                  flush=True)
+            raise
+
+    with mock.patch.object(tunnel, "confirm_peer", observed):
+        return tunnel.check_exit(gate)
 
 
 def verify_relay(case, tmp, client_env, arguments):
@@ -147,7 +183,7 @@ def verify_relay(case, tmp, client_env, arguments):
         timer.start()
         try:
             with mock.patch.object(ssl, "create_default_context", return_value=client):
-                expired = tunnel.check_exit(gate)
+                expired = measured_check(gate, port)
                 time.sleep(tunnel.LIVE_TTL + .25)
                 gate.verify()  # The durable fixture is still green.
                 with mock.patch.object(launcher, "subprocess") as denied:
@@ -158,7 +194,7 @@ def verify_relay(case, tmp, client_env, arguments):
                     denied.Popen.assert_not_called()
                 case.assertEqual(observed, ["connect", "tls", "trace"])
                 print("PASS expired TLS pair denied before exec, replay refused with green daemon", flush=True)
-                final = tunnel.check_exit(gate)
+                final = measured_check(gate, port)
             print("PASS loopback CONNECT, peer PID check, TLS and two fresh simulated egress echoes", flush=True)
             original = subprocess.Popen
 

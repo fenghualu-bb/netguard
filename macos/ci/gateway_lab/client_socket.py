@@ -12,43 +12,16 @@ from client_fence import LOOP, ROLE, guest, require
 from desktop_guard import listener
 from netguard import tunnel, util
 from netguard.launch_gate import Refused
-
-HEADERS = frozenset(("Proto Recv-Q Send-Q Local Foreign Address (state) State rxbytes txbytes "
-                     "rhiwat shiwat pid process:pid epid eprocess:epid process eprocess "
-                     "PID Process flags options rtime").split())
+from peer_shape import schema
 
 
 def stats(link, stage):
     local, remote = link.getsockname()[1], link.getpeername()[1]
-    a = {LOOP + sep + str(remote) for sep in (".", ":")}
-    b = {LOOP + sep + str(local) for sep in (".", ":")}
     result = util.run(["/usr/sbin/netstat", "-anv", "-p", "tcp"], timeout=2)
     require(result.returncode == 0, "cannot read socket inventory")
-    pid = str(os.getpid())
-
-    def shape(field):
-        if field in ("tcp4", "tcp46", "ESTABLISHED"):
-            return field
-        if field in a or field in b:
-            return ("server" if field in a else "client") + (":" if ":" in field else ".")
-        if field == pid or field.endswith(":" + pid):
-            return "self" if field == pid else "name:self"
-        if field.isdigit():
-            return "number"
-        if ":" in field and field.rsplit(":", 1)[1].isdigit():
-            return "name:number"
-        return "other"
-
-    header = []
-    rows = []
-    for line in result.stdout.splitlines():
-        row = line.split()
-        if row[:1] == ["Proto"] or ("Recv-Q" in row and "Send-Q" in row):
-            header = [k if k in HEADERS else "?" for k in row[:24]]
-        elif [k in a for k in row if k in a or k in b] == [True, False]:
-            rows.append([shape(k) for k in row[:24]])
+    header, rows = schema(result.stdout, remote, local, os.getpid())
     print("OBS fixture socket", stage, "owner", tunnel.owner(result.stdout, remote, local) == os.getpid(),
-          "schema", header, "rows", rows[:2], flush=True)
+          "schema", header, "rows", rows, flush=True)
 
 
 def verify(user):
