@@ -20,8 +20,9 @@ def cut_live(conn, challenge, pf, replace):
     the same challenge must have produced real bytes on a separate stream.
     """
     source = conn.getpeername()[1]
-    require(guest() and challenge in (b"HTTP/1.1 200 Connection established\r\n\r\n",
-                                      b"\x89\x02ok"), "unexpected challenge")
+    require(conn.getsockname()[0] == conn.getpeername()[0] == LOOP
+            and challenge in (b"HTTP/1.1 200 Connection established\r\n\r\n",
+                              b"\x89\x02ok"), "unexpected challenge")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
         server, tls = fixture_tls(Path(folder))
     with Receiver(server, "::1") as wrong:

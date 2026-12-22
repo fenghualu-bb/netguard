@@ -269,7 +269,7 @@ def applications(user, pf, verify, replace, gate, other, directory):
 
     def spawn(args, env, cwd):
         binary = adapter.BINARY
-        require(not children and Path(args[0]) == binary and binary.resolve(strict=True) == binary
+        require(guest() == user and not children and Path(args[0]) == binary and binary.resolve(strict=True) == binary
                 and (cwd == tmp or tmp in cwd.resolve(strict=True).parents)
                 and env.get("USER") == user.pw_name
                 and not any(key.startswith(("DYLD_", "CLAUDE", "ANTHROPIC", "AWS_")) for key in env),
@@ -297,7 +297,12 @@ def applications(user, pf, verify, replace, gate, other, directory):
 
     def live_cut(conn, challenge):
         from client_verdict import cut_live
-        require(conn.getsockname() == endpoint and conn.getpeername()[0] == LOOP,
+        # Desktop creates its own empty support directory after exec.
+        # Revalidate this live child and socket, never re-use a clean
+        # startup predicate to identify a running process.
+        require(len(children) == 1 and children[0].poll() is None
+                and selected(children[0].pid, user.pw_uid) and conn.getsockname() == endpoint
+                and conn.getpeername()[0] == LOOP,
                 "unexpected live socket")
         if ROLE == "fence-chrome":
             hits = [pf.packet_count(k) for k in ("ng_vm_report", "ng_vm_new", "ng_vm_wrong", "ng_vm_tcp6")]
