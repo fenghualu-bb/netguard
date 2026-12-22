@@ -1,6 +1,6 @@
 """Hosted, signed CLI regression. Only synthetic prompts, keys and loopback TLS.
 
-One Driver survives all child launches. Interrupt it AFTER both observations on
+One ClientScope survives all child launches. Interrupt it AFTER both observations on
 a live connection and BEFORE the first byte of the Messages POST. This does not
 claim to retract a POST that has already reached a receiver.
 """
@@ -19,7 +19,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE.parent.parent)]
 from mac_cli import message_response, request, require, response, test_directory
 from cli_peer import arguments, check_socket_owner, client_env
-from channel import Denied, Driver, Receiver, fixture_tls
+from channel import Denied, Receiver, fixture_tls
+from client_session import ClientGroup, ClientScope
 from netguard import launcher
 
 
@@ -30,6 +31,8 @@ ALLOWED = ("initial", "restored")
 FAILURES = {"wrong": ("unverified observation", TRACES[:1]),
             "missing": ("unverified observation", TRACES[:1]),
             "expired": ("deadline", TRACES),
+            "peer": ("path or local hold", TRACES),
+            "stale": ("paused", ()),
             "revoked": ("path or local hold", TRACES)}
 
 
@@ -68,31 +71,51 @@ def reject_subscription_headers():
 class Guard:
     def __init__(self, a, b, context):
         self.a, self.b = a, b
-        self.driver = Driver("127.0.0.1", context, self.dial, ready=self.ready)
+        self.group = ClientGroup("127.0.0.1")
+        self.peer_site = a
+        self.peer = ClientScope(self.group, context, lambda: socket.create_connection(self.peer_site.address, 2))
+        guard = self
+
+        class ChallengedScope(ClientScope):
+            def _valid(self, epoch, deadline):
+                if guard.submitting:
+                    guard.challenge()
+                return super()._valid(epoch, deadline)
+
+        self.scope = ChallengedScope(self.group, context, self.dial)
         self.delivered = []
         self.submitted = []
         self.children = set()
 
     def dial(self):
+        if not self.submitting:
+            return socket.create_connection(self.a.address, 2)
         self.dials += 1
         require(self.dials == 1, "upstream retry")
         host, port = self.origin.address
         require(host == ("::1" if self.origin is self.b else "127.0.0.1"), "loopback only")
         return socket.create_connection((host, port), timeout=3)
 
-    def ready(self):
+    def challenge(self):
         # Driver checks readiness before dialing, before TLS, before each
         # diagnostic, and once more just before sending the POST. Trigger
         # only after the second valid response on the live TLS connection.
-        if (self.case in ("revoked", "expired")
+        if (self.case in ("revoked", "expired", "peer")
                 and len(self.origin.events) == self.offset + 2 and not self.interrupted):
             require(self.child.poll() is None, "CLI exited before the mid-session challenge")
             self.interrupted = True
             if self.case == "expired":
-                time.sleep(self.driver.budget + .05)
+                time.sleep(2.1)  # longer than the exchange deadline but shorter than the readiness lease
+            elif self.case == "peer":
+                self.peer_site = self.b
+                try:
+                    self.peer.messages(secrets.token_hex(16), "/v1/messages", "2023-06-01", b"{}")
+                except Denied as exc:
+                    require(str(exc) == "unverified observation", "peer did not observe a mismatch")
+                else:
+                    raise RuntimeError("unverified peer submitted business")
             else:
-                self.held = True
-        return not self.held
+                self.group.revoke()
 
     def exchange(self, original, tag):
         allowed = self.case in ALLOWED
@@ -107,9 +130,22 @@ class Guard:
             marker = secrets.token_hex(16).encode("ascii")
             return message_response(json.loads(body), marker.decode("ascii"))
 
+        self.submitting = False
+        self.a.fault = None
+        if self.case == "peer":
+            self.peer.recover()
+        if self.case != "stale":
+            before = len(self.a.events)
+            self.scope.recover()
+            samples = self.a.events[before:]
+            require(len(samples) == 4 and all(e[2] == "trace" for e in samples)
+                    and len({e[0] for e in samples}) == 2, "wrong recovery samples")
+        self.origin.fault = "missing" if self.case == "missing" else None
+        self.offset = len(self.origin.events)
         self.origin.messages = at_origin
+        self.submitting = True
         try:
-            mime, body = self.driver.messages(*original)
+            mime, body = self.scope.messages(secrets.token_hex(16), *original)
         except Denied as exc:
             require(not allowed and str(exc) == FAILURES[self.case][0] and marker is None,
                     "unexpected channel refusal")
@@ -118,19 +154,19 @@ class Guard:
             require(allowed and marker is not None, "business delivery without a current permission")
         events = self.origin.events[self.offset:]
         expected = TRACES + ("business",) if allowed else FAILURES[self.case][1]
-        require(self.dials == 1 and tuple(e[2] for e in events) == expected
-                and len({e[0] for e in events}) == 1 and all(e[1] == self.origin.address[0] for e in events),
+        wanted = int(self.case != "stale")
+        require(self.dials == wanted and tuple(e[2] for e in events) == expected
+                and len({e[0] for e in events}) == wanted and all(e[1] == self.origin.address[0] for e in events),
                 "receiver evidence disagrees with admission")
-        require(self.interrupted == (self.case in ("expired", "revoked")), "missing late challenge")
+        require(self.interrupted == (self.case in ("expired", "revoked", "peer")), "missing late challenge")
         return response(allowed, mime, body), marker
 
     def exercise(self, tmp, case):
         clean_runner()
         self.case = case
         self.origin = self.b if case == "wrong" else self.a
-        self.origin.fault = "missing" if case == "missing" else None
-        self.offset, self.dials = len(self.origin.events), 0
-        self.held = self.interrupted = False
+        self.dials = 0
+        self.interrupted = False
         tag = secrets.token_hex(16)
         self.submitted.append(tag.encode("ascii"))
         home, work, profile = (tmp / ("guard-" + case + "-" + suffix)
@@ -187,7 +223,7 @@ class Guard:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=4)
-        print("PASS signed CLI", case, "one checked connection, no automatic upstream retry", flush=True)
+        print("PASS signed CLI", case, "message connections", self.dials, "no automatic upstream retry", flush=True)
 
 
 def main():
@@ -198,15 +234,16 @@ def main():
     server, client = fixture_tls(tmp)
     with Receiver(server, "127.0.0.1") as a, Receiver(server, "::1") as b:
         guard = Guard(a, b, client)
-        for case in ("initial", "wrong", "missing", "expired", "revoked", "restored"):
+        for case in ("initial", "wrong", "missing", "expired", "revoked", "peer", "stale", "restored"):
             guard.exercise(tmp, case)
-    require(len(guard.children) == 6 and len(set(guard.submitted)) == 6
+    require(len(guard.children) == 8 and len(set(guard.submitted)) == 8
             and guard.delivered == [guard.submitted[0], guard.submitted[-1]],
             "recovery replayed a withheld request")
-    require(a.completed == 2 and b.completed == 0 and len(a.events) == 11 and len(b.events) == 1
+    require(a.completed == 2 and b.completed == 0 and len(a.events) == 45 and len(b.events) == 2
+            and all(e[2] == "trace" for e in b.events) and not guard.group._active
             and sum(e[2] == "business" for e in a.events + b.events) == 2,
             "unexpected final receiver evidence")
-    print("PASS six signed CLI processes: late expiry and revocation prevented POST after two valid "
+    print("PASS eight signed CLI processes: expiry, revocation and a peer mismatch prevented POST after two valid "
           "observations; recovery delivered only the fresh prompt", flush=True)
 
 
