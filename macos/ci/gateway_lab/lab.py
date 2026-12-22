@@ -15,6 +15,7 @@ CLIENT, LAN = "192.0.2.2", "192.0.2.1"
 A, B, SINK = "198.51.100.1", "198.51.100.2", "198.51.100.6"
 ALT, BACK = "198.51.100.9", "198.51.100.10"
 SITE, SECOND, SITES = "203.0.113.1", "203.0.113.2", "203.0.113.0/24"
+THIRD = "203.0.113.3"
 CLIENT6, LAN6 = "2001:db8:1::2", "2001:db8:1::1"
 WAN6, SITE6 = "2001:db8:2::1", "2001:db8:2::2"
 PORT = 24443
@@ -53,7 +54,8 @@ class Echo(socketserver.BaseRequestHandler):
 def serve():
     # Bind each literal address: a wildcard UDP socket would reply from the
     # router-facing address, which a connected client must reject.
-    for family, host in [(socket.AF_INET, SITE), (socket.AF_INET, SECOND), (socket.AF_INET6, SITE6)]:
+    for family, host in [(socket.AF_INET, SITE), (socket.AF_INET, SECOND),
+                         (socket.AF_INET, THIRD), (socket.AF_INET6, SITE6)]:
         for cls in (socketserver.ThreadingTCPServer, socketserver.ThreadingUDPServer):
             class Server(cls):
                 address_family = family
@@ -82,7 +84,7 @@ def capture(raw, packets):
             end = 54 + int.from_bytes(frame[18:20], "big")
         else:
             continue
-        if str(ipaddress.ip_address(dst)) not in (SITE, SECOND, SITE6):
+        if str(ipaddress.ip_address(dst)) not in (SITE, SECOND, THIRD, SITE6):
             continue
         if proto == 6 and not (frame[offset + 13] & 2):
             if offset + (frame[offset + 12] >> 4) * 4 >= end:
@@ -140,7 +142,7 @@ def worker():
             result = packets[:]
         elif op == "probe":
             kind, dst, bind, keep = args
-            require(dst in (SITE, SECOND, SITE6) and bind in (None, A), "invalid test endpoint")
+            require(dst in (SITE, SECOND, THIRD, SITE6) and bind in (None, A), "invalid test endpoint")
             result = probe(kind, dst, bind, sessions, keep)
         elif op == "reset":
             for s in sessions.values():
@@ -192,7 +194,7 @@ def topology(client, gateway, sink):
                           (gateway, "wan0", B + "/29"), (gateway, "wan0", A + "/32"),
                           (sink, "site0", SINK + "/29"), (gateway, "wan1", ALT + "/30"),
                           (sink, "site1", BACK + "/30"), (sink, "lo", SITE + "/32"),
-                          (sink, "lo", SECOND + "/32")):
+                          (sink, "lo", SECOND + "/32"), (sink, "lo", THIRD + "/32")):
         node.cmd(f"ip addr add {ip} dev {dev}")
     for node, dev, addr in ((client, "mac0", CLIENT6), (gateway, "lan0", LAN6),
                             (gateway, "wan0", WAN6), (sink, "site0", SITE6)):
@@ -305,6 +307,9 @@ def exercise(client, gw, sink):
         else:
             require(not arrivals, "packet escaped despite missing client reply")
 
+    from opaque_lab import exercise_opaque
+    exercise_opaque(client, gw, sink)
+
     # A successful control rules out an unusable IPv6 fixture.
     both(SITE6, CLIENT6)
     for kind in (TCP, UDP):
@@ -378,6 +383,8 @@ def exercise(client, gw, sink):
     print("PASS kernel expiry stops established and new packets without a watcher, fresh recheck restores service", flush=True)
 
     exercise_admission(fence, both)
+    import dhcp_lab
+    dhcp_lab.exercise(client, gw)
 
 
 def exercise_admission(fence, both):
@@ -468,6 +475,9 @@ def main():
     require(run(["findmnt", "-n", "-o", "PROPAGATION", "--target", "/run"]).strip() == "private",
             "refusing shared mount propagation")
     run(["mount", "-t", "tmpfs", "-o", "nodev,noexec,nosuid", "tmpfs", "/run"])
+    from pathlib import Path as LocalPath
+    here = LocalPath(__file__).resolve().parent
+    sys.path[:0] = [str(here.parents[1]), str(here)]
     client, gw, sink = Node(), Node(), Node()
     topology(client, gw, sink)
     try:
