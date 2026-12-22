@@ -8,11 +8,34 @@ LOG="$ROOT/netguard.log"
 
 stamp() { /bin/date '+%Y-%m-%d %H:%M:%S'; }
 
+# Keep the actual rules in sync with pfrules.render(DEFAULTS, 0, 20, strict={"mode": "blocked"}).
+# Never depend on a saved permission, the disk being writable, or a working Python.
+strict_closed_rules() {
+    /bin/cat <<'RULES'
+pass out quick on lo0 all no state label "ng_loopback"
+block return out quick inet from ! 198.18.0.0/16 to { 160.79.104.0/23, 153.61.224.0/22 } label "ng_anthropic"
+block return out quick inet6 from ! fdfe:dcba:9876::/48 to { 2607:6bc0::/48 } label "ng_anthropic"
+block drop in quick on ! lo0 all label "ng_strict_closed"
+block return out quick all label "ng_block_all"
+RULES
+}
+
 # Pure file checks only. Never load a half-applied policy before Python has
 # reconciled an interrupted enable, rollback or release.
 boot_marker() {
+    # This durable marker precedes ALL changes to state, including a timed pause.
+    if [ -e "$1/strict.required" ] || [ -L "$1/strict.required" ]; then
+        printf '%s\n' 'label "ng_strict_closed"'
+        return 0
+    fi
     state="$1/state.json"
     rules="$1/anchor.rules"
+    # A torn snapshot must not make a cached strict permit look like an ordinary kill switch.
+    if /usr/bin/grep -Eq '"strict"[[:space:]]*:' "$state" 2>/dev/null ||
+            { [ -f "$rules" ] && /usr/bin/grep -Fq 'label "ng_strict_' "$rules"; }; then
+        printf '%s\n' 'label "ng_strict_closed"'
+        return 0
+    fi
     [ -f "$state" ] && [ -f "$rules" ] || return 1
     [ "$(/usr/bin/plutil -extract killswitch raw -expect bool -o - "$state" 2>/dev/null)" = true ] || return 1
     /usr/bin/grep -Eq '^  "pending": null,?$' "$state" || return 1
@@ -32,7 +55,14 @@ boot_marker() {
 }
 
 if marker=$(boot_marker "$ROOT"); then
-    if ! /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | /usr/bin/grep -Fq "$marker"; then
+    if [ "$marker" = 'label "ng_strict_closed"' ]; then
+        # Always replace the anchor. A matching label alone cannot establish a closed policy.
+        if strict_closed_rules | /sbin/pfctl -a "$ANCHOR" -f - >/dev/null 2>&1; then
+            echo "$(stamp) [boot] 已加载高级防护的静态阻断规则，等待后台核验" >> "$LOG"
+        else
+            echo "$(stamp) [boot] 静态阻断规则加载失败，等待后台重试" >> "$LOG"
+        fi
+    elif ! /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | /usr/bin/grep -Fq "$marker"; then
         # pfctl prints a generic "-f could flush rules" notice even for an anchor; log it only on failure.
         if err=$(/sbin/pfctl -a "$ANCHOR" -f "$ROOT/anchor.rules" 2>&1); then
             echo "$(stamp) [boot] 已在 Python 启动前重新加载断网保护规则" >> "$LOG"

@@ -7,6 +7,7 @@ from . import config, direct as domains, events
 
 CONFIRM = 2
 EXIT_TTL = 30
+STRICT_TTL = 7
 IMMEDIATE = frozenset(("egress", "egress_claude", "proxy_down", "anthropic_moved", "unverified"))
 MANUAL = frozenset(("egress", "egress_claude", "exit_changed", "anthropic_moved", "pf_bypass", "claude_path"))
 AUTO_RELEASE_CODES = frozenset(("proxy_down", "core", "tun"))
@@ -36,6 +37,13 @@ def status_view(status, now):
     if not isinstance(guard, dict):
         return None
     phase = status.get("phase")
+    strict = status.get("strict") or {}
+    if not isinstance(strict, dict):
+        return None
+    if strict.get("mode") == "active" and not (
+            fresh(strict.get("verified_at"), now) and now - strict["verified_at"] < STRICT_TTL):
+        return dict(status, phase="unverified", observations={}, flow_authorized=False,
+                    strict=dict(strict, available=False, reason="高级防护授权已过期"))
     if guard.get("check_error"):
         phase = "degraded"
     elif phase in ("protected", "isolated") and not fresh(status.get("updated_at"), now):
@@ -164,14 +172,28 @@ def phase(state, guard, integrity, now):
 def flow_grant(state, guard, cfg, stamp, now):
     """Only a clean sampler tick may grant new flows. Heartbeats cannot renew it."""
     obs = guard["observations"]
+    strict = state.get("strict") or {}
+    if "strict" in state:
+        if not isinstance(strict, dict) or strict.get("mode") not in ("paused", "active"):
+            return None
+        since = strict.get("since")
+        if type(since) not in (int, float) or not 0 <= now - since < (
+                STRICT_TTL if strict["mode"] == "active" else 900):
+            return None
+        if strict["mode"] == "active" and not (
+                strict.get("target") == obs.get("egress") == obs.get("claude_egress")
+                and obs.get("egress_checked") is True and obs.get("egress_ok") is True
+                and state.get("dns_block") and not state.get("direct")
+                and obs.get("checked_at") == int(since)):
+            return None
     if (stamp is None or state.get("pending") is not None or guard["manual_required"]
             or guard["bad_streak"] or guard["strikes"] or guard["check_error"] is not None
             or obs.get("policy_key") != config_key(cfg)
             or not config.ip_in_whitelist(obs.get("claude_egress"), cfg["whitelist"])
-            or obs.get("egress_checked") is not check_ordinary(cfg)
+            or obs.get("egress_checked") is not (strict.get("mode") == "active" or check_ordinary(cfg))
             or (check_ordinary(cfg) and not config.ip_in_whitelist(obs.get("egress"), cfg["whitelist"]))
             or obs.get("checked_at") != guard["last_verified"]
             or phase(state, guard, obs.get("integrity") or {}, now) != "protected"):
         return None
-    return {"version": 1, "verified": guard["last_verified"], "ttl": EXIT_TTL,
+    return {"version": 1, "verified": guard["last_verified"], "ttl": STRICT_TTL if strict.get("mode") == "active" else EXIT_TTL,
             "config": ":".join(str(field) for field in stamp)}

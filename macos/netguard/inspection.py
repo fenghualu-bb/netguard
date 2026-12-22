@@ -54,7 +54,7 @@ class Inspector:
     def because(why):
         return "（%s）" % why if why else ""
 
-    def observe(self, state, integ=None, require=False, *, review=None, continuity=False):
+    def observe(self, state, integ=None, require=False, *, review=None, continuity=False, strict_pair=None):
         f = []
         obs = {"checked_at": int(self.clock())}
         cfg = self.cfg
@@ -84,7 +84,11 @@ class Inspector:
             obs.update(egress=None, egress_ok=False, claude_egress=None, claude_egress_ok=False)
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
         else:
-            if continuity:
+            if strict_pair is not None:
+                if review or continuity or state["claude_block"] or not require or not proxy_up:
+                    raise ValueError("invalid strict snapshot")
+                ip = strict_pair  # exact HTTPS pair already measured on this path
+            elif continuity:
                 # Ordinary egress is informational in this policy. Bound it
                 # so a broken third-party site cannot stall the watchdog.
                 ip = self.probes.egress(cfg["check_url"], max_time=2)
@@ -121,6 +125,8 @@ class Inspector:
                 cip, cwhy = None, "核验期间 TUN 或路由发生变化"
                 self._invalidate(obs, cwhy)
                 f.append(events.finding("tun", cwhy))
+            elif strict_pair is not None:
+                cip, cwhy = strict_pair, None
             elif review is not None:
                 cip = review.sample.ip or None
                 cwhy = review.sample.reason if not cip else None

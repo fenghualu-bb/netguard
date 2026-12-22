@@ -5,10 +5,10 @@ import os
 import sys
 import time
 
-from . import VERSION, config, events, paths, policy, util
+from . import VERSION, config, events, paths, policy, state as snapshots, strict, util
 from .service import Service, UserError
 
-ROOT_COMMANDS = {"enable", "disable", "release", "guard-on", "guard-off", "isolate", "unisolate",
+ROOT_COMMANDS = {"strict", "strict-watch", "enable", "disable", "release", "guard-on", "guard-off", "isolate", "unisolate",
                  "recover", "watch", "verify", "refresh", "whitelist", "drill", "proxy-down", "cleanup"}
 
 
@@ -34,6 +34,13 @@ def print_status(status, out=print):
     label = {"initializing": "等待首次核验", "protected": "核验通过", "unverified": "出口待核验",
              "isolated": "隔离已核验", "degraded": "保护未完整核验", "off": "保护未全部开启"}
     out("  防护状态  " + label.get(phase, "未知"))
+    advanced = status.get("strict") or {}
+    if advanced:
+        name = advanced.get("mode")
+        description = {"off": "已关闭", "paused": "已暂停", "blocked": "已请求整机阻断"}.get(name, "待核验")
+        if name == "active" and phase == "protected" and status.get("flow_authorized"):
+            description = "固定出口核验通过"
+        out("  高级防护  %s %s" % (description, advanced.get("reason") or ""))
     if guard.get("check_error"):
         out("  " + guard["check_error"])
     obs = status.get("observations") or {}
@@ -83,6 +90,12 @@ def print_status(status, out=print):
             status.get("direct_block"), evidence))
     else:
         out("  代理断开时：整机断网（只剩局域网）")
+    advanced = status.get("strict")
+    if advanced:
+        out("  高级防护：%s   目标 %s   %s" % (
+            {"off": "关", "active": "固定出口", "paused": "暂停，剩余 %d 秒" % advanced["remaining"],
+             "blocked": "已请求整机阻断"}.get(advanced["mode"], "未确认"),
+            advanced.get("target") or "未登记", advanced.get("reason", "")))
     cl = status.get("claude") or {}
     last = cl.get("last_cleanup") or {}
     out("  Claude 进程：%s 个（桌面版%s）   退出后清理：%s%s" % (
@@ -108,10 +121,36 @@ def print_status(status, out=print):
     return 0
 
 
+def _init_config():
+    state, _ = snapshots.read()
+    if strict.mode(state) != "off":
+        raise UserError("高级防护正在运行或待核实。")
+    if os.path.exists(paths.CONFIG):
+        raw = util.read_json(paths.CONFIG, None)
+        migrated, changes = config.migrate(raw)
+        if changes:
+            util.write_text(paths.CONFIG + ".bak-v1", json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+            config.save(migrated)
+            print("已升级配置（旧文件备份为 config.json.bak-v1）：" + "；".join(changes))
+        else:
+            config.load()  # validates the kept configuration
+            print("保留现有配置 %s" % paths.CONFIG)
+        return 0
+    cfg = config.validate({})
+    user = os.environ.get("NETGUARD_INSTALL_USER") or ""
+    cfg["whitelist"] = config.claudeguard_whitelist(user) if user else []
+    config.save(cfg)
+    print("已写入默认配置，从 ClaudeGuard 导入白名单 %d 项。" % len(cfg["whitelist"]))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="netguard", description="NetGuard for macOS %s" % VERSION)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("status", help="显示状态").add_argument("--json", action="store_true")
+    sub.add_parser("strict", help="固定出口高级防护，暂停 15 分钟或只关闭高级层").add_argument(
+        "op", choices=("on", "off", "pause", "enroll"))
+    sub.add_parser("strict-watch", help="独立监测固定出口的核验时效")
     launch = sub.add_parser("launch", help="以当前用户核验后启动 Claude 桌面版或受限的原生 Claude Code")
     launch.add_argument("target", choices=("desktop", "code"))
     launch.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -156,23 +195,12 @@ def main(argv=None):
         if not _is_root():
             print("需要 sudo", file=sys.stderr)
             return 2
-        if os.path.exists(paths.CONFIG):
-            raw = util.read_json(paths.CONFIG, None)
-            migrated, changes = config.migrate(raw)
-            if changes:
-                util.write_text(paths.CONFIG + ".bak-v1", json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
-                config.save(migrated)
-                print("已升级配置（旧文件备份为 config.json.bak-v1）：" + "；".join(changes))
-            else:
-                config.load()  # validates the kept configuration
-                print("保留现有配置 %s" % paths.CONFIG)
-            return 0
-        cfg = config.validate({})
-        user = os.environ.get("NETGUARD_INSTALL_USER") or ""
-        cfg["whitelist"] = config.claudeguard_whitelist(user) if user else []
-        config.save(cfg)
-        print("已写入默认配置，从 ClaudeGuard 导入白名单 %d 项。" % len(cfg["whitelist"]))
-        return 0
+        try:
+            with util.StateLock():
+                return _init_config()
+        except (UserError, snapshots.SnapshotError, config.ConfigError, util.CommandError, OSError) as exc:
+            print("配置未修改，%s" % exc, file=sys.stderr)
+            return 1
     if command == "events":
         for e in events.read(args.n):
             print("%s [%s/%s] %s" % (_fmt_time(e.get("ts")), e.get("type"), e.get("severity"), e.get("summary")))
@@ -199,74 +227,117 @@ def main(argv=None):
         return 2
 
     try:
-        svc = Service()
-        if command == "enable":
-            svc.enable()
-        elif command == "disable":
-            svc.disable()
-        elif command == "release":
-            svc.release()
-        elif command == "guard-on":
-            svc.set_guard(True)
-        elif command == "guard-off":
-            svc.set_guard(False)
-        elif command == "isolate":
-            svc.isolate()
-        elif command == "unisolate":
-            svc.unisolate()
-        elif command == "recover":
-            svc.recover()
-        elif command == "verify":
-            return 0 if svc.verify() else 1
-        elif command == "refresh":
-            svc.tick()
-            return print_status(svc.write_status())
-        elif command == "whitelist":
-            if args.op in ("add", "remove", "sync-claudeguard") and not args.value:
-                raise UserError("请给出要操作的地址")
-            svc.whitelist(args.op, args.value)
-        elif command == "proxy-down":
-            svc.set_proxy_down(args.policy)
-        elif command == "cleanup":
-            svc.set_cleanup(args.policy)
-        elif command == "drill":
-            if svc.read_state().get("direct"):
-                raise UserError("断线演练用于“整机断网”模式；直连模式请按 ACCEPTANCE.md 的直连模式验收项手动验证。")
-            from .drill import Drill
-            result = Drill(svc).run()
-            print("—— 断线演练结果 ——")
-            print("断开期间采样 %d 次；公网请求成功 %d 次（其中非白名单出口 %d 次）"
-                  % (result["down_samples"], result["public_succeeded_while_down"], result["real_ip_leaks"]))
-            print("断开期间局域网网关可达 %d/%d 次" % (result["gateway_ok_while_down"], result["gateway_samples"]))
-            print("TUN 消失后 %s 秒触发锁定" % result["lockdown_after_seconds"])
-            print("重新打开 FlClash 后 %s 秒恢复网络%s" % (result["network_back_after_seconds"],
-                                                      "；已自动执行紧急恢复（断网保护已关闭，需重新 enable）" if result["rescued"] else ""))
-            print("记录文件：%s" % result["log"])
-            print("结论：%s" % ("通过" if result["passed"] else "未通过"))
-            if not result["rescued"]:
-                print("Claude 现在处于锁定（这是演练的预期结果），确认无误后运行 release 解除。")
-            return 0 if result["passed"] else 1
-        elif command == "watch":
-            util.log("watch 启动", "watch")
-            from .route_events import RouteEvents
-            listener = RouteEvents.open()
-            try:
-                svc.watch(route_events=listener)
-            finally:
-                if listener:
-                    listener.close()
-        try:
-            if command not in ("watch",):
-                svc.write_status()
-        except Exception:
-            pass
-        return 0
+        if command == "strict-watch":
+            return strict.watchdog()
+        if command == "watch":
+            return _dispatch(args)
+        # Keep long preflights, physical diagnostics and a disconnection drill
+        # mutually exclusive with activation, without starving the sampler.
+        with util.StateLock(strict.path("admin.lock"), timeout=0):
+            if command == "strict":
+                # An update can replace this CLI and its watchdog. Acquire its
+                # nonblocking lock before enrollment and all mode transitions.
+                from . import updater
+                with updater.update_lock() as acquired:
+                    if not acquired:
+                        raise UserError("更新任务尚未结束，高级防护设置未更改。")
+                    return _dispatch(args)
+            return _dispatch(args)
     except Exception as exc:
         from .drill import DrillAbort
-        if isinstance(exc, (UserError, config.ConfigError, util.CommandError, DrillAbort)):
+        if isinstance(exc, (UserError, strict.Refused, config.ConfigError,
+                            util.CommandError, snapshots.SnapshotError, DrillAbort)):
             util.log("拒绝/失败：%s" % exc, command)
             print("失败：%s" % exc, file=sys.stderr)
             return 1
         util.log("错误：%r" % exc, command)  # unexpected
         print("错误：%r" % exc, file=sys.stderr)
         return 1
+
+
+def _dispatch(args):
+    command = args.command
+    svc = Service()
+    if command not in ("watch", "strict", "recover"):
+        # Offline recovery also handles corrupt legacy state under its own lock.
+        # These preflight checks also apply to the root control socket. The
+        # service must repeat them after acquiring the state writer lock.
+        svc._require_admin_mode(release=command == "release")
+    if command == "strict":
+        if args.op == "enroll":
+            strict.enroll(svc, sys.stdin.readline(66).strip())
+            print("固定目标校验值已登记，原策略保持不变。")
+        else:
+            try:
+                strict.change(svc, args.op)
+            except Exception:
+                # A failed activation can already have committed a lockdown.
+                # Never leave the prior, green view waiting for a normal tick.
+                try:
+                    svc.write_status()
+                except Exception:
+                    pass
+                raise
+            print({"on": "已启用固定出口高级防护", "pause": "已暂停高级防护 15 分钟，到期阻断",
+                   "off": "已关闭高级防护，保留基础保护和原防护锁"}[args.op])
+    elif command == "enable":
+        svc.enable()
+    elif command == "disable":
+        svc.disable()
+    elif command == "release":
+        svc.release()
+    elif command == "guard-on":
+        svc.set_guard(True)
+    elif command == "guard-off":
+        svc.set_guard(False)
+    elif command == "isolate":
+        svc.isolate()
+    elif command == "unisolate":
+        svc.unisolate()
+    elif command == "recover":
+        svc.recover()
+    elif command == "verify":
+        return 0 if svc.verify() else 1
+    elif command == "refresh":
+        svc.tick()
+        return print_status(svc.write_status())
+    elif command == "whitelist":
+        if args.op in ("add", "remove", "sync-claudeguard") and not args.value:
+            raise UserError("请给出要操作的地址")
+        svc.whitelist(args.op, args.value)
+    elif command == "proxy-down":
+        svc.set_proxy_down(args.policy)
+    elif command == "cleanup":
+        svc.set_cleanup(args.policy)
+    elif command == "drill":
+        if svc.read_state().get("direct"):
+            raise UserError("断线演练用于“整机断网”模式；直连模式请按 ACCEPTANCE.md 的直连模式验收项手动验证。")
+        from .drill import Drill
+        result = Drill(svc).run()
+        print("—— 断线演练结果 ——")
+        print("断开期间采样 %d 次；公网请求成功 %d 次（其中非白名单出口 %d 次）"
+              % (result["down_samples"], result["public_succeeded_while_down"], result["real_ip_leaks"]))
+        print("断开期间局域网网关可达 %d/%d 次" % (result["gateway_ok_while_down"], result["gateway_samples"]))
+        print("TUN 消失后 %s 秒触发锁定" % result["lockdown_after_seconds"])
+        print("重新打开 FlClash 后 %s 秒恢复网络%s" % (result["network_back_after_seconds"],
+                                                  "；已自动执行紧急恢复（断网保护已关闭，需重新 enable）" if result["rescued"] else ""))
+        print("记录文件：%s" % result["log"])
+        print("结论：%s" % ("通过" if result["passed"] else "未通过"))
+        if not result["rescued"]:
+            print("Claude 现在处于锁定（这是演练的预期结果），确认无误后运行 release 解除。")
+        return 0 if result["passed"] else 1
+    elif command == "watch":
+        util.log("watch 启动", "watch")
+        from .route_events import RouteEvents
+        listener = RouteEvents.open()
+        try:
+            svc.watch(route_events=listener)
+        finally:
+            if listener:
+                listener.close()
+    try:
+        if command not in ("watch",):
+            svc.write_status()
+    except Exception:
+        pass
+    return 0

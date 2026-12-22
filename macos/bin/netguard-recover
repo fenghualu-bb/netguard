@@ -8,24 +8,72 @@ ROOT=/Library/NetGuard
 ANCHOR='com.apple/zz.NetGuard'
 LABEL=com.netguard.daemon
 PLIST=/Library/LaunchDaemons/$LABEL.plist
+STRICT_LABEL=com.netguard.strict
+STRICT_PLIST=/Library/LaunchDaemons/$STRICT_LABEL.plist
 
 if [ "$(/usr/bin/id -u)" != "0" ]; then
     echo "需要管理员权限，请运行：sudo $0 $*"
     exit 2
 fi
 
-echo "1/4 停止 NetGuard 后台（避免它在恢复过程中重新加载规则）……"
-/bin/launchctl bootout system/$LABEL 2>/dev/null || true
+case "${1:-}" in
+    ""|--stop) ;;
+    *) echo "未知参数，未改动保护。"; exit 2 ;;
+esac
 
-echo "2/4 移除 NetGuard 的 pf 规则（只清它自己的锚点 ${ANCHOR}）……"
-/sbin/pfctl -a "$ANCHOR" -F rules 2>/dev/null || true
-token=$(/bin/cat "$ROOT/pf-token" 2>/dev/null)
-if [ -n "$token" ]; then
-    /sbin/pfctl -X "$token" >/dev/null 2>&1 || true
+strict_required() {
+    [ -e "$ROOT/strict.required" ] || [ -L "$ROOT/strict.required" ] ||
+        /usr/bin/grep -Eq '"strict"[[:space:]]*:' "$ROOT/state.json" 2>/dev/null
+}
+confirmed=0
+if strict_required; then
+    # --stop belongs to uninstall. It must never double as consent to remove a strict gate.
+    if [ "${1:-}" = "--stop" ]; then
+        echo "高级防护仍开启，请先手动关闭高级防护。"
+        exit 1
+    fi
+    echo "危险：紧急恢复会移除高级防护与基础断网保护，并解除 NetGuard 的 Claude 锁定。"
+    echo "流量可能直接使用真实 IP。请先退出浏览器和 Claude。若只需暂时解除高级防护，请取消并在菜单中暂停 15 分钟。"
+    printf '如确认全部移除，请输入 RECOVER 后按回车，其他输入取消：'
+    if ! IFS= read -r answer || [ "$answer" != RECOVER ]; then
+        echo "已取消，未改动保护。"
+        exit 1
+    fi
+    confirmed=1
 fi
-/bin/rm -f "$ROOT/pf-token" "$ROOT/anchor.rules"
 
-echo "3/4 记录：断网保护已关闭、Claude 隔离与锁定已解除……"
+if [ -d "$ROOT" ]; then
+    # Wait for an in-flight administrator command, then prevent new ones from arming.
+    exec 8>>"$ROOT/maintenance.lock"
+    /usr/bin/lockf -s -t 15 8 || { echo "其他维护仍在运行，未改动保护。"; exit 1; }
+    exec 7>>"$ROOT/strict.admin.lock"
+    /usr/bin/lockf -s -t 15 7 || { echo "管理员操作仍在运行，请稍后重试。"; exit 1; }
+    exec 9>>"$ROOT/state.lock"
+    /usr/bin/lockf -s -t 30 9 || { echo "等待保护操作结束超时，请稍后重试。"; exit 1; }
+    if strict_required && [ "$confirmed" -ne 1 ]; then
+        echo "高级防护状态已改变，已取消恢复。"
+        exit 1
+    fi
+    trap '/bin/rm -f "$ROOT/strict.maintenance"' EXIT
+    trap 'exit 1' HUP INT TERM
+    (umask 077; : > "$ROOT/strict.maintenance") || exit 1
+fi
+
+stop_job() {
+    /bin/launchctl bootout "system/$1" 2>/dev/null || true
+    tries=0
+    while /bin/launchctl print "system/$1" >/dev/null 2>&1; do
+        if [ "$tries" -ge 50 ]; then echo "无法确认 $1 已停止，未移除规则。"; exit 1; fi
+        /bin/sleep 0.1
+        tries=$((tries + 1))
+    done
+}
+
+echo "1/4 停止 NetGuard 后台和高级防护独立监测……"
+stop_job "$STRICT_LABEL"
+stop_job "$LABEL"
+
+echo "2/4 记录关闭基础断网保护与高级防护，并解除 NetGuard 的 Claude 锁定……"
 if [ -d "$ROOT" ]; then
     # Replace even a corrupt guard export. Preserve an explicit guard-off setting.
     enabled=$(/usr/bin/plutil -extract guard.enabled raw -expect bool -o - "$ROOT/state.json" 2>/dev/null) ||
@@ -52,6 +100,23 @@ EOF
     [ "$?" -eq 0 ] || exit 1
     /bin/mv -f "$ROOT/state.json.recover" "$ROOT/state.json"
     ) || { echo "急救状态写入失败，保持后台停止，请检查磁盘空间和权限。"; exit 1; }
+fi
+
+echo "3/4 移除 NetGuard 的 pf 规则（只清它自己的锚点 ${ANCHOR}）……"
+if ! /sbin/pfctl -a "$ANCHOR" -F rules >/dev/null 2>&1; then
+    echo "无法移除 NetGuard 规则，保留高级防护标记，请检查后重试。"
+    exit 1
+fi
+token=$(/bin/cat "$ROOT/pf-token" 2>/dev/null)
+if [ -n "$token" ]; then
+    /sbin/pfctl -X "$token" >/dev/null 2>&1 || true
+fi
+if [ -d "$ROOT" ]; then
+    # Keep strict.target and the original whitelist. No old lease or heartbeat may survive.
+    /bin/rm -f "$ROOT/pf-token" "$ROOT/anchor.rules" "$ROOT/strict.heartbeat" \
+        "$ROOT/strict.peers" "$ROOT/strict.fault" || exit 1
+    /bin/rm -f "$ROOT/strict.required" || exit 1
+    exec 9>&-
     printf '{"ts": %s, "source": "NetGuard", "type": "recover", "severity": "低", "summary": "执行了紧急恢复（脚本）：已移除 NetGuard 的 pf 规则并关闭断网保护", "reasons": [], "detail": null}\n' \
         "$(/bin/date +%s)" >> "$ROOT/events.jsonl" 2>/dev/null
     echo "$(/bin/date '+%Y-%m-%d %H:%M:%S') [recover] 紧急恢复（脚本）" >> "$ROOT/netguard.log" 2>/dev/null
@@ -59,16 +124,25 @@ fi
 
 if [ "${1:-}" = "--stop" ]; then
     echo "4/4 按要求保持 NetGuard 后台停止。重新启动：sudo launchctl bootstrap system $PLIST"
-elif [ -f "$PLIST" ]; then
-    echo "4/4 重新启动 NetGuard 后台（只做检查，断网保护已关闭，不会再拦网络）……"
-    /bin/launchctl bootstrap system "$PLIST" 2>/dev/null || true
+else
+    echo "4/4 重新启动后台和独立监测（断网保护仍关闭）……"
+    for job in "$PLIST" "$STRICT_PLIST"; do
+        if [ -f "$job" ] && ! /bin/launchctl bootstrap system "$job"; then
+            echo "规则已移除，但后台未能完整启动，请检查 $job"
+            exit 1
+        fi
+    done
 fi
 
-left=$(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')
+if ! left=$(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null); then
+    echo "无法读取 NetGuard 规则，恢复结果待确认。"
+    exit 1
+fi
 echo
-if [ "$left" = "0" ]; then
+if [ -z "$left" ]; then
     echo "完成：NetGuard 的断网规则已全部移除。"
 else
-    echo "警告：锚点里仍有 $left 条规则，请把这段输出发给维护者。"
+    echo "警告：锚点里仍有规则，恢复结果待确认。"
+    exit 1
 fi
 echo "如果仍不能上网，原因不在 NetGuard：检查 FlClash 是否在运行、系统设置里的 DNS/代理，或重启 FlClash。"

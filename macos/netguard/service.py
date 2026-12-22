@@ -18,7 +18,7 @@ import time
 
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
-from . import continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
+from . import strict, continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -311,26 +311,40 @@ class Service:
 
     def integrity(self, state, fp=None):
         direct = bool(state.get("direct"))
+        extra = {"strict": strict.rules(state, self.clock()) or "off"} if "strict" in state or strict.required() else {}
         result = self.pf.integrity(state.get("rules_fp") if fp is None else fp, direct=direct,
                                    direct_block=self.direct_block(state) if direct else None,
-                                   isolate=bool(state["claude_block"]), addresses=state.get("iso_addresses"))
+                                   isolate=bool(state["claude_block"]), addresses=state.get("iso_addresses"), **extra)
         if state["claude_block"] and state.get("iso_unverified"):
             result.update(complete=False, resolution_failed=True)
         return result
 
     def apply_rules(self, core_gid, state=None):
         state = state if state is not None else self.read_state()
+        fence = strict.rules(state, self.clock())
         text = pfrules.render(self.cfg, 0, core_gid, dns_block=bool(state.get("dns_block")),
                               isolate=bool(state.get("claude_block")), direct=bool(state.get("direct")),
-                              direct_block=self.direct_block(state))
-        self.pf.load(text)
+                              direct_block=self.direct_block(state), strict=fence)
+        with strict.pf_lock():
+            if fence != strict.rules(state, self.clock()):
+                raise strict.Refused("高级防护在规则切换前发生变化")
+            self.pf.load(text)
+            if fence:
+                self.pf.revoke_strict_states()
         if state.get("direct"):
             self.pf.set_direct_table(self.direct_block(state))  # a reload does not reset the table
-        util.write_text(paths.ANCHOR_FILE, text, mode=0o644)
+        # Never persist a replayable permit or the first-hop addresses here.
+        saved = (pfrules.render(self.cfg, 0, core_gid, strict={"mode": "blocked"})
+                 if fence else text)
+        util.write_text(paths.ANCHOR_FILE, saved, mode=0o644)
         token = self.pf.acquire_token(self.read_token())
         self.write_token(token)
         if state.get("claude_block"):
-            self.fill_claude_table(state, reloaded=True)
+            if fence and fence["mode"] == "blocked":
+                if state.get("iso_addresses"):
+                    self.pf.set_claude_table(state["iso_addresses"])
+            else:
+                self.fill_claude_table(state, reloaded=True)
         else:
             state.pop("iso_addresses", None)
             state.pop("iso_unverified", None)
@@ -343,6 +357,8 @@ class Service:
         # An acknowledgement from pfctl is insufficient. Read back the actual
         # mode and both tables. A missing isolated table is retried separately.
         check = self.integrity(state, fp)
+        if fence and (not check["main_anchor_ref"] or self.pf.foreign_permits(strict=True)):
+            raise pfrules.PFError("高级防护主规则引用缺失或存在额外许可")
         if not check["rules_match"] or check.get("read_error") or not check["pf_enabled"] or not self.token_live():
             raise pfrules.PFError("规则加载后未能确认防火墙模式、地址表或启用引用")
         return fp
@@ -404,7 +420,38 @@ class Service:
             return "；TUN 内同时拒绝 Claude 域名的 %d 个代理地址" % count
         return "，隔离地址表未核实"
 
-    def remove_rules(self):
+    def _require_admin_mode(self, state=None, *, release=False):
+        """Re-evaluate *under StateLock* after queuing and before any relaxation.
+
+        Even a live pause keeps the base policy immutable. Its only exception
+        is the existing checked, explicit release of Claude isolation.
+        """
+        if state is None:
+            state = self.read_state()
+        mode = strict.mode(state)
+        if mode == "off":
+            return
+        if release and mode == "paused":
+            now = self.clock()
+            if strict.current(state["strict"], now) and strict.alive(now):
+                return
+        raise UserError("高级防护未关闭，无法更改基础保护。仅在有效暂停期间可核验解除 Claude 锁定。")
+
+    def remove_rules(self, *, recovery=False):
+        try:
+            self._require_admin_mode()
+        except snapshots.SnapshotError:
+            # Preserve legacy offline recovery for corrupt snapshots only
+            # where neither disk nor the kernel indicates strict operation.
+            raw = util.read_json(paths.STATE)
+            if (not recovery or any(os.path.lexists(strict.path(name)) for name in ("target", "required", "fault"))
+                    or (isinstance(raw, dict) and "strict" in raw)):
+                raise UserError("保护记录损坏，无法排除高级防护，保留规则。") from None
+            try:
+                if "ng_strict_" in self.pf.anchor_rules():
+                    raise UserError("检测到高级防护规则，保留阻断。")
+            except pfrules.PFError:
+                raise UserError("无法确认现有规则，保留阻断。") from None
         self.pf.flush()
         self.pf.drop_claude_table()
         self.pf.drop_direct_table()
@@ -543,6 +590,8 @@ class Service:
         after joining another Wi-Fi), LAN DNS is reopened, which leaks only queried names to the
         router, never the real IP to Anthropic. Recorded and notified; `enable` tries strict again.
         """
+        if strict.required():
+            return False
         if not (state.get("killswitch") and state.get("dns_block") and self.cfg["block_lan_dns"] == "auto"):
             return False
         core = obs.get("core") or {}
@@ -593,10 +642,16 @@ class Service:
                         key="exempt-" + ",".join(sorted(new)), every=3600)
 
     def tick(self):
+        if (strict.required() or "strict" in self.read_state()) and strict.sample(self):
+            self._fast_finding = self._timeout_recovery = None
+            self._path_changed = False
+            return self.read_guard()
         started = self.clock()
         with util.StateLock():
             self.reload_config()
             state, guard, issued = snapshots.read_with_grant()
+            if strict.mode(state) not in ("off", "paused"):
+                return guard  # a concurrent admin armed the gate
             was_waiting = bool(guard["observations"].get("continuity_pending"))
             if state.pop("timeout_review_until", None) is not None:
                 # The lock owner never leaves a review outstanding between
@@ -774,7 +829,7 @@ class Service:
                     events.add("recovered", "Claude 出口和防护已重新核验，可通过 NetGuard 启动")
             return guard
 
-    def _publish_decision(self, state, guard, *, review=None):
+    def _publish_decision(self, state, guard, *, review=None, previous_strict=None):
         """Recheck the live path after bookkeeping, at the single grant writer."""
         now = self.clock()
         obs = guard["observations"]
@@ -786,6 +841,8 @@ class Service:
             if review and (changed or not review.valid() or review.remaining() <= 0):
                 return False
             if changed:
+                if "strict" in state and state["strict"].get("mode") == "active":
+                    return False
                 if not self._confirm_outage(state, obs, changed):
                     changed.append(events.finding("unverified", "发布前核验失效"))
                 guard.update(last_verified=0, last_findings=[x["text"] for x in changed])
@@ -801,6 +858,13 @@ class Service:
             else:
                 self._resample = True
             return
+        if grant and "strict" in state:
+            rec = state["strict"]
+            if (strict.mode(state) not in ("active", "paused") or not strict.alive(self.clock())
+                    or not strict.current(rec, self.clock())
+                    or (previous_strict is not None and not strict.current(previous_strict, self.clock()))
+                    or grant != policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, self.clock())):
+                return False
         snapshots.commit(state, guard, flow_grant=grant)
         return bool(grant)
 
@@ -1040,6 +1104,7 @@ class Service:
         """Single gate for manual unlock, real-IP exit and automatic recovery.
         The on-disk state keeps enforcing isolation until verified commit.
         """
+        self._require_admin_mode(state, release=kind == "release")
         if not state["killswitch"] or state["pending"]:
             raise UserError("断网保护未开启或正在切换，拒绝解除隔离")
         if self._config_error:
@@ -1071,6 +1136,7 @@ class Service:
                 events.add("release_refused", "解除被拒绝，保持隔离", findings)
             raise UserError("仍有异常，保持隔离：" + "；".join(guard["last_findings"]))
 
+        self._require_admin_mode(state, release=kind == "release")
         target = dict(state, claude_block=False)
         released = dict(guard)
         policy.clear(released)
@@ -1085,14 +1151,22 @@ class Service:
                     or (retry and not self._recheck_current(retry))
                     or not policy.verified(obs, self.clock()) or self._config_stamp() != self._cfg_stamp):
                 raise UserError("核验期间网络或设置发生变化，保持隔离")
+            self._require_admin_mode(state, release=kind == "release")
             snapshots.commit(target, released)
         except Exception as exc:
             # Compensate even when the final disk write failed. A process death
             # here also leaves the old committed state for startup reconciliation.
             try:
-                self.refresh_rules(state)
+                try:
+                    self._require_admin_mode(state, release=kind == "release")
+                except UserError:
+                    # A pause ended during verification. Never replay the
+                    # earlier, more permissive base rules as compensation.
+                    strict.emergency(self.pf)
+                else:
+                    self.refresh_rules(state)
             except Exception as restore:
-                util.log("隔离恢复待重试：%s" % restore, "watch")
+                util.log("隔离恢复待重试：%s" % type(restore).__name__, "watch")
             raise UserError("解除未完成，保留隔离并重新核验：%s" % exc) from exc
         guard.update(released)
         state.clear()
@@ -1156,6 +1230,21 @@ class Service:
                 self._timeout_recovery = None
         stamp = self._cfg_stamp if self._config_stamp() == self._cfg_stamp else None
         status = reporting.project(state, guard, issued, self.cfg, stamp, integ, self.clock(), details)
+        status["strict"] = strict.status(self, state, guard, self.clock())
+        if status["strict"]["mode"] == "active":
+            status["exit_check"] = "both"
+            status["interval"] = 3
+            status["verification_ttl"] = strict.TTL
+        if status["strict"]["mode"] == "blocked":
+            try:
+                installed = strict._closed(self, state, state.get("strict"))
+            except Exception:
+                installed = False
+            if not installed:
+                status.update(killswitch_complete=False, active_killswitch=False, phase="degraded")
+            status["flow_authorized"] = False
+            if status["phase"] == "protected":
+                status["phase"] = "unverified"
         status["desktop_continuity"] = bool(self.direct_on(state) and continuity.enabled(self.cfg))
         status["continuity_pending"] = bool(
             status["desktop_continuity"] and status["phase"] == "unverified"
@@ -1306,6 +1395,8 @@ class Service:
         self._route_events = route_events
         prev = None
         if forever:
+            if strict.required() or "strict" in self.read_state():
+                strict.trip(self, "后台重启，原核验已失效")
             self.start_enforcer()
         while True:
             start = self.clock()
@@ -1317,7 +1408,10 @@ class Service:
                 self.tick()
             except Exception as exc:
                 try:
-                    self._record_failure(exc)
+                    if strict.required() and strict.mode(self.read_state()) != "paused":
+                        strict.trip(self, "高级防护检查异常")
+                    else:
+                        self._record_failure(exc)
                 except Exception as failure:
                     util.log("无法持久化检查故障：%s" % failure, "watch")
             try:
@@ -1331,7 +1425,20 @@ class Service:
             while True:
                 blocked = False
                 try:
-                    blocked = self.read_state()["claude_block"]
+                    snapshot = self.read_state()
+                    blocked = snapshot["claude_block"]
+                    advanced = strict.mode(snapshot)
+                    if advanced in ("active", "blocked"):
+                        if advanced == "active" and self.clock() - start >= 3:
+                            break
+                        if self.clock() - start >= 4 or self.clock() < start:
+                            break
+                        if route_events is not None and route_events.wait(.25):
+                            self._path_changed = True
+                            break
+                        if route_events is None:
+                            self.sleep(.25)
+                        continue
                     # With forever=True the enforcer thread is the only process scanner; this
                     # loop used to end Claude as well, doubling the cost while isolated.
                     if blocked and not forever:
@@ -1489,6 +1596,7 @@ class Service:
         return problems, ip, physical
 
     def enable(self, out=print):
+        self._require_admin_mode()
         self.reload_config()
         if self._config_error:
             raise UserError(self._config_error)
@@ -1514,6 +1622,7 @@ class Service:
                 util.log("开启时解析 Claude 地址失败：%s" % exc, "enable")
         with util.StateLock():
             state = self.read_state()
+            self._require_admin_mode(state)
             if state["claude_block"] != isolated or state["pending"] or not unchanged():
                 raise UserError("预检期间代理、设置或隔离状态变化，未操作防火墙")
             prev = {k: state.get(k) for k in ("killswitch", "core_gid", "dns_block", "direct",
@@ -1587,6 +1696,7 @@ class Service:
         if policy not in ("block", "direct"):
             raise UserError('只能是 block 或 direct')
         with util.StateLock():
+            self._require_admin_mode()
             cfg = config.load()
             old = cfg["proxy_down"]
             cfg["proxy_down"] = policy
@@ -1602,6 +1712,7 @@ class Service:
             self.enable(out=out)
         except Exception:
             with util.StateLock():
+                self._require_admin_mode()
                 cfg = config.load()
                 cfg["proxy_down"] = old
                 self.cfg = config.save(cfg)
@@ -1615,6 +1726,7 @@ class Service:
         if policy not in claude.CLEANUP_POLICIES:
             raise UserError("只能是 full、desktop 或 off")
         with util.StateLock():
+            self._require_admin_mode()
             cfg = config.load()
             cfg["claude_cleanup"] = policy
             self.cfg = config.save(cfg)
@@ -1628,6 +1740,7 @@ class Service:
     def disable(self, out=print):
         with util.StateLock():
             state = self.read_state()
+            self._require_admin_mode(state)
             self.remove_rules()
             state.update({"killswitch": False, "claude_block": False, "rules_fp": None, "pending": None})
             guard = self.read_guard()
@@ -1644,6 +1757,7 @@ class Service:
         with util.StateLock():
             self.reload_config()
             state, guard = snapshots.read()
+            self._require_admin_mode(state, release=True)
             if not guard["lockdown"]:
                 out("当前没有自动防护锁定。")
                 return
@@ -1652,6 +1766,7 @@ class Service:
 
     def set_guard(self, enabled, out=print):
         with util.StateLock():
+            self._require_admin_mode()
             guard = self.read_guard()
             guard["enabled"] = bool(enabled)
             policy.advance(guard, [])
@@ -1663,6 +1778,7 @@ class Service:
     def isolate(self, out=print):
         with util.StateLock():
             state, guard = snapshots.read()
+            self._require_admin_mode(state)
             killed, complete = self._restrict(state, guard)
         message = "已向 %d 个进程发送终止信号" % killed
         if self._process_error:
@@ -1682,6 +1798,7 @@ class Service:
         with util.StateLock():
             self.reload_config()
             state, guard = snapshots.read()
+            self._require_admin_mode(state)
             if guard["lockdown"]:
                 raise UserError("当前处于自动防护锁定，请用“解除锁定”（会先完整检查）。")
             if not state["claude_block"]:
@@ -1691,27 +1808,20 @@ class Service:
         out("已解除 Claude 隔离。")
 
     def recover(self, out=print):
-        """Emergency: remove NetGuard's rules even if the lock is held by a stuck process."""
-        lock = util.StateLock(timeout=10)
-        try:
-            lock.__enter__()
-        except util.CommandError:
-            lock = None
-            out("状态锁被占用，直接执行急救。")
-        try:
+        """Offline recovery must never race a queued or active strict transaction."""
+        with util.StateLock(timeout=10):
             try:
-                self.remove_rules()
-            except pfrules.PFError as exc:
-                out("移除规则时出错（继续）：%s" % exc)
-            try:
-                _, guard = snapshots.read()
+                state, guard = snapshots.read()
             except snapshots.SnapshotError:
                 guard = dict(GUARD_DEFAULTS)
+            else:
+                self._require_admin_mode(state)
+            try:
+                self.remove_rules(recovery=True)
+            except pfrules.PFError as exc:
+                out("移除规则时出错（继续）：%s" % exc)
             policy.clear(guard)
             snapshots.commit(dict(STATE_DEFAULTS), guard)
-        finally:
-            if lock is not None:
-                lock.__exit__(None, None, None)
         events.add("recover", "执行了紧急恢复：已移除 NetGuard 的 pf 规则并关闭断网保护",
                    [events.finding("user", "用户执行紧急恢复")])
         util.log("紧急恢复", "recover")
@@ -1723,8 +1833,10 @@ class Service:
                 out(entry)
             return
         if op == "sync-claudeguard":
+            self._require_admin_mode()
             return self.sync_claudeguard_whitelist(value, out)
         with util.StateLock():
+            self._require_admin_mode()
             cfg = config.load()
             wl = list(cfg["whitelist"])
             if op == "add":
@@ -1809,6 +1921,7 @@ class Service:
                 raise UserError("核验期间代理或 TUN 发生变化，未同步。")
 
         with util.StateLock():
+            self._require_admin_mode()
             if self.whitelist_probe_path() != identity:
                 raise UserError("同步前代理或 TUN 发生变化，未同步。")
             if self.probes.console_user() != user or ip not in config.load()["whitelist"]:
@@ -1858,7 +1971,8 @@ class Service:
                 # Recheck under the writer lock before adding a canary or
                 # sending a probe. Initial inspection may have taken seconds.
                 current = self.read_state()
-                if (current["pending"] or not current["killswitch"] or state["rules_fp"] != current["rules_fp"]
+                if (strict.mode(current) != "off" or current["pending"] or not current["killswitch"]
+                        or state["rules_fp"] != current["rules_fp"]
                         or current["claude_block"] != state["claude_block"] or self._config_error
                         or current["direct"] != direct or self._config_stamp() != self._cfg_stamp
                         or not self.integrity(current)["complete"] or not self.token_live()):
@@ -1879,6 +1993,7 @@ class Service:
 
     def verify(self, out=print):
         state = self.read_state()
+        self._require_admin_mode(state)
         integ = self.integrity(state) if state["killswitch"] else None
         if integ is not None:
             integ["token_live"] = self.token_live()

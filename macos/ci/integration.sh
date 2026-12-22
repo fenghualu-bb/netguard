@@ -67,6 +67,7 @@ check "安装前网络可用" net_ok
 section "1. 安装"
 if bash "$MACOS/install.sh" --ci; then ok "install.sh 成功"; else bad "install.sh 失败"; fi
 check "后台已注册" launchctl print system/com.netguard.daemon
+check "独立高级监测已注册" launchctl print system/com.netguard.strict
 check "自动更新已注册（不在加载时运行）" launchctl print system/com.netguard.updater
 check "自动更新策略已生成" test -f /Library/NetGuard/update-policy.json
 check "普通用户能看自动更新状态" sudo -u "$RUNNER" /Library/NetGuard/bin/netguard update status
@@ -98,7 +99,7 @@ d = json.load(open('$ROOT/config.json'))
 d.pop('config_version', None); d['block_lan_dns'] = False
 json.dump(d, open('$ROOT/config.json', 'w'))"
 echo "  -- 以管理员密码框方式（无 SUDO_USER）再次运行安装＝升级路径"
-if env -u SUDO_USER bash "$MACOS/install.sh" --ci >/tmp/ngci-reinstall.log 2>&1; then ok "无 SUDO_USER 时安装/升级成功"; else bad "无 SUDO_USER 时安装失败"; tail -n 20 /tmp/ngci-reinstall.log; fi
+if env -u SUDO_USER bash "$MACOS/install.sh" --ci --preserve-local >/tmp/ngci-reinstall.log 2>&1; then ok "无 SUDO_USER 时安装/升级成功"; else bad "无 SUDO_USER 时安装失败"; tail -n 20 /tmp/ngci-reinstall.log; fi
 check "升级后保留备份" bash -c "ls -d $ROOT/backup-* >/dev/null 2>&1"
 check "旧版配置已迁移为 block_lan_dns=auto" grep -q '"block_lan_dns": "auto"' "$ROOT/config.json"
 check "迁移前的配置已备份" test -f "$ROOT/config.json.bak-v1"
@@ -299,6 +300,9 @@ check "单出口高级防护真实 PF 矩阵" "$(cat "$ROOT/python-path")" -IB "
 /sbin/pfctl -X "$MATRIX_TOKEN" >/dev/null 2>&1; MATRIX_TOKEN=""
 check "矩阵清理后规则为空" anchor_empty
 check "矩阵清理后网络可用" net_ok
+check "单出口开启、续期、暂停到期与恢复使用真实 PF（模拟出口）" "$(cat "$ROOT/python-path")" -IB "$HERE/strict_lifecycle.py"
+check "高级防护测试回收后规则为空" anchor_empty
+check "高级防护测试回收后网络可用" net_ok
 
 # ------------------------------------------------------------------------------
 section "4. enable 中途死掉：后台自动回滚"
@@ -426,6 +430,8 @@ bash "$ROOT/uninstall.sh" --purge
 check "卸载后没有规则" anchor_empty
 check "卸载后没有文件" test ! -e "$ROOT"
 check "卸载后没有 LaunchDaemon" test ! -e /Library/LaunchDaemons/com.netguard.daemon.plist
+check "卸载后没有高级监测" test ! -e /Library/LaunchDaemons/com.netguard.strict.plist
+check "高级监测进程不再注册" bash -c "! launchctl print system/com.netguard.strict >/dev/null 2>&1"
 check "卸载后没有自动更新 LaunchDaemon" test ! -e /Library/LaunchDaemons/com.netguard.updater.plist
 check "卸载后没有 App" test ! -e /Applications/NetGuard.app
 

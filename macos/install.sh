@@ -1,6 +1,7 @@
 #!/bin/bash
 # NetGuard for macOS installer.
 #   sudo bash macos/install.sh            install or update (keeps config/state)
+#   sudo bash macos/install.sh --preserve-local   keep old backups and skip running the ClaudeGuard patch
 #   sudo bash macos/install.sh --no-app   skip building the menu bar app
 #   sudo bash macos/install.sh --ci       CI only: build the app but do not register it for a GUI session
 #
@@ -19,14 +20,18 @@ cd /
 ROOT=/Library/NetGuard
 LABEL=com.netguard.daemon
 PLIST=/Library/LaunchDaemons/$LABEL.plist
+STRICT_LABEL=com.netguard.strict
+STRICT_PLIST=/Library/LaunchDaemons/$STRICT_LABEL.plist
 APP=/Applications/NetGuard.app
 AGENT_LABEL=com.netguard.menu
 RECOVER_CMD="/Applications/NetGuard 紧急恢复.command"
 BUILD_APP=1
 CI_MODE=0
+PRESERVE_LOCAL=0
 for arg in "$@"; do
     case "$arg" in
         --no-app) BUILD_APP=0 ;;
+        --preserve-local) PRESERVE_LOCAL=1 ;;
         --ci) CI_MODE=1 ;;
         *) echo "未知参数：$arg"; exit 2 ;;
     esac
@@ -37,6 +42,15 @@ warn() { printf '\033[33m警告：%s\033[0m\n' "$*"; }
 die() { printf '\033[31m失败：%s\033[0m\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "请用 sudo 运行：sudo bash macos/install.sh"
+# A timed pause still requires the watchdog. Refuse before building or touching the installation.
+refuse_strict() {
+    if [ -e "$ROOT/strict.required" ] || [ -L "$ROOT/strict.required" ] ||
+            /usr/bin/grep -Eq '"strict"[[:space:]]*:' "$ROOT/state.json" 2>/dev/null; then
+        die "高级防护仍处于开启、阻断或暂停状态，不能替换后台。需先手动关闭高级防护。"
+    fi
+}
+refuse_strict
+plutil -lint "$SRC/launchd/$STRICT_LABEL.plist" >/dev/null || die "高级防护监测配置无效"
 # sudo sets SUDO_USER; the macOS admin dialog (osascript "with administrator privileges")
 # does not, so fall back to the user logged in at the console.
 USER_NAME="${SUDO_USER:-}"
@@ -61,14 +75,28 @@ if [ ! -d /Applications/ClaudeGuard.app ] && [ ! -d "$USER_HOME/.local/share/Cla
     warn "没有找到 ClaudeGuard（上游 macOS 版）。NetGuard 默认要求它在运行，否则会报“ClaudeGuard 未运行”并锁定 Claude。见 macos/README.md 第 2 步。"
 fi
 
+MAINTENANCE_HELD=0
+finish_install() {
+    if [ "$MAINTENANCE_HELD" -eq 1 ]; then /bin/rm -f "$ROOT/strict.maintenance"; fi
+    if [ -n "${BUILD:-}" ]; then
+        # Preserve the previous bundle if a filesystem failure prevents moving it back.
+        if [ ! -e "$BUILD/prior.app" ] || [ -d "$APP" ]; then
+            rm -rf "$BUILD"
+        else
+            warn "原界面保留在 $BUILD/prior.app"
+        fi
+    fi
+}
+BUILD=
+trap finish_install EXIT
+trap 'exit 1' HUP INT TERM
+
 # Build and verify before touching the installed application, daemon or backup pointer.
 # Only the bundle is public. A restrictive inherited umask must not leave CodeResources
 # readable only by root, or the desktop user cannot verify or run the app.
 if [ "$BUILD_APP" -eq 1 ]; then
     say "编译菜单栏与工作台，验证本地签名"
     BUILD="$(mktemp -d /tmp/netguard-build.XXXXXX)"
-    # Preserve the previous bundle if a filesystem failure prevents moving it back.
-    trap 'if [ ! -e "$BUILD/prior.app" ] || [ -d "$APP" ]; then rm -rf "$BUILD"; else warn "原界面保留在 $BUILD/prior.app"; fi' EXIT
     STAGED="$BUILD/NetGuard.app"
     if ! xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
             -o "$BUILD/NetGuard" "$SRC/app/NetGuardApp.swift" \
@@ -89,23 +117,52 @@ if [ "$BUILD_APP" -eq 1 ]; then
         die "桌面用户无法验证界面签名，未改动现有安装"
 fi
 
+# Serialize replacement with recovery. The StateLock handshake drains any strict command
+# that started during the build. Keep the sentinel, not state.lock, while the daemon restarts.
+install -d -o root -g wheel -m 755 "$ROOT"
+exec 8>>"$ROOT/maintenance.lock"
+/usr/bin/lockf -s -t 0 8 || die "另一项维护正在进行，保留当前安装"
+MAINTENANCE_HELD=1
+exec 7>>"$ROOT/strict.admin.lock"
+/usr/bin/lockf -s -t 0 7 || die "管理员操作正在进行，保留当前安装"
+exec 9>>"$ROOT/state.lock"
+/usr/bin/lockf -s -t 30 9 || die "等待当前防护操作结束超时，保留当前安装"
+refuse_strict
+(umask 077; : > "$ROOT/strict.maintenance")
+exec 9>&-
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 if [ -d "$ROOT/lib" ]; then
+    [ ! -e "$ROOT/backup-$STAMP" ] || die "同名备份已存在，保留当前安装"
     install -d -o root -g wheel -m 755 "$ROOT/backup-$STAMP"
     cp -pR "$ROOT/lib" "$ROOT/bin" "$ROOT/backup-$STAMP/" || die "旧版程序备份不完整，停止更新"
+    if [ -f "$STRICT_PLIST" ]; then cp -p "$STRICT_PLIST" "$ROOT/backup-$STAMP/"; fi
     for f in config.json state.json guard.json source.json python-path; do
         if [ -f "$ROOT/$f" ]; then cp -p "$ROOT/$f" "$ROOT/backup-$STAMP/$f"; fi
     done
     # The automatic updater restores this backup (app included) if the new version fails its check.
     if [ -d "$APP" ]; then /usr/bin/ditto "$APP" "$ROOT/backup-$STAMP/NetGuard.app" || die "界面备份失败，停止更新"; fi
     printf '%s\n' "$ROOT/backup-$STAMP" > "$ROOT/last-backup"
-    # Keep the five newest backups.
-    ls -1d "$ROOT"/backup-* 2>/dev/null | sort | sed -e :a -e '$d;N;2,5ba' -e 'P;D' | while IFS= read -r old; do rm -rf "$old"; done
+    # By default keep the five newest backups.
+    if [ "$PRESERVE_LOCAL" -eq 0 ]; then
+        ls -1d "$ROOT"/backup-* 2>/dev/null | sort | sed -e :a -e '$d;N;2,5ba' -e 'P;D' | while IFS= read -r old; do rm -rf "$old"; done
+    fi
     say "旧版本已备份到 $ROOT/backup-$STAMP"
 fi
 
 say "停止旧的 NetGuard 后台（不改动 pf 规则）"
-launchctl bootout "system/$LABEL" 2>/dev/null || true
+stop_system_job() {
+    local job="system/$1" i
+    launchctl bootout "$job" 2>/dev/null || true
+    for i in $(seq 1 50); do
+        launchctl print "$job" >/dev/null 2>&1 || return 0
+        sleep 0.1
+    done
+    die "无法确认 $job 已停止，未替换程序"
+}
+refuse_strict
+stop_system_job "$STRICT_LABEL"
+stop_system_job "$LABEL"
 
 say "安装文件到 ${ROOT}（root 所有，普通用户只读）"
 install -d -o root -g wheel -m 755 "$ROOT" "$ROOT/lib" "$ROOT/bin"
@@ -143,7 +200,7 @@ chown root:wheel "$ROOT/source.json"; chmod 644 "$ROOT/source.json"
 
 install -o root -g wheel -m 755 "$SRC/patches/claudeguard/apply.sh" "$ROOT/bin/claudeguard-patch"
 CG_INTEGRITY="$USER_HOME/.local/share/ClaudeGuard/src/integrity.py"
-if [ -f "$CG_INTEGRITY" ]; then
+if [ "$PRESERVE_LOCAL" -eq 0 ] && [ -f "$CG_INTEGRITY" ]; then
     say "ClaudeGuard 兼容补丁（识别新版原生 Claude Code，只改一行搜索路径，校验前后哈希）"
     sudo -u "$USER_NAME" -H bash "$SRC/patches/claudeguard/apply.sh" || \
         warn "ClaudeGuard 补丁未应用（见上方原因）；Claude Code 原生安装可能无法经过 ClaudeGuard 启动。"
@@ -153,6 +210,12 @@ say "注册后台 ${LABEL}（开机自启，每 10 秒检查一次）"
 install -o root -g wheel -m 644 "$SRC/launchd/$LABEL.plist" "$PLIST"
 plutil -lint "$PLIST" >/dev/null
 launchctl bootstrap system "$PLIST"
+
+say "注册高级防护独立监测 $STRICT_LABEL"
+install -o root -g wheel -m 644 "$SRC/launchd/$STRICT_LABEL.plist" "$STRICT_PLIST"
+plutil -lint "$STRICT_PLIST" >/dev/null
+launchctl bootstrap system "$STRICT_PLIST"
+launchctl print "system/$STRICT_LABEL" >/dev/null || die "无法确认高级防护监测已注册"
 
 say "注册受限本地接口（仅当前桌面用户可请求原有 release，检查不变）"
 CONTROL_LABEL=com.netguard.control

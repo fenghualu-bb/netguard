@@ -38,7 +38,9 @@ def _list(values):
 
 
 def _strict_tail(cfg, strict, gid):
-    """Replace *all* normal permits. No physical LAN, UDP or DNS exceptions.
+    """Replace *all* normal permits. Single IPv4 tunnel and upstream only.
+
+    No physical LAN, UDP or DNS exceptions. IPv6 stays blocked outside lo0.
 
     PF states survive a ruleset replacement. Strict outbound permits are stateless
     even for established TCP, so changing this anchor revokes them per packet.
@@ -78,7 +80,6 @@ def _strict_tail(cfg, strict, gid):
     return [
         'block return out all label "ng_block_all"',
         'pass out on %s inet from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v4"]),
-        'pass out on %s inet6 from %s no state label "ng_strict_tun"' % (tun, cfg["tun_v6"]),
         'pass out on %s inet proto tcp from %s to %s port = %d user 0 group %d flags any no state label "ng_strict_peer"'
         % (interface, src, _list([str(ip) for ip in sorted(peers)]), port, gid),
         "",
@@ -131,7 +132,7 @@ def render(cfg, core_uid, core_gid, dns_block=None, isolate=False, direct=False,
         "# DIRECT rule or a dropped tunnel cannot reach Claude with the real IP.",
     ]
     src4 = "" if isolate else "from ! %s " % tun4
-    src6 = "" if isolate else "from ! %s " % tun6
+    src6 = "" if isolate or strict is not None else "from ! %s " % tun6
     if isolate:
         lines.append("# Claude is isolated: Anthropic's ranges are refused through the TUN as well.")
     if cfg["anthropic_v4"]:

@@ -438,7 +438,112 @@ struct NGQuick: Decodable {
     }
 }
 
+/// Independent of the Claude isolation lock. The backend owns the target and the timer.
+struct NGStrict: Decodable {
+    var mode: String?
+    var reason: String?
+    var remaining: Int?
+    var target: String?
+    var verified_at: Double?
+    var available: Bool?
+    var ttl: Double?
+}
+
+enum StrictState: Equatable {
+    case unavailable, off, active, blocked, paused(Int), unknown
+
+    var label: String {
+        switch self {
+        case .unavailable: return "后台未提供"
+        case .off: return "未开启"
+        case .active: return "已核验"
+        case .blocked: return "已请求阻断"
+        case .paused(let remaining): return String(format: "暂停中 · %02d:%02d", remaining / 60, remaining % 60)
+        case .unknown: return "状态待核实"
+        }
+    }
+
+    var tone: Tone {
+        switch self {
+        case .active: return .ok
+        case .blocked: return .bad
+        case .unknown, .paused: return .warn
+        case .off, .unavailable: return .neutral
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .unavailable: return "当前后台未提供高级防护状态。"
+        case .off: return "仅允许指定 IP。普通或 Claude 出口无法确认时，将锁定 Claude 并请求阻断整机公网。"
+        case .active: return "最近一次核验中，普通和 Claude 出口均匹配指定 IP。任一核验失败时将锁定 Claude 并请求阻断整机公网。"
+        case .blocked: return "先暂停或关闭高级防护。确认代理和指定出口后，点「核验并解锁」解除 Claude 锁定，再点「核验并开启」。"
+        case .paused: return "暂时沿用基础防护，出口可能改变。请在倒计时结束前重新开启，否则到期将请求阻断公网。"
+        case .unknown: return "高级防护状态异常或核验已过期，无法确认公网是否已阻断。"
+        }
+    }
+}
+
+enum StrictAction: String {
+    case on, pause, off
+
+    var label: String {
+        switch self {
+        case .on: return "核验并开启"
+        case .pause: return "暂停 15 分钟"
+        case .off: return "关闭高级防护"
+        }
+    }
+
+    var warning: String {
+        switch self {
+        case .on: return "请先保存工作并退出浏览器和 Claude。核验失败可能立即断网，并锁定和退出 Claude。离线时仍可在此暂停或关闭高级防护。"
+        case .pause: return "暂停期间可能使用其他代理出口。请在 15 分钟内核验并开启，超时将请求阻断公网并锁定 Claude。基础断网保护和现有 Claude 锁定保留。"
+        case .off: return "关闭后可能使用其他代理出口，直至手动重新开启。基础断网保护和现有 Claude 锁定保留。"
+        }
+    }
+}
+
 struct NGStatus: Decodable {
+    var strict: NGStrict?
+
+    var strictConfigured: Bool { strict != nil && strict?.mode != "off" }
+
+    func strictState(at now: Double) -> StrictState {
+        guard let policy = strict else { return .unavailable }
+        guard let stamp = updatedAt, stamp > 0, stamp <= now, now - stamp < 30 else { return .unknown }
+        switch policy.mode {
+        case "off": return .off
+        case "blocked": return rulesVerified && phase != "degraded" && guardInfo?.check_error == nil ? .blocked : .unknown
+        case "paused":
+            guard rulesVerified, direct == false, let remaining = policy.remaining, (1...900).contains(remaining) else { return .unknown }
+            let left = remaining - Int(now - stamp)
+            return left > 0 ? .paused(left) : .unknown
+        case "active":
+            guard baseReady(at: now), direct == false, dnsBlock == true, observations?.flclash?.mode == "global",
+                  observations?.egress_checked == true, observations?.egress == observations?.claude_egress,
+                  policy.available == true, policy.target?.isEmpty == false,
+                  let proof = policy.verified_at, let ttl = policy.ttl, ttl > 0, ttl <= 30,
+                  proof == guardInfo?.last_verified, now - proof < ttl else { return .unknown }
+            return .active
+        default: return .unknown
+        }
+    }
+
+    /// Keep local pause/off available even if network checks or the heartbeat fail.
+    var strictActions: [StrictAction] {
+        guard let policy = strict else { return [] }
+        let now = Date().timeIntervalSince1970
+        let enable: [StrictAction] = policy.available == true && policy.target?.isEmpty == false &&
+            direct == false && observations?.flclash?.mode == "global" &&
+            strictState(at: now) != .unknown && baseReady(at: now) ? [.on] : []
+        switch policy.mode {
+        case "off": return enable
+        case "paused": return enable + [.off]
+        default: return [.pause, .off]
+        }
+    }
+
     var status_version: Int?
     var flow_authorized: Bool?
     var phase: String?
@@ -517,6 +622,10 @@ struct NGStatus: Decodable {
     }
 
     func ready(at now: Double) -> Bool {
+        strictConfigured ? strictState(at: now) == .active : baseReady(at: now)
+    }
+
+    private func baseReady(at now: Double) -> Bool {
         guard phase == "protected", timeoutReviewUntil == nil, continuityPending != true,
               verificationFresh(at: now), rulesVerified,
               guardInfo?.enabled == true, guardInfo?.lockdown == false,
@@ -600,7 +709,7 @@ struct NGStatus: Decodable {
     var continuityPending: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case status_version, flow_authorized
+        case status_version, flow_authorized, strict
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
         case timeoutRecovery = "timeout_recovery"
@@ -662,6 +771,8 @@ func modeName(_ m: String?) -> String {
 }
 
 let eventNames: [String: String] = [
+    "strict_block": "请求整机阻断", "strict_on": "开启高级防护",
+    "strict_off": "关闭高级防护", "strict_pause": "暂停高级防护",
     "trigger": "触发保护", "suspect": "发现异常", "recovered": "已恢复", "release": "解除锁定",
     "release_refused": "解除被拒", "grace": "宽限暂缓", "config": "设置", "isolate": "隔离 Claude",
     "unisolate": "解除隔离", "rules_restored": "规则恢复", "rollback": "自动回滚", "recover": "紧急恢复",
@@ -760,8 +871,12 @@ final class Model: ObservableObject {
     init(monitor: Bool = true) {
         guard monitor else { return }
         reload()
-        let poll = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.reload()
+        // Refresh strict expiry and pause countdown every second. Retain the
+        // original three-second cadence when advanced protection is off.
+        var ticks = 0
+        let poll = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            ticks = (ticks + 1) % 3
+            if ticks == 0 || self?.strictConfigured == true { self?.reload() }
         }
         RunLoop.main.add(poll, forMode: .common)
         timer = poll
@@ -852,9 +967,13 @@ final class Model: ObservableObject {
         return nil
     }
 
+    var strictState: StrictState { status?.strictState(at: Date().timeIntervalSince1970) ?? .unavailable }
+    var strictConfigured: Bool { status?.strictConfigured == true }
+
     var badge: String {
         guard overall != .stale else { return overall.word }
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
+        if strictState == .blocked { return "已请求阻断" }
         if timeoutProgress != nil { return "隔离复核中" }
         if reviewingDNS { return "主站解析待复核" }
         if checkingContinuity { return "出口未确认" }
@@ -863,11 +982,13 @@ final class Model: ObservableObject {
             return cause == .timeout || cause == .missing ? "预防性锁定" : "已锁定"
         }
         if overall == .bad { return "需要检查" }
+        if case .paused = strictState { return "高级防护暂停" }
         if partialCoverage != nil { return "新连接已授权" }
         return overall.word
     }
 
     var displayColor: Color {
+        if strictState == .blocked { return Tone.bad.color }
         if status?.phase == "isolated" && status?.rulesVerified == true && status?.directCheck?.anomaly != true &&
             status?.guardInfo?.check_error == nil && (lockCause == .timeout || lockCause == .missing) {
             return adaptive(0xA85A07, 0xFFAB51)
@@ -881,12 +1002,14 @@ final class Model: ObservableObject {
               let o = s.displayedExits, o.claude_egress != nil,
               let ok = o.claude_egress_ok else { return ("等待核验", .neutral) }
         if !ok { return ("不在白名单", .bad) }
+        if strictState == .blocked { return ("阻断待确认", .neutral) }
         if s.claudeBlock == true || s.guardInfo?.lockdown == true { return ("检测匹配 · 仍隔离", .neutral) }
         return exitMatchConfirmed ? ("白名单匹配", .ok) : ("匹配 · 待完整核验", .neutral)
     }
 
     var resolution: String {
         guard let s = status, let g = s.guardInfo else { return "等待后台返回状态。" }
+        if strictState == .blocked || strictState == .unknown { return strictState.message }
         if reviewingDNS {
             let session = sample.mainRunning == true ? "当前会话未隔离。" : ""
             let note = s.exitsVerified && s.freshObservation(at: Date().timeIntervalSince1970)
@@ -928,12 +1051,14 @@ final class Model: ObservableObject {
     var overall: Overall {
         guard let s = status, age >= 0, age < 60 else { return .stale }
         if s.phase == "degraded" || s.guardInfo?.check_error != nil { return .bad }
+        if s.wantedKillswitch == true && !s.rulesVerified { return .bad }
+        if strictState == .blocked { return .bad }
+        if strictState == .unknown { return .stale }
         if s.phase == "protected" && !s.verificationFresh(at: Date().timeIntervalSince1970) { return .stale }
         if s.phase == "isolated" && age >= 30 { return .stale }
         if s.phase == "unverified" && s.continuityPending == true && s.guardInfo?.lockdown != true &&
             s.claudeBlock != true && !s.checksFresh(at: Date().timeIntervalSince1970) { return .stale }
         if s.directCheck?.anomaly == true { return .bad }
-        if s.wantedKillswitch == true && !s.rulesVerified { return .bad }
         if proxyOffIsolation { return .warn }
         if s.guardInfo?.lockdown == true { return .bad }
         if s.wantedKillswitch == false { return .off }
@@ -946,6 +1071,7 @@ final class Model: ObservableObject {
         if age < 0 || age >= 60 { return "后台状态已过期，等待新的检查结果" }
         if let error = s.guardInfo?.check_error { return error }
         if s.phase == "degraded" { return "无法确认保护完整性，请保持当前网络设置并检查防护记录" }
+        if strictState == .blocked || strictState == .unknown { return strictState.message }
         if overall == .stale { return "上次验证已过期，正在等待可信出口" }
         if s.directCheck?.anomaly == true { return s.directSummary.text }
         if s.wantedKillswitch == true && !s.rulesVerified { return "断网保护未完整核验" }
@@ -964,6 +1090,7 @@ final class Model: ObservableObject {
         if s.phase == "unverified" { return s.guardInfo?.last_findings?.first ?? "当前出口尚未通过核验" }
         let f = s.guardInfo?.last_findings ?? []
         if !f.isEmpty { return "有异常：" + f.joined(separator: "；") }
+        if case .paused = strictState { return strictState.message }
         if let issue = s.authorizationIssue { return issue }
         if s.directPending { return s.directSummary.text }
         if let issue = exitIssues(s.observations).first { return issue }
@@ -974,9 +1101,11 @@ final class Model: ObservableObject {
     }
 
     var summaryTitle: String {
+        if strictState == .unknown { return "高级防护待核实" }
         if overall == .stale { return "验证结果已过期或不可用" }
         if status?.directCheck?.anomaly == true { return "Claude 主站地址异常" }
         if status?.phase == "degraded" { return "保护未完整核验" }
+        if strictState == .blocked { return "高级防护已请求阻断整机公网" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
         if reviewingDNS { return (reviewDetail ?? "出口未确认") + " · 暂停启动" }
@@ -989,6 +1118,7 @@ final class Model: ObservableObject {
         }
         if let step = timeoutProgress { return "出口超时 · 自动复核 \(step)/2" }
         if let cause = lockCause { return cause.title }
+        if case .paused = strictState { return "高级防护" + strictState.label }
         if overall == .warn {
             if status?.realip == true { return "真实 IP 模式" }
             if status?.claudeBlock == true { return "Claude 已隔离" }
@@ -998,6 +1128,7 @@ final class Model: ObservableObject {
             if let coverage = partialCoverage { return "主站域名已核验 \(coverage) · 其余待复查" }
             if status?.directPending == true { return status?.directSummary.text ?? "主站地址待核验" }
         }
+        if overall == .ok && strictState == .active { return "高级防护 · 双出口匹配" }
         switch overall {
         case .ok: return status?.desktopContinuity == true ? "Claude 出口已确认 · 桌面会话优先" : "Claude 出口已确认"
         case .warn: return "保护需要关注"
@@ -1008,6 +1139,7 @@ final class Model: ObservableObject {
     }
 
     func verify() {
+        guard !strictConfigured else { return }
         admin(["verify"]) { passed, output in
             self.verification = VerificationResult(passed: passed, output: output)
         }
@@ -1030,6 +1162,7 @@ final class Model: ObservableObject {
     // NETGUARD_LOCAL_RELEASE_V1
     /// The local root helper accepts only release and retains all original checks.
     func releaseWithoutPassword() {
+        guard strictState != .blocked && strictState != .unknown else { return }
         runProcess("/Library/NetGuard/bin/netguard-control", ["release"])
     }
 
@@ -1124,7 +1257,22 @@ final class Model: ObservableObject {
         }
     }
 
+    func changeStrict(_ action: StrictAction) {
+        guard !busy, status?.strictActions.contains(action) == true else { return }
+        let alert = NSAlert()
+        alert.messageText = (action == .on ? "核验并开启高级防护" : action.label) + "？"
+        alert.informativeText = action.warning
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+        alert.addButton(withTitle: action.label)
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertSecondButtonReturn, !busy,
+              status?.strictActions.contains(action) == true else { return }
+        admin(["strict", action.rawValue])
+    }
+
     func changeKillswitch(_ enabled: Bool) {
+        guard !strictConfigured else { return }
         if enabled {
             if confirm("开启断网保护？", "会先预检代理和出口，加载规则后再次自检。任一项失败会自动恢复。请先关闭浏览器和 Claude。") {
                 admin(["enable"])
@@ -1847,7 +1995,9 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let reviewing = s?.reviewingTimeout(at: now) == true
     let retrying = s?.checkingContinuity(at: now) == true
     let exits = s?.displayedExits
-    let exitOK = overall != .stale && s?.phase != "degraded" && exits != nil && s?.exitsVerified == true
+    let strict = s?.strictState(at: now) ?? .unavailable
+    let exitOK = overall != .stale && strict != .blocked && strict != .unknown
+        && s?.phase != "degraded" && exits != nil && s?.exitsVerified == true
     let claudeOnly = o?.ordinaryChecked == false
     let shownExit = claudeOnly ? exits?.claude_egress : exits?.egress
     let shownWhy = claudeOnly ? exits?.claude_egress_why : exits?.egress_why
@@ -1855,6 +2005,8 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
     let claude: (text: String, tone: Tone)
     if overall == .stale {
         claude = ("状态待核实", .neutral)
+    } else if strict == .blocked {
+        claude = ("已请求阻断", .bad)
     } else if s?.guardInfo?.lockdown == true {
         claude = ("已锁定", .bad)
     } else if s?.claudeBlock == true {
@@ -2300,6 +2452,62 @@ struct LockPanel: View {
     }
 }
 
+struct StrictCard: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let state = model.strictState
+        let policy = model.status?.strict
+        let actions = model.status?.strictActions ?? []
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                SectionHeading(title: "高级防护", icon: "lock.shield")
+                Spacer(minLength: 0)
+                Chip(text: state.label, tone: state.tone).monospacedDigit()
+            }
+            if let target = policy?.target, !target.isEmpty {
+                HStack(spacing: 8) {
+                    Text("指定出口").foregroundStyle(quietText)
+                    Text(target).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    if state == .active {
+                        Spacer(minLength: 0)
+                        Text("核验于 " + fmtTime(policy?.verified_at).suffix(8)).foregroundStyle(quietText)
+                    }
+                }.font(.system(.caption, design: .monospaced))
+            }
+            if let reason = policy?.reason, !reason.isEmpty, policy?.mode != "active", policy?.mode != "paused" {
+                Text(reason).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            }
+            Text(state.message).font(.callout).foregroundStyle(quietText)
+                .fixedSize(horizontal: false, vertical: true)
+            if (policy?.mode == "off" || policy?.mode == "paused") && !actions.contains(.on) {
+                Text(model.status?.guardInfo?.lockdown == true
+                     ? "Claude 仍锁定。确认代理和指定出口后，请先点「核验并解锁」。"
+                     : "请先确认指定出口已配置，并等待基础防护核验通过。")
+                    .font(.caption).foregroundStyle(quietText).fixedSize(horizontal: false, vertical: true)
+            }
+            if !actions.isEmpty {
+                Divider()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 9) { controls(actions) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 8) { controls(actions) }
+                }
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .card(tint: state.tone == .neutral ? nil : state.tone.color)
+    }
+
+    private func controls(_ actions: [StrictAction]) -> some View {
+        ForEach(actions, id: \.rawValue) { action in
+            Button(action.label + "…") { model.changeStrict(action) }
+                .buttonStyle(PillButtonStyle())
+                .disabled(model.busy)
+                .help(action.warning)
+        }
+    }
+}
+
 struct OverviewView: View {
     @ObservedObject var model: Model
     @AppStorage("ov.exit") private var openExit = false
@@ -2334,10 +2542,11 @@ struct OverviewView: View {
                         ProtectionCard(model: model)
                     }
                 }
+                if s?.strict != nil { StrictCard(model: model) }
                 if model.overall == .stale {
                     VStack(alignment: .leading, spacing: 9) {
                         Label("等待后台更新", systemImage: "clock.arrow.circlepath").font(.headline)
-                        Text("当前无法确认 Claude 的出口和保护状态。请等待新结果，或运行完整自检。")
+                        Text("当前无法确认 Claude 的出口和保护状态。请等待后台返回新的结果。")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let last = s?.updatedAt {
                             Text("上次收到状态  \(fmtTime(last))").font(.caption).monospacedDigit()
@@ -2761,7 +2970,7 @@ struct WhitelistView: View {
                         Label("出口已匹配白名单，主站域名已核验 \(coverage)，无需重复添加。", systemImage: "clock")
                             .font(.callout).foregroundStyle(.orange)
                     }
-                    Text("填入已确认属于代理节点的出口 IP 或 CIDR 网段。")
+                    Text(model.strictConfigured ? "高级防护使用单独指定的出口。此处的基础白名单不能更换高级防护的目标。" : "填入已确认属于代理节点的出口 IP 或 CIDR 网段。")
                         .font(.callout).foregroundStyle(.secondary)
                     HStack(spacing: 8) {
                         TextField("节点出口 IP 或网段", text: $newIP)
@@ -2840,7 +3049,7 @@ struct WhitelistView: View {
             .frame(maxWidth: 1080)
             .frame(maxWidth: .infinity)
         }
-        .disabled(model.busy)
+        .disabled(model.busy || model.strictConfigured)
     }
 
     private func add() {
@@ -2864,6 +3073,7 @@ struct MaintenanceView: View {
         let check = s?.directSummary
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                StrictCard(model: model)
                 SettingsGroup(title: "外观") {
                     SettingRow(title: "界面外观", detail: "仅应用于 NetGuard") {
                         Picker("", selection: $appearance) {
@@ -2918,6 +3128,7 @@ struct MaintenanceView: View {
                         .labelsHidden().toggleStyle(.switch)
                     }
                 }
+                .disabled(model.strictConfigured)
 
                 SettingsGroup(title: "检查") {
                     SettingRow(title: "断线演练", detail: direct ? "只用于“整机断网”模式；直连模式请按验收清单手动验证。" : "自动退出 FlClash 约 45 秒，验证直连被拦并锁定 Claude，再自动恢复（约 1–4 分钟）。", last: true) {
@@ -2926,7 +3137,7 @@ struct MaintenanceView: View {
                                 model.admin(["drill"])
                             }
                         }
-                        .disabled(direct)
+                        .disabled(direct || model.strictConfigured)
                     }
                 }
 
@@ -3234,16 +3445,17 @@ struct WorkbenchView: View {
 
             Button("完整自检…") { model.verify() }
                 .buttonStyle(PillButtonStyle())
-                .disabled(model.busy)
+                .disabled(model.busy || model.strictConfigured)
+                .help(model.strictConfigured ? "高级防护期间不执行物理网卡探测" : "运行完整自检")
             if model.status?.guardInfo?.lockdown == true {
                 Button("核验并解锁") { model.releaseWithoutPassword() }
                     .buttonStyle(InkButtonStyle())
-                    .disabled(model.busy)
-                    .help("重新检查出口、代理和保护规则后解除锁定")
+                    .disabled(model.busy || model.strictState == .blocked || model.strictState == .unknown)
+                    .help(model.strictState == .blocked ? "已请求阻断整机公网。请先查看高级防护。" : "重新检查出口、代理和保护规则后解除锁定")
             } else if model.overall == .off {
                 Button("开启保护…") { model.changeKillswitch(true) }
                     .buttonStyle(InkButtonStyle())
-                    .disabled(model.busy)
+                    .disabled(model.busy || model.strictConfigured)
             } else if (model.page == .overview || model.page == .processes) && model.launchAvailable {
                 Button("核验并启动 Claude") { model.launchClaude() }
                     .buttonStyle(InkButtonStyle())
@@ -3310,7 +3522,13 @@ struct MenuHeader: View {
                 Text(model.summaryTitle).font(.callout.weight(.semibold)).lineLimit(1)
                 detail
             }.frame(height: 52, alignment: .top)
-            if model.overall != .stale { chainBar.frame(height: 28) }
+            if model.strictConfigured {
+                HStack {
+                    Text("高级防护").font(.caption).foregroundStyle(quietText)
+                    Spacer()
+                    Chip(text: model.strictState.label, tone: model.strictState.tone).monospacedDigit()
+                }.frame(height: 28)
+            } else if model.overall != .stale { chainBar.frame(height: 28) }
             else {
                 Text("等待最新保护检查").font(.caption).foregroundStyle(.secondary).frame(height: 28)
             }
@@ -3325,7 +3543,10 @@ struct MenuHeader: View {
 
     @ViewBuilder private var detail: some View {
         let o = model.status?.displayedExits
-        if model.overall == .stale || model.lockCause != nil || model.reviewingTimeout || model.checkingContinuity {
+        if model.strictState == .blocked || model.strictState == .unknown {
+            Text(model.strictState == .blocked ? "先暂停或关闭高级防护，确认代理后核验解锁 Claude，再重新开启。" : model.strictState.message)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        } else if model.overall == .stale || model.lockCause != nil || model.reviewingTimeout || model.checkingContinuity {
             Text(model.overall == .stale ? model.headline : model.resolution)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         } else {
@@ -3556,14 +3777,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addMenuItem(visible ? "隐藏置顶监视窗" : "显示置顶监视窗", symbol: visible ? "pip.exit" : "pip.enter",
                     action: #selector(toggleMonitor), to: menu)
         menu.addItem(.separator())
+        addStrictMenu(to: menu)
         if model.canLaunchClaude {
             addMenuItem("核验并启动 Claude", symbol: "play.shield", action: #selector(launchClaude), to: menu)
         }
-        if s?.guardInfo?.lockdown == true {
+        if s?.guardInfo?.lockdown == true && model.strictState != .blocked && model.strictState != .unknown {
             addMenuItem("核验并解锁…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
         addMenuItem("保护记录", symbol: "list.bullet.rectangle", action: #selector(openRecords), key: "3", to: menu)
-        addMenuItem("完整自检…", symbol: "checklist", action: #selector(verifyNow), to: menu)
+        if !model.strictConfigured {
+            addMenuItem("完整自检…", symbol: "checklist", action: #selector(verifyNow), to: menu)
+        }
         addMenuItem("刷新状态", symbol: "arrow.clockwise", action: #selector(refreshNow), key: "r", to: menu)
         menu.addItem(.separator())
         addMenuItem("在菜单栏显示进程数", symbol: "number", action: #selector(toggleCount), to: menu)
@@ -3572,7 +3796,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let operations = NSMenu()
         addMenuItem("出口白名单", symbol: "list.bullet", action: #selector(openWhitelist), key: "4", to: operations)
         operations.addItem(.separator())
-        if s?.wantedKillswitch == true {
+        if model.strictConfigured {
+            operations.addItem(withTitle: "高级防护期间保留基础断网保护", action: nil, keyEquivalent: "")
+        } else if s?.wantedKillswitch == true {
             addMenuItem("关闭断网保护…", symbol: "shield.slash", action: #selector(disableKillswitch), to: operations)
         } else {
             addMenuItem("开启断网保护…", symbol: "lock.shield", action: #selector(enableKillswitch), to: operations)
@@ -3584,6 +3810,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(group)
         addMenuItem("退出界面（后台继续运行）", symbol: "power", action: #selector(quitApp), key: "q", to: menu)
     }
+
+    private func addStrictMenu(to menu: NSMenu) {
+        let submenu = NSMenu()
+        addMenuItem("查看高级防护", symbol: "gearshape", action: #selector(openSettings), to: submenu)
+        for action in model.status?.strictActions ?? [] {
+            let selector: Selector
+            let symbol: String
+            switch action {
+            case .on: selector = #selector(strictOn); symbol = "lock.shield"
+            case .pause: selector = #selector(strictPause); symbol = "pause.circle"
+            case .off: selector = #selector(strictOff); symbol = "power"
+            }
+            addMenuItem(action.label + "…", symbol: symbol, action: selector, to: submenu)
+        }
+        // Status lives in the observed menu header, not a snapshot frozen while the menu is open.
+        let item = NSMenuItem(title: "高级防护", action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: nil)
+        item.submenu = submenu
+        menu.addItem(item)
+    }
+
+    @objc func strictOn() { model.changeStrict(.on) }
+    @objc func strictPause() { model.changeStrict(.pause) }
+    @objc func strictOff() { model.changeStrict(.off) }
 
     private func addMenuItem(_ title: String, symbol: String, action: Selector, key: String = "", to menu: NSMenu,
                              tint: NSColor? = nil) {

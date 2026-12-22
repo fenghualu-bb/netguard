@@ -23,7 +23,7 @@ import tarfile
 import time
 from pathlib import Path
 
-from . import VERSION, notify, paths, policy as guard_policy, util
+from . import VERSION, notify, paths, policy as guard_policy, strict, util
 
 POLICY = paths.p("update-policy.json")
 STATE = paths.p("update-state.json")
@@ -44,6 +44,7 @@ GUEST_CHECKS = frozenset("pair (%s, %s)" % (runner, mode)
                          for runner in ("macos-15-intel", "ubuntu-24.04")
                          for mode in ("strict", "continuity"))
 HEALTH_SECONDS = 150
+STRICT_HOLD = "本机已登记固定出口或高级防护状态待核实，暂停通用更新以保留高级防护。"
 
 
 class UpdateError(RuntimeError):
@@ -52,6 +53,21 @@ class UpdateError(RuntimeError):
 
 class UpdateHeld(UpdateError):
     """An unproven candidate must not reach install.sh, including on a manual update."""
+
+
+def _pinned():
+    """Enrollment survives pause/off. A missing marker alone cannot undo it."""
+    if any(os.path.lexists(strict.path(name)) for name in ("target", "required", "fault")):
+        return True
+    if not os.path.lexists(paths.STATE):
+        return False
+    snapshot = util.read_json(paths.STATE)
+    return isinstance(snapshot, dict) and "strict" in snapshot
+
+
+def _services():
+    labels = ("com.netguard.daemon", "com.netguard.control")
+    return ("com.netguard.strict",) + labels if _pinned() else labels
 
 
 # ---------------------------------------------------------------------------- io
@@ -251,6 +267,8 @@ def version_key(version):
 
 def validate_candidate(tree, policy, sha, state):
     """Repeat the volatile checks after download, before executing any candidate code."""
+    if _pinned():
+        raise UpdateHeld(STRICT_HOLD)
     expected_directory = policy["repo"].split("/")[-1] + "-" + sha
     if not full_sha(sha) or Path(tree).name != expected_directory:
         raise UpdateHeld("源码目录与候选提交不符，取消安装")
@@ -278,6 +296,17 @@ def daemon_ok(label):
 
 def health_problem(status, previous, expected_commit, now):
     """Reject a working process that lost protection, or a stale same-version install."""
+    if _pinned():
+        layer = status.get("strict")
+        old = previous.get("strict") or {}
+        if (not isinstance(layer, dict) or not layer.get("target")
+                or layer.get("mode") not in ("off", "blocked", "paused", "active")
+                or not isinstance(old, dict)
+                or (old.get("target") and old["target"] != layer["target"])
+                or (old.get("mode") in ("blocked", "active") and layer["mode"] not in ("blocked", "active"))
+                or (old.get("mode") == "blocked" and layer["mode"] != "blocked")
+                or not strict.alive(now)):
+            return "固定出口或独立监测未通过核验"
     source = status.get("source") or {}
     if expected_commit and (not isinstance(source, dict) or source.get("commit") != expected_commit):
         return "运行的提交与本次更新不符"
@@ -341,7 +370,7 @@ def healthy(expected_version, since, read_status=None, sleep=time.sleep, deadlin
                     guard["last_check"] < since or
                     (status.get("phase") == "protected" and guard["last_verified"] < since)):
                 reason = "等待本次安装后的新检查"
-            elif not daemon_ok("com.netguard.daemon") or not daemon_ok("com.netguard.control"):
+            elif not all(daemon_ok(label) for label in _services()):
                 reason = "后台服务没有在运行"
             else:
                 return True, "新版本 %s 正在运行，规则完整" % expected_version
@@ -382,7 +411,7 @@ def fetch_tree(policy, sha):
 
 def ensure_services():
     ok = True
-    for label in ("com.netguard.daemon", "com.netguard.control"):
+    for label in _services():
         plist = "/Library/LaunchDaemons/%s.plist" % label
         try:
             # A job may be registered but waiting to restart after a failure.
@@ -438,6 +467,8 @@ def _fresh_backup(since):
 
 def rollback(note, since=0):
     """Restore the backup this install made; never an older one (that would downgrade)."""
+    if _pinned():
+        return False, STRICT_HOLD
     backup = _fresh_backup(since)
     if not backup:
         ensure_services()
@@ -514,8 +545,12 @@ def _recover_install(previous, started, state, reason):
 
 
 def install_netguard(policy, sha, state, now):
+    if _pinned():
+        raise UpdateHeld(STRICT_HOLD)
     tree = fetch_tree(policy, sha)
     validate_candidate(tree, policy, sha, state)
+    if _pinned():
+        raise UpdateHeld(STRICT_HOLD)
     expected = version_in(tree)
     previous = util.read_json(paths.STATUS, {}) or {}
     log = os.path.join(WORK, "install-%s.log" % sha[:12])
@@ -647,6 +682,10 @@ def run_once(force=False):
         with update_lock() as acquired:
             if not acquired:
                 return {"netguard": {"action": "busy", "note": "另一次更新正在进行"}}
+            # The enrollment command holds this same lock through its write.
+            # Do not contact either upstream while the custom build is pinned.
+            if _pinned():
+                return {"netguard": {"action": "hold", "strict": True, "note": STRICT_HOLD}}
             return _run_locked(load_policy(), force)
     except (UpdateError, OSError) as exc:
         return {"netguard": {"action": "error", "note": str(exc)[:300]}}
@@ -680,6 +719,8 @@ def set_enabled(enabled):
     with update_lock() as acquired:
         if not acquired:
             raise UpdateError("更新正在进行，设置未修改，请稍后再试")
+        if enabled and _pinned():
+            raise UpdateHeld(STRICT_HOLD)
         policy = load_policy()
         policy["enabled"] = bool(enabled)
         util.write_json(POLICY, policy, mode=0o644)
@@ -689,6 +730,8 @@ def set_enabled(enabled):
 def summary():
     """For status.json and the workbench (readable without root)."""
     state = load_state()
+    if _pinned():
+        return {"enabled": False, "installed": installed_commit(), "policy_error": STRICT_HOLD}
     try:
         policy = load_policy()
     except UpdateError as exc:
@@ -711,6 +754,8 @@ def main(argv=None):
     if command in ("run", "check", "now"):
         result = run_once(force=command == "now")
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get("netguard", {}).get("strict"):
+            return 0 if command == "run" else 1
         return int(any(step.get("action") in ("failed", "error", "busy") or step.get("ok") is False
                        for step in result.values()))
     if command in ("enable", "disable"):

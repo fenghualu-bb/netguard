@@ -23,17 +23,25 @@ class StrictRendering(unittest.TestCase):
         for normal in ("ng_lan", "ng_core", "ng_tun", "ng_direct"):
             self.assertNotIn(normal, text)
         passes = [s for s in text.splitlines() if s.startswith("pass ")]
-        self.assertEqual(len(passes), 4)
+        self.assertEqual(len(passes), 3)
         self.assertEqual(passes[0], 'pass out quick on lo0 all no state label "ng_loopback"')
-        for index, key in [(1, "tun_v4"), (2, "tun_v6")]:
-            self.assertIn("out on utun42 ", passes[index])
-            self.assertIn("from %s no state" % CFG[key], passes[index])
-        self.assertIn("pass out on en7 inet proto tcp from 192.0.2.14 to { ", passes[3])
-        self.assertIn('port = 24443 user 0 group 20 flags any no state label "ng_strict_peer"', passes[3])
+        self.assertIn("out on utun42 inet from %s no state" % CFG["tun_v4"], passes[1])
+        self.assertIn("pass out on en7 inet proto tcp from 192.0.2.14 to { ", passes[2])
+        self.assertIn('port = 24443 user 0 group 20 flags any no state label "ng_strict_peer"', passes[2])
         for host in ACTIVE["peer_ips"]:
-            self.assertIn(host, passes[3])
+            self.assertIn(host, passes[2])
         self.assertLess(text.index("ng_block_all"), text.index("ng_strict_tun"))
         self.assertEqual(text, rules(dict(ACTIVE, peer_ips=list(reversed(ACTIVE["peer_ips"])))))
+
+    def test_strict_blocks_ipv6_even_on_trusted_tunnel_without_changing_base(self):
+        self.assertIn("pass out inet6 from %s " % CFG["tun_v6"], rules(None))
+        for spec in (ACTIVE, BLOCKED):
+            text = rules(spec)
+            self.assertNotIn(CFG["tun_v6"], text)
+            self.assertRegex(text, r'block return out (quick )?all label "ng_block_all"')
+            for line in text.splitlines():
+                if line.startswith("pass ") and "on lo0 " not in line:
+                    self.assertIn(" inet ", line)
 
     def test_private_source_allowed_and_pin_is_mandatory(self):
         for source in ("10.0.1.2", "100.64.0.3"):

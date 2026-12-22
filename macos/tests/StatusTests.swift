@@ -112,6 +112,68 @@ struct StatusTests {
         }
         try expect(.ok)
         precondition(model.status?.observations?.matchLabel("203.0.113.0/24") == "claude.ai")
+        // A missing strict field is an older backend. It has no privileged strict actions.
+        precondition(model.strictState == .unavailable && model.status?.strictActions.isEmpty == true)
+        let active: [String: Any] = ["mode": "active", "available": true, "target": "203.0.113.*",
+                                     "verified_at": now, "ttl": 8, "remaining": 0]
+        func strict(_ fields: [String: Any]) -> [String: Any] {
+            active.merging(fields) { _, v in v }
+        }
+        try expect(.ok, ["strict": strict(["mode": "off"])])
+        precondition(model.strictState == .off && model.status?.strictActions == [.on])
+        try expect(.ok, ["strict": strict(["mode": "off", "available": false])])
+        precondition(!model.strictConfigured && model.status?.strictActions.isEmpty == true)
+        let pair = proxy.merging(["egress_checked": true, "egress_ok": true, "egress": "203.0.113.8",
+                                  "ordinary_whitelist_entry": "203.0.113.0/24"]) { _, new in new }
+        let verified: [String: Any] = ["strict": active, "observations": pair, "dns_block": true]
+        try expect(.ok, verified)
+        precondition(model.strictState == .active && model.summaryTitle.contains("双出口"))
+        precondition(model.status?.strictActions == [.pause, .off])
+        precondition(model.status?.strictState(at: now + 7.99) == .active)
+        precondition(model.status?.strictState(at: now + 8) == .unknown)
+        precondition(model.status?.ready(at: now + 8) == false)
+        for edit in [["verified_at": now - 8], ["verified_at": now + 1], ["ttl": 0],
+                     ["ttl": 31], ["mode": "future"], ["available": false], ["target": ""]] as [[String: Any]] {
+            try expect(.stale, verified.merging(["strict": strict(edit)]) { _, new in new })
+            precondition(model.strictState == .unknown && model.status?.strictActions == [.pause, .off])
+            precondition(model.exitVerdict.tone != .ok && model.badge == "状态未知")
+        }
+        let mismatch = pair.merging(["egress": "203.0.113.9"]) { _, new in new }
+        for edit in [["observations": proxy], ["observations": mismatch], ["dns_block": false],
+                     ["flow_authorized": false]] as [[String: Any]] {
+            try expect(.stale, verified.merging(edit) { _, new in new })
+            precondition(model.strictState == .unknown)
+        }
+        let blocked = strict(["mode": "blocked", "reason": "普通出口未匹配", "available": false])
+        try expect(.bad, ["strict": blocked])
+        precondition(model.badge == "已请求阻断" && model.resolution.contains("暂停或关闭"))
+        precondition(model.status?.strictActions == [.pause, .off])
+        try expect(.bad, ["strict": blocked, "phase": "isolated", "claude_block": true],
+                   guardChanges: ["lockdown": true])
+        precondition(model.status?.strictActions == [.pause, .off] && model.resolution.contains("核验并解锁"))
+        try expect(.bad, ["strict": blocked, "killswitch_complete": false])
+        precondition(model.strictState == .unknown && model.status?.strictActions == [.pause, .off])
+        try expect(.stale, ["strict": blocked, "updated_at": now - 65])
+        precondition(model.status?.strictActions == [.pause, .off])
+        let paused = strict(["mode": "paused", "remaining": 21])
+        try expect(.warn, ["strict": paused])
+        precondition(model.status?.strictState(at: now + 11).label == "暂停中 · 00:10")
+        precondition(model.status?.strictState(at: now + 21) == .unknown)
+        precondition(model.status?.strictActions == [.on, .off])
+        try expect(.bad, ["strict": paused, "phase": "isolated", "claude_block": true],
+                   guardChanges: ["lockdown": true])
+        precondition(model.status?.strictActions == [.off])
+        for seconds in [-1, 0, 901] {
+            try expect(.stale, ["strict": strict(["mode": "paused", "remaining": seconds])])
+            precondition(model.status?.strictActions == [.off])
+        }
+        precondition(StrictAction.on.warning.contains("退出浏览器和 Claude") && StrictAction.on.warning.contains("立即断网"))
+        precondition(StrictAction.pause.warning.contains("15 分钟"))
+        for action in [StrictAction.pause, .off] {
+            precondition(action.warning.contains("基础断网保护") && action.warning.contains("现有 Claude 锁定保留"))
+        }
+        precondition(StrictAction.on.warning.contains("保存工作"))
+
         let dual: [String: Any] = ["egress_checked": true, "egress_ok": true, "egress": "2001:db8:0:0:0:0:0:1",
                                    "ordinary_whitelist_entry": "2001:db8::1"]
         try expect(.ok, ["observations": proxy.merging(dual) { _, new in new }])
