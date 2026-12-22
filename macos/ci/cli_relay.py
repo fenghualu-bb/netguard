@@ -37,8 +37,15 @@ def address_held(port, address, reuse=None):
     return False
 
 
-def address_controls(case):
+def address_controls(case, tmp):
     """Use the real relay and a real Seatbelt child, without an upstream."""
+    def state(sock, expected, code=0):
+        # SO_ACCEPTCONN is not a readable socket option on these guests.
+        # Check the inherited descriptor's actual TCP state in a fresh process.
+        result = subprocess.run([str(tmp / "socket-state"), expected], stdin=sock,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        case.assertEqual(result.returncode, code, expected)
+
     script = """
 import errno, socket, sys
 port = int(sys.argv[1])
@@ -78,28 +85,27 @@ with socket.socket(socket.AF_INET6) as other:
 """
     with contextlib.closing(tunnel.Relay(mock.Mock())) as relay:
         port = relay.port
-        # Darwin sys/socket.h. Compare with the actual positive listener
-        # rather than trusting an unverified option number or an I/O timeout.
-        accept = getattr(socket, "SO_ACCEPTCONN", 0x0002)
-        case.assertTrue(relay.listener.getsockopt(socket.SOL_SOCKET, accept))
+        state(relay.listener, "v4-listen")
         case.assertTrue(relay._v6.getsockname()[:2] == ("::1", port))
         case.assertTrue(relay._v6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
-        case.assertFalse(relay._v6.getsockopt(socket.SOL_SOCKET, accept))
+        state(relay._v6, "v6-closed")
+        state(relay._v6, "v6-listen", 5)
         for flag in (None, socket.SO_REUSEADDR, socket.SO_REUSEPORT):
-            case.assertTrue(address_held(port, "::1", flag))
+            case.assertTrue(address_held(port, "::1", flag), str(flag))
         case.assertTrue(address_held(port, "::"))
         result = subprocess.run([sys.executable, "-IB", "-c", contest, str(port)], capture_output=True, timeout=8)
         case.assertEqual(result.returncode, 0)
         command = launcher.sandbox(port) + [sys.executable, "-IB", "-c", script, str(port)]
         result = subprocess.run(command + ["held"], capture_output=True, timeout=8)
         case.assertIn(result.returncode, (0, 72))
-        case.assertFalse(relay._v6.getsockopt(socket.SOL_SOCKET, accept))
+        state(relay._v6, "v6-closed")
         case.assertTrue(address_held(port, "::1"))
         with relay.listener.accept()[0] as peer:
             peer.settimeout(1)
             case.assertEqual(peer.recv(1), b"")
         case.assertFalse(select.select([relay.listener], [], [], .1)[0])
         relay.withdraw()
+        state(relay._v6, "v6-closed")
         case.assertTrue(address_held(port, "::1"))
     # A bound, non-listening TCP socket can silently drop a SYN on Darwin.
     # Require the very same address, port and sandbox to work on release.
@@ -108,7 +114,8 @@ with socket.socket(socket.AF_INET6) as other:
         released.bind(("::1", port))
         released.listen(1)
         released.settimeout(3)
-        case.assertTrue(released.getsockopt(socket.SOL_SOCKET, accept))
+        state(released, "v6-listen")
+        state(released, "v6-closed", 5)
         reopened = subprocess.run(command + ["free"], capture_output=True, timeout=8)
         case.assertEqual(reopened.returncode, 0)
         with released.accept()[0] as peer:
@@ -472,7 +479,7 @@ def verify_relay(case, tmp, client_env, arguments):
             verify_service(case)
     finally:
         # Both independent negative controls are mandatory on this test branch.
-        address_controls(case)
+        address_controls(case, tmp)
 
 
 def transport_controls(case, port):

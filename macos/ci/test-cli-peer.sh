@@ -36,6 +36,7 @@ if [ "${1:-}" = --guard-only ]; then
     /usr/bin/python3 -IB ci/gateway_lab/cli_guard.py "$tmp"
     exit 0
 fi
+xcrun clang -std=c11 -Wall -Wextra -Werror -o "$tmp/socket-state" ci/socket_state.c
 xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_FILTER_TESTS -target "$(uname -m)-apple-macos13.0" \
     -o "$tmp/decision" ci/ProbeDecision.swift extension/FlowPolicy.swift extension/Identity.swift -framework Security
 /usr/bin/python3 -IB ci/cli_peer.py "$tmp"
