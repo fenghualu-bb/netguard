@@ -407,6 +407,9 @@ def experiment(user):
 def main():
     user = guest()
     if os.getuid() != 0:
+        if ROLE == "fence-probe":
+            from client_socket import verify
+            verify(user)
         os.execve("/usr/bin/sudo", ["sudo", "-n", "-E", "/usr/bin/python3", "-IB",
                                     str(Path(__file__).resolve()), "--fixture"], os.environ)
     experiment(user)
