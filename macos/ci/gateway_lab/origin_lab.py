@@ -262,7 +262,7 @@ def cases(sender, observer, relay, client, sink):
         attempt("unverified observation", fault=fault, traces=1)
     attempt("unverified observation", fault="replay")
     attempt("ambiguous fields", fault="duplicate", traces=1)
-    for fault in ("close", "framing", "age", "redirect", "too_large"):
+    for fault in ("close", "framing", "age", "redirect", "too_large", "no_type"):
         attempt("unexpected framing, cache, redirect or status", fault=fault, traces=1)
     attempt("channel lost or invalid", fault="drop", traces=1)
     attempt("channel lost or invalid", fault="stall", scenario="stall", traces=1)

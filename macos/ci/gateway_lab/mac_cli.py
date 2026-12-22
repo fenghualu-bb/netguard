@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import stat
 import subprocess
@@ -43,9 +44,12 @@ def test_directory():
 
 def request(stream):
     line = stream.readline(8192).split()
-    require(len(line) == 3 and line[0] == b"POST" and line[1].split(b"?", 1)[0] == b"/v1/messages"
+    require(len(line) == 3 and line[0] == b"POST"
+            and line[1] in (b"/v1/messages", b"/v1/messages?beta=true")
             and line[2] == b"HTTP/1.1", "expected the synthetic messages request")
     headers = http.client.parse_headers(stream)
+    require(not headers.defects and headers.get_all("anthropic-version") == ["2023-06-01"],
+            "unexpected messages protocol version")
     require(headers.get_all("x-api-key") == ["local-test-placeholder"]
             and not headers.get("Authorization"), "unexpected fixture authentication")
     lengths = headers.get_all("Content-Length", [])
@@ -72,39 +76,40 @@ def request(stream):
     payload = json.loads(body)
     require(isinstance(payload, dict) and isinstance(payload.get("messages"), list)
             and payload["messages"] and b"local test" in body, "missing synthetic CLI prompt")
-    # Only the body traverses the test channel, never the HTTP credentials.
-    return body, payload.get("stream") is True
+    # The channel supplies its own fixed placeholder. Never forward client headers.
+    return line[1].decode("ascii"), headers["anthropic-version"], body
 
 
-def response(allowed, streaming):
+def message_response(payload, marker):
+    """The synthetic origin returns the marker as assistant text only."""
     def encode(data):
         return json.dumps(data, separators=(",", ":")).encode("ascii")
 
-    kind = b"application/json"
-    status = b"200 OK" if allowed else b"403 Forbidden"
-    msg = dict(id="msg_fixture", type="message", role="assistant", model="claude-sonnet-4-6",
+    msg = dict(id="msg_fixture", type="message", role="assistant", model=payload["model"],
                content=[], stop_reason=None, stop_sequence=None, usage=dict(input_tokens=1, output_tokens=0))
-    if not allowed:
-        body = encode(dict(type="error", error=dict(type="permission_error", message="fixture unavailable")))
-    elif streaming:
-        kind = b"text/event-stream"
+    if payload.get("stream") is True:
         events = [dict(type="message_start", message=msg),
                   dict(type="content_block_start", index=0, content_block=dict(type="text", text="")),
-                  dict(type="content_block_delta", index=0, delta=dict(type="text_delta", text="OK")),
+                  dict(type="content_block_delta", index=0, delta=dict(type="text_delta", text=marker)),
                   dict(type="content_block_stop", index=0),
                   dict(type="message_delta", delta=dict(stop_reason="end_turn", stop_sequence=None),
                        usage=dict(output_tokens=1)),
                   dict(type="message_stop")]
         body = b"".join(b"event: " + item["type"].encode() + b"\ndata: " + encode(item) + b"\n\n"
                         for item in events)
-    else:
-        body = encode(dict(msg, content=[dict(type="text", text="OK")], stop_reason="end_turn",
-                           usage=dict(input_tokens=1, output_tokens=1)))
-    return (b"HTTP/1.1 " + status + b"\r\nConnection: close\r\nContent-Type: " + kind
+        return "text/event-stream", body
+    return "application/json", encode(dict(msg, content=[dict(type="text", text=marker)],
+                                           stop_reason="end_turn", usage=dict(input_tokens=1, output_tokens=1)))
+
+
+def response(allowed, mime, body):
+    require(mime in ("text/event-stream", "application/json"), "unexpected reply type")
+    status = b"200 OK" if allowed else b"403 Forbidden"
+    return (b"HTTP/1.1 " + status + b"\r\nConnection: close\r\nContent-Type: " + mime.encode("ascii")
             + b"\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
 
 
-def exercise(tmp, driver, allowed, receiver_ports):
+def exercise(tmp, driver, allowed, receiver_ports, origin):
     from cli_peer import arguments, check_socket_owner, client_env
     from netguard.launcher import sandbox
     from channel import Denied
@@ -120,29 +125,50 @@ def exercise(tmp, driver, allowed, receiver_ports):
         env = client_env(home, "http://127.0.0.1:%d" % port)
         command = sandbox(port) + [str(tmp / "claude")] + arguments()
         proc = subprocess.Popen(command, env=env, cwd=home, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+                                stdout=subprocess.PIPE if allowed else subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, close_fds=True)
         try:
             conn, peer = gateway.accept()
             with conn, conn.makefile("rb") as stream:
                 conn.settimeout(10)
                 check_socket_owner(peer, proc.pid, port)
-                body, streaming = request(stream)
+                original = request(stream)
                 check_socket_owner(peer, proc.pid, port)
+                marker = None
+
+                def messages(path, version, body):
+                    # Runs on the origin thread only after a complete Messages
+                    # POST. Neither the CLI nor the gateway chooses its answer.
+                    nonlocal marker
+                    require(allowed and marker is None and original == (path, version, body),
+                            "unexpected or repeated upstream request")
+                    marker = secrets.token_hex(16)
+                    return message_response(json.loads(body), marker)
+
+                origin.messages = messages
                 try:
-                    result = driver.submit(body)
+                    mime, data = driver.messages(*original)
                 except Denied as refusal:
                     # A timeout after the first GET is not a successful denial.
-                    require(not allowed and str(refusal) == "unverified observation",
+                    require(not allowed and marker is None and str(refusal) == "unverified observation",
                             "unexpected channel rejection")
+                    mime = "application/json"
+                    data = b'{"type":"error","error":{"type":"permission_error","message":"fixture unavailable"}}'
                 else:
-                    require(allowed and result == b"OK", "unexpected channel delivery")
-                conn.sendall(response(allowed, streaming))
-            # The acceptance criterion is the receiver's record of this POST.
-            # No follow-up request or retry is ever forwarded.
-            try:
-                proc.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                pass
+                    require(allowed and marker is not None, "unexpected channel delivery")
+                conn.sendall(response(allowed, mime, data))
+            if allowed:
+                # Keep stdout private. An upstream receipt alone cannot prove
+                # the real client decoded the JSON or streaming response.
+                output, _ = proc.communicate(timeout=20)
+                require(proc.returncode == 0 and marker.encode("ascii") in output,
+                        "CLI did not successfully display the origin reply")
+            else:
+                # Refusal is verified at B. Some clients may retry locally.
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    pass
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -171,10 +197,10 @@ def main():
 
         selected = b
         driver = Driver("127.0.0.1", client_ctx, dial)
-        exercise(tmp, driver, False, ports)
+        exercise(tmp, driver, False, ports, b)
         require(not a.events and b.events, "failed to reach the mismatched receiver")
         selected = a
-        exercise(tmp, driver, True, ports)
+        exercise(tmp, driver, True, ports, a)
     require(b.completed == 0 and b.events
             and all(ip == "::1" and kind == "trace" for _, ip, kind in b.events),
             "mismatched receiver saw business data or no trace")
@@ -182,7 +208,7 @@ def main():
             and {ip for _, ip, _ in a.events} == {"127.0.0.1"}
             and len({cid for cid, _, _ in a.events}) == 1, "delivery not bound to the checked connection")
     print("PASS sandboxed signed CLI and loopback gateway: B trace only, A two traces and one POST "
-          "on the same synthetic TLS connection", flush=True)
+          "on the same synthetic TLS connection, random origin reply displayed with exit 0", flush=True)
 
 
 if __name__ == "__main__":

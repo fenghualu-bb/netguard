@@ -1,6 +1,6 @@
 """Hosted test fixture. One HTTPS request on the exact connection tested.
 
-No HTTP pool, alternate route, auth, session ticket cache, redirects, automatic
+No HTTP pool, alternate route, real auth, session ticket cache, redirects, automatic
 retry, certificate installation, or authorization for other sockets. This
 deliberately supports only the lab origin's narrow HTTP/1.1 response format.
 """
@@ -19,6 +19,8 @@ import time
 
 HOST = "origin.example.invalid"
 MAX = 1 << 20
+PATHS = ("/v1/messages", "/v1/messages?beta=true")
+TYPES = ("text/event-stream", "application/json")
 
 
 class Denied(Exception):
@@ -69,29 +71,38 @@ def response(sock, size, mime):
                  and int(lengths[0]) <= size)
         chunked = not lengths and encodings == ["chunked"] and reply.chunked
         content = headers.get_all("Content-Type", [])
+        choices = (mime,) if isinstance(mime, str) else mime
         keep = headers.get_all("Connection", [])
         verify(reply.version == 11 and reply.status == 200 and
                not headers.defects and not reply.will_close and (fixed or chunked) and
                (not keep or (len(keep) == 1 and keep[0].lower() == "keep-alive")) and
-               len(content) == 1 and content[0].lower() in (mime, mime + "; charset=utf-8") and
+               len(content) == 1 and any(content[0].lower() in (m, m + "; charset=utf-8") for m in choices) and
                not any(x in headers for x in ("Location", "Content-Encoding",
                                               "Upgrade", "Age", "Via", "Set-Cookie")),
                "unexpected framing, cache, redirect or status")
         data = reply.read(size + 1)
         verify(len(data) <= size and (chunked or len(data) == int(lengths[0])), "truncated or oversized")
-        return data
+        return data if isinstance(mime, str) else (content[0].split(";")[0].lower(), data)
 
 
-def trace(data, nonce, target):
+def trace(data, nonce, target, host=HOST):
     fields = {}
     for row in data.decode("ascii").splitlines():
         key, sep, value = row.partition("=")
         verify(sep and re.fullmatch("[a-z0-9_]+", key) and key not in fields and
                value.isprintable(), "ambiguous fields")
         fields[key] = value
-    verify(fields.get("h") == HOST and fields.get("uag") == nonce and
+    verify(fields.get("h") == host and fields.get("uag") == nonce and
            fields.get("http") == "http/1.1" and fields.get("visit_scheme") == "https" and
            fields.get("ip") == target, "unverified observation")
+
+
+def diagnostic(sock, host):
+    """Read-only transaction, no session state or business headers."""
+    nonce = "NetGuardDiagnostic/" + secrets.token_hex(16)
+    sock.sendall((f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host}\r\n"
+                  f"User-Agent: {nonce}\r\nCache-Control: no-store\r\n\r\n").encode())
+    return response(sock, 4096, "text/plain"), nonce
 
 
 class Driver:
@@ -111,7 +122,12 @@ class Driver:
         """Readiness signal only. This cannot authorize any other connection."""
         return self._exchange(None)
 
-    def _exchange(self, body):
+    def messages(self, path, version, body):
+        verify(type(body) is bytes and 0 < len(body) <= MAX and type(path) is str and
+               path in PATHS and version == "2023-06-01", "unsupported synthetic API request")
+        return self._exchange(body, path=path, messages=True)
+
+    def _exchange(self, body, path=PATHS[0], messages=False):
         verify(self.serial.acquire(blocking=False), "busy")
         try:
             verify(self.context.check_hostname and self.context.verify_mode == ssl.CERT_REQUIRED,
@@ -132,17 +148,19 @@ class Driver:
                            "unexpected TLS channel")
                     for _ in range(2):
                         active(sock)
-                        nonce = "test-" + secrets.token_hex(16)
-                        sock.sendall((f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {HOST}\r\n"
-                                      f"User-Agent: {nonce}\r\nCache-Control: no-store\r\n\r\n").encode())
-                        trace(response(sock, 4096, "text/plain"), nonce, self.target)
+                        data, nonce = diagnostic(sock, HOST)
+                        trace(data, nonce, self.target)
                     if body is None:
                         active(sock)
                         return True
-                    header = (f"POST /v1/messages HTTP/1.1\r\nHost: {HOST}\r\n"
-                              f"Content-Length: {len(body)}\r\n\r\n").encode()
+                    fields = ("x-api-key: local-test-placeholder\r\nanthropic-version: 2023-06-01\r\n"
+                              "Content-Type: application/json\r\n") if messages else ""
+                    header = (f"POST {path} HTTP/1.1\r\nHost: {HOST}\r\n"
+                              f"{fields}Content-Length: {len(body)}\r\n\r\n").encode()
                     active(sock)
                     sock.sendall(header + body)
+                    if messages:
+                        return response(sock, 16384, TYPES)
                     result = response(sock, 2, "text/plain")
                     verify(result == b"OK", "response")
                     return result
@@ -150,6 +168,7 @@ class Driver:
             raise Denied("channel lost or invalid") from error
         finally:
             self.serial.release()
+
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -163,10 +182,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.traces = 0
         super().handle()
 
-    def reply(self, data, status=200, extra=()):
+    def reply(self, data, status=200, extra=(), mime="text/plain"):
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Content-Type", "text/plain")
+        if self.server.owner.fault != "no_type":
+            self.send_header("Content-Type", mime)
         for pair in extra:
             self.send_header(*pair)
         self.end_headers()
@@ -178,7 +198,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         nonce = self.headers.get("User-Agent", "")
         if (self.path != "/cdn-cgi/trace" or self.headers.get("Host") != HOST or
                 self.headers.get("Cache-Control") != "no-store" or
-                not re.fullmatch("test-[a-f0-9]{32}", nonce) or
+                not re.fullmatch("NetGuardDiagnostic/[a-f0-9]{32}", nonce) or
                 len(self.headers) != 3 or set(self.headers) != {"Host", "User-Agent", "Cache-Control"}):
             origin.events.append((self.ident, address, "unexpected"))
             self.close_connection = True
@@ -224,10 +244,23 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         address = self.client_address[0]
         origin.events.append((self.ident, address, "business"))
         length = int(self.headers.get("Content-Length", 0))
-        if (self.path != "/v1/messages" or self.headers.get("Host") != HOST or
-                self.traces != 2 or not 0 < length <= MAX or len(self.rfile.read(length)) != length):
+        if (self.path not in PATHS or self.headers.get("Host") != HOST or
+                self.traces != 2 or not 0 < length <= MAX):
             self.close_connection = True
             return
+        body = self.rfile.read(length)
+        if len(body) != length:
+            self.close_connection = True
+            return
+        if origin.messages is not None:
+            if (self.headers.get_all("x-api-key") != ["local-test-placeholder"] or
+                    self.headers.get_all("anthropic-version") != ["2023-06-01"] or
+                    self.headers.get_all("Content-Type") != ["application/json"] or len(self.headers) != 5):
+                self.close_connection = True
+                return
+            mime, result = origin.messages(self.path, self.headers["anthropic-version"], body)
+            origin.completed += 1
+            return self.reply(result, mime=mime)
         origin.completed += 1
         if origin.fault == "lost_ack":
             self.close_connection = True
@@ -241,6 +274,7 @@ class Receiver:
     def __init__(self, context, address, port=0):
         verify(address in ("127.0.0.1", "::1", "203.0.113.3"), "fixture address")
         self.events, self.fault, self.lie, self.completed = [], None, None, 0
+        self.messages = None
         owner_ref = self
 
         class Site(http.server.ThreadingHTTPServer):
