@@ -170,7 +170,7 @@ def check_exit(gate):
     lock = threading.Lock()
     spent = False
 
-    def before_launch(current, *, check_image=None):
+    def before_launch(current, *, check_image=None, arm=None):
         nonlocal spent
         with lock:
             check(not spent, "本次启动核验不可重复使用。")
@@ -179,6 +179,14 @@ def check_exit(gate):
         _remaining(budget)
         gate.verify()
         check(_binding(gate) == binding, "启动前出口或代理发生变化。")
+        if arm is not None:
+            # No CLI code runs during setup. Give the waiting process the
+            # original deadline, then recheck the grant before final exec.
+            _remaining(budget)
+            arm(budget.start[1] + budget.seconds)
+            _remaining(budget)
+            gate.verify()
+            check(_binding(gate) == binding, "准备期间出口或代理发生变化。")
         if check_image is not None:
             check_image()
         _remaining(budget)

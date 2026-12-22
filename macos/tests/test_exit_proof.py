@@ -86,6 +86,37 @@ class Preflight(unittest.TestCase):
                 with self.subTest(after=after, wall=wall), self.assertRaises(Refused):
                     final(self.gate)
 
+    def test_port_setup_cannot_extend_or_reuse_the_original_proof(self):
+        with mock.patch.object(proof, "time") as clock:
+            for mode in ("slow", "replacement", "withdrawal", "ok"):
+                clock.monotonic.return_value, clock.time.return_value = 100, 1000
+                self.gate.verify.side_effect = None
+                self.gate.pid = 47
+                final = self.run_pair(reply(ONE), reply(TWO))
+                image = mock.Mock()
+                calls = []
+
+                def arm(deadline):
+                    calls.append(deadline)
+                    if mode == "slow":
+                        clock.monotonic.return_value, clock.time.return_value = 105, 1005
+                    if mode == "replacement":
+                        self.gate.pid = 48
+                    if mode == "withdrawal":
+                        self.gate.verify.side_effect = Refused("withdrawn")
+
+                with self.subTest(mode=mode):
+                    if mode == "ok":
+                        final(self.gate, check_image=image, arm=arm)
+                        image.assert_called_once_with()
+                    else:
+                        with self.assertRaises(Refused):
+                            final(self.gate, check_image=image, arm=arm)
+                        image.assert_not_called()
+                    with self.assertRaisesRegex(Refused, "不可重复"):
+                        final(self.gate, arm=arm)
+                    self.assertEqual(calls, [1005])
+
     def test_delayed_local_peer_cannot_receive_connect_name(self):
         with mock.patch.object(proof, "time") as clock, mock.patch.object(tunnel.socket, "socket") as sock, \
                 mock.patch.object(tunnel, "confirm_peer") as peer:

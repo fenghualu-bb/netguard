@@ -1,5 +1,6 @@
 """Explicit, unprivileged launch paths. Never replace Claude, its links or a user's shell."""
 import os
+from functools import partial
 from pathlib import Path
 import re
 import signal
@@ -9,7 +10,7 @@ import sys
 import threading
 import time
 
-from . import claude, control, probes, tunnel, util
+from . import claude, control, port_keeper, probes, tunnel, util
 from .launch_gate import Gate, Rechecking, Refused, check
 
 APP = Path("/Applications/Claude.app")
@@ -140,7 +141,7 @@ def environment(port, source):
 
 def supervise(gate, path, args, before_launch):
     relay = tunnel.Relay(gate)
-    child = None
+    ports = port_keeper.Custody()
     previous = {}
 
     def cancel(*_):
@@ -155,12 +156,31 @@ def supervise(gate, path, args, before_launch):
         for sig, handler in ((signal.SIGINT, lambda *_: None), (signal.SIGTERM, cancel), (signal.SIGHUP, cancel)):
             previous[sig] = signal.signal(sig, handler)
         env = environment(relay.port, os.environ)
-        before_launch(gate)
+
+        def arm(deadline):
+            try:
+                ports.arm(relay, command, env, subprocess.Popen, deadline)
+            except (OSError, RuntimeError, ValueError):
+                raise Refused("无法独立保留本次中继端口，拒绝启动。") from None
+
+        before_launch(gate, arm=arm)
         check(relay.live(), "启动前核验已过期，拒绝启动。")
-        child = subprocess.Popen(command, env=env, close_fds=True)
+        try:
+            child = ports.start()
+        except (OSError, RuntimeError):
+            raise Refused("未能确认端口保留进程与受限子进程，拒绝启动。") from None
         worker = threading.Thread(target=relay.run, args=(child.pid,), daemon=True)
         worker.start()
         while child.poll() is None:
+            if ports.keeper.poll() is not None:
+                # A normal NOTE_EXIT can race our first child.poll(). Stop
+                # forwarding before waiting to distinguish the two events.
+                relay.withdraw()
+                try:
+                    child.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    raise Refused("端口保留进程意外退出，已撤销转发。") from None
             check(worker.is_alive() and relay.live(), "本次受限连接已关闭。代理或路由核验未通过。")
             gate.verify()
             try:
@@ -173,6 +193,7 @@ def supervise(gate, path, args, before_launch):
         # the child exits, including the grace period before a forced stop.
         try:
             relay.withdraw()
+            child = ports.child
             if child is not None and child.poll() is None:
                 child.terminate()
                 try:
@@ -181,13 +202,17 @@ def supervise(gate, path, args, before_launch):
                     child.kill()
                     child.wait()
                 try:
-                    print("NetGuard 已撤销转发并停止本次启动的 Claude Code。", file=sys.stderr)
+                    if ports.started:
+                        print("NetGuard 已撤销转发并停止本次启动的 Claude Code。", file=sys.stderr)
                 except (OSError, ValueError):
                     pass  # The foreground terminal may already be gone.
         finally:
-            relay.close()
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
+            try:
+                ports.close()
+            finally:
+                relay.close()
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
 
 
 def launch(target, args):
@@ -241,7 +266,7 @@ def prepare(gate, code):
     if not code:
         gate.refresh()
         check_desktop_idle(gate)
-    return path, lambda current: before_launch(current, check_image=check_image)
+    return path, partial(before_launch, check_image=check_image)
 
 
 def main(target, args):

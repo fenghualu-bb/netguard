@@ -186,9 +186,12 @@ def shutdown_control(case, home):
     env = {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}
     try:
         with mock.patch.object(tunnel, "Relay", return_value=relay), mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(launcher.subprocess, "Popen", side_effect=start):
+                mock.patch.object(launcher, "subprocess") as sp:
+            sp.Popen = start
+            sp.TimeoutExpired = subprocess.TimeoutExpired
             with case.assertRaisesRegex(Refused, "受限连接已关闭"):
-                launcher.supervise(gate, Path(sys.executable), ["-IB", "-c", script, str(ready)], lambda _: None)
+                launcher.supervise(gate, Path(sys.executable), ["-IB", "-c", script, str(ready)],
+                                   lambda _, *, arm: arm(time.time() + tunnel.LIVE_TTL))
         case.assertEqual(signal.getsignal(signal.SIGHUP), prior)
         case.assertTrue(ready.is_file() and len(children) == 1 and children[0].returncode == -signal.SIGKILL)
         case.assertEqual(events, [("term", True, True, True), ("kill", True, True, True)])
@@ -425,6 +428,8 @@ def verify_relay(case, tmp, client_env, arguments):
                 "fenghualu-bb/netguard" and os.environ.get("GITHUB_REF") ==
                 "refs/heads/codex/single-egress-independent-20261222"):
             from peer_service import verify_service
+            from cli_custody import verify_custody
+            controls.callback(verify_custody, case, tmp, address_held)
             controls.callback(verify_service, case)
         controls.callback(pending_control, case)
         controls.callback(withdrawal_control, case)
@@ -606,7 +611,7 @@ def verify_signed_relay(case, tmp, client_env, arguments):
                 sp.TimeoutExpired = subprocess.TimeoutExpired
                 with case.assertRaises(Refused):
                     launcher.supervise(gate, binary, arguments(),
-                                       lambda current: final(current, check_image=unchanged))
+                                       lambda current, *, arm: final(current, check_image=unchanged, arm=arm))
                 with case.assertRaisesRegex(Refused, "不可重复"):
                     final(gate)
             worker.join(timeout=6)

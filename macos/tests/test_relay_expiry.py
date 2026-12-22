@@ -201,7 +201,7 @@ class RelayExpiry(unittest.TestCase):
         with mock.patch.object(launcher, "signal"), mock.patch.object(launcher, "subprocess") as process, \
                 self.assertRaisesRegex(Refused, "expired"):
             launcher.supervise(self.gate, Path("fixture"), [], final)
-        final.assert_called_once_with(self.gate)
+        final.assert_called_once_with(self.gate, arm=mock.ANY)
         process.Popen.assert_not_called()
         self.socket.return_value.close.assert_called_once()
 
@@ -211,7 +211,7 @@ class RelayExpiry(unittest.TestCase):
             with self.subTest(sig=sig), mock.patch.object(launcher, "subprocess") as process, \
                     mock.patch.object(launcher.signal, "signal", side_effect=lambda s, h: handlers.setdefault(s, h)):
                 with self.assertRaises(Refused):
-                    launcher.supervise(self.gate, Path("fixture"), [], lambda _: handlers[sig]())
+                    launcher.supervise(self.gate, Path("fixture"), [], lambda _, *, arm: handlers[sig]())
                 process.Popen.assert_not_called()
 
     def test_listener_held_until_reap_even_if_terminal_is_gone(self):
@@ -245,13 +245,17 @@ class RelayExpiry(unittest.TestCase):
                 handlers[sig] = handler
                 return previous
 
+            ports = mock.Mock(child=child, started=True)
+            ports.start.return_value = child
+            ports.keeper.poll.return_value = None
             with self.subTest(delayed=delayed), mock.patch.object(tunnel, "Relay", return_value=relay), \
-                    mock.patch.object(launcher.subprocess, "Popen", return_value=child), \
+                    mock.patch.object(launcher.port_keeper, "Custody", return_value=ports), \
                     mock.patch.object(launcher.threading, "Thread"), mock.patch.object(launcher.signal, "signal", install), \
                     mock.patch("builtins.print", side_effect=BrokenPipeError()):
                 with self.assertRaisesRegex(Refused, "locked"):
                     launcher.supervise(self.gate, Path("fixture"), [], mock.Mock())
             self.assertEqual(events, ["term"] + (["kill"] if delayed else []) + ["reap", "close", "close-v6"])
+            ports.close.assert_called_once_with()
             self.assertEqual(handlers, old)
 
     def test_no_socket_for_proxy_check_stops_the_session(self):
