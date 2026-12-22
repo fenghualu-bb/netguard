@@ -1,4 +1,5 @@
 """Explicit, unprivileged launch paths. Never replace Claude, its links or a user's shell."""
+import contextlib
 import os
 from functools import partial
 from pathlib import Path
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 
-from . import claude, control, port_keeper, probes, tunnel, util
+from . import claude, control, port_keeper, probes, route_events, tunnel, util
 from .launch_gate import Gate, Rechecking, Refused, check
 
 APP = Path("/Applications/Claude.app")
@@ -217,6 +218,11 @@ def supervise(gate, path, args, before_launch):
 
 def launch(target, args):
     check(target in ("desktop", "code"), "未知的启动目标。")
+    with contextlib.closing(route_events.Session()) as routes:
+        return _launch(target, args, routes)
+
+
+def _launch(target, args, routes):
     deadline = time.monotonic() + 4
     gate = None
     while True:
@@ -225,7 +231,9 @@ def launch(target, args):
                   "请用安装 NetGuard 的当前桌面用户启动，不要使用 sudo。")
             check(target == "code" or not args, "桌面版不接受额外参数。")
             if gate is None:
-                gate = Gate(target == "code")
+                # Keep the same observer across Desktop rechecks and all CLI
+                # writes. Do not transfer its descriptor to a client or keeper.
+                gate = Gate(target == "code", routes=routes)
             else:
                 gate.refresh()  # Retain the original identity, port and exit binding.
             path, before_launch = prepare(gate, target == "code")

@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from channel import Denied, Receiver, fixture_tls
+from client_evidence import measure
 from client_fence import LOOP, control, guest, require
 from client_session import ClientGroup, ClientScope
 
@@ -42,7 +43,14 @@ def recover_local(replace, gate):
         print("PASS two fresh TLS sessions before local listener admission", flush=True)
 
 
-def cut_live(conn, challenge, pf, replace):
+def prepare_cut():
+    # Only the disposable TLS context can be prepared early. The independent
+    # wrong-source observation and PF transition still require a live client.
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
+        return fixture_tls(Path(folder))
+
+
+def cut_live(conn, challenge, pf, replace, contexts, recheck):
     """A hostile local sink signals acceptance *after* an independent veto.
 
     This fixture never connects to an upstream. A positive control with
@@ -52,23 +60,21 @@ def cut_live(conn, challenge, pf, replace):
     require(conn.getsockname()[0] == conn.getpeername()[0] == LOOP
             and challenge in (b"HTTP/1.1 200 Connection established\r\n\r\n",
                               b"\x89\x02ok"), "unexpected challenge")
-    with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
-        server, tls = fixture_tls(Path(folder))
+    server, tls = contexts
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     with Receiver(server, "::1") as wrong:
         veto = LocalAdmission(lambda _: replace(None, source=source), tls)
         require(not veto.check((wrong,), None) and veto.sealed and not wrong.completed
                 and len(wrong.events) == 1 and wrong.events[0][-1] == "trace", "missing live B observation")
         require(not select.select([conn], [], [], .1)[0], "connection closed or received early data")
-        before = pf.packet_count("ng_vm_inflight")
-        conn.sendall(challenge)
-        if select.select([conn], [], [], 1.5)[0]:
-            try:
-                require(not conn.recv(16), "client spoke after revocation")
-            except ConnectionResetError:
-                pass
-        hits = pf.packet_count("ng_vm_inflight") - before
-        print("OBS signed exact established socket PF denials after challenge", hits, flush=True)
-        require(hits > 0, "no packet on challenged tuple")
+        if recheck is not None:
+            recheck()
+            require(not select.select([conn], [], [], 0)[0], "connection ended during peer validation")
+        result = measure(conn, challenge, lambda: pf.packet_count("ng_vm_inflight"))
+        print("OBS signed challenge pre-existing hits, outcome, elapsed ms", result.before, result.outcome,
+              result.elapsed_ms, flush=True)
+        print("OBS signed exact established socket PF denials after challenge", result.hits, flush=True)
+        require(result.denied, "no packet on challenged tuple")
         print("PASS live signed socket sealed by wrong-source TLS observation, "
               "exact PF hits and no client payload at the same sink", flush=True)
 

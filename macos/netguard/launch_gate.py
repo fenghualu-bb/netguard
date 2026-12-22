@@ -61,8 +61,10 @@ def port_for(probe, profile):
 
 
 class Gate:
-    def __init__(self, code, *, root=control.ROOT, owner=0, clock=time.time, factory=probes.Probes):
+    def __init__(self, code, *, root=control.ROOT, owner=0, clock=time.time, factory=probes.Probes, routes=None):
         self.root, self.owner, self.clock, self.code = root, owner, clock, code
+        check(root != control.ROOT or routes is not None, "受控启动缺少独立路由监测。")
+        self._routes = routes
         self.lock = threading.Lock()
         self.binding = None
         self.enrollment = None
@@ -84,6 +86,10 @@ class Gate:
     def verify(self):
         with self.lock:
             return self._verify()
+
+    def _check_routes(self):
+        if self._routes is not None:
+            check(self._routes.unchanged(), "路由通知中断或网络路径变化，本次会话已结束。请重新核验后启动。")
 
     def _check_enrollment(self, status, obs):
         """Only narrow an existing grant. Never infer a target from a probe.
@@ -145,6 +151,7 @@ class Gate:
     def _verify(self):
         """Read status before state. A newer restrictive commit wins over a green display."""
         start, mono = self.clock(), time.monotonic()
+        self._check_routes()
         status, published = read(self.root, "status.json", self.owner)
         snapshot, committed = read(self.root, "state.json", self.owner)
         now = self.clock()
@@ -197,6 +204,7 @@ class Gate:
         check(status["observations"].get("watch_stamp") == watcher
               and watch_lease.active(self.root, self.owner, watcher),
               "无法确认本轮核验的后台进程仍在运行，拒绝转发。")
+        self._check_routes()
         # A slow final stat must not spend an expired grant. The grant, the
         # displayed status and the narrower target review have distinct limits.
         end, elapsed = self.clock(), time.monotonic() - mono

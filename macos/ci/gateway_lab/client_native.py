@@ -158,9 +158,14 @@ def observe(proc, user, gate, other, live_cut, sample):
                           "other UID unaffected", flush=True)
                     require(sample("initial"), "fresh enrollment required")
                     conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    record = conn.recv(6, socket.MSG_WAITALL)
-                    require(len(record) == 6 and record[:2] == b"\x16\x03" and record[5] == 1,
-                            "missing app TLS ClientHello")
+                    # Consume the whole first record before closing the control.
+                    # Unread bytes at close can reset an otherwise healthy peer.
+                    header = conn.recv(5, socket.MSG_WAITALL)
+                    size = int.from_bytes(header[3:], "big")
+                    require(len(header) == 5 and header[:2] == b"\x16\x03" and 4 <= size <= 16384
+                            and conn.recv(1) == b"\x01" and len(conn.recv(size - 1, socket.MSG_WAITALL)) == size - 1,
+                            "missing complete TLS ClientHello record")
+                    conn.shutdown(socket.SHUT_WR)
                     current = procs.current(owner)
                     require(current and current["start"] == start and selected(owner, user.pw_uid),
                             "client disappeared during TLS")
@@ -179,7 +184,12 @@ def observe(proc, user, gate, other, live_cut, sample):
                 else:
                     require(sample("restored"), "missing new-session control")
                     require((owner, start) == peer_owner(proc, user, conn, observed), "owner changed before cut")
-                    live_cut(conn, b"HTTP/1.1 200 Connection established\r\n\r\n")
+
+                    def verify_pending():
+                        require((owner, start) == peer_owner(proc, user, conn, observed),
+                                "signed Desktop peer no longer established at challenge")
+
+                    live_cut(conn, b"HTTP/1.1 200 Connection established\r\n\r\n", verify_pending)
                     audit(proc, user, observed)
                     sealed = True
                     break

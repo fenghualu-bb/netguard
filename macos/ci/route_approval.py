@@ -43,12 +43,46 @@ def hosted(observer=False):
 def ordinary_observer(index):
     # Test whether an ordinary launcher can independently notice a change
     # even if the daemon has not yet returned from a blocking probe.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from netguard.route_events import RouteEvents
-    with contextlib.closing(RouteEvents.open()) as listener:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    from flow_fixture import fixed_service
+    from netguard import paths
+    from netguard.launch_gate import Gate, Refused
+    from netguard.route_events import RouteEvents, Session
+
+    case = unittest.TestCase()
+    with contextlib.ExitStack() as stack:
+        stack.callback(case.doCleanups)
+        svc, _, probes, now, *_ = fixed_service(case)
+        probes.boot = int(now()) - 200_000_000
+        probes.flclash_ports = lambda *_: [7890]
+        root = Path(paths.STATE).parent
+        svc.tick()
+        require(svc.write_status()["egress_review"]["code"] == "observed", "no initial grant")
+
+        def launch(code, routes):
+            return Gate(code, root=root, owner=os.getuid(), clock=now, factory=lambda _: probes, routes=routes)
+
+        listener = stack.enter_context(contextlib.closing(RouteEvents.open()))
         require(listener.stream and not listener.stream.getblocking(), "no ordinary route listener")
-        os.write(1, b"R")
-        expect_address(listener.stream, index, timeout=12)
+        sessions = [stack.enter_context(contextlib.closing(Session())) for _ in range(2)]
+        desktop = launch(False, sessions[0])
+        code = launch(True, sessions[1])
+        snapshot = launch(True, None)  # Temporary fixture, never an installed root.
+        with stream(code) as (relay, sender, sink):
+            require(all(not session._listener.stream.get_inheritable() for session in sessions),
+                    "route descriptor may be inherited")
+            os.write(1, b"R")
+            expect_address(listener.stream, index, timeout=12)
+            # Neither the fixture's approval nor its two files have changed.
+            snapshot.verify()
+            require(relay.live(), "test expired while waiting")
+            with case.assertRaisesRegex(Refused, "路由通知"):
+                relay._forward(sender, b"B")
+            require(sink.recv(1) == b"" and not relay.live(), "unprivileged relay forwarded after change")
+            for gate in (desktop, code):
+                with case.assertRaisesRegex(Refused, "路由通知"):
+                    gate.verify()
+            snapshot.verify()
         os.write(1, b"Y")
 
 
@@ -67,7 +101,8 @@ def witness(index):
                 "ordinary observer did not start")
         yield
         require(proc.wait(timeout=4) == 0 and proc.stdout.read(2) == b"Y", "ordinary witness not confirmed")
-        print("PASS independent unprivileged receiver saw the same private address event", flush=True)
+        print("PASS ordinary Desktop and CLI gates vetoed the same private address event, TCP closed "
+              "with no new bytes and unchanged fixture approvals", flush=True)
     finally:
         if proc.poll() is None:
             proc.kill()

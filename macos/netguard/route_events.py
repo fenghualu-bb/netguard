@@ -3,6 +3,7 @@ import select
 import socket
 import struct
 import sys
+import threading
 import time
 
 from . import util
@@ -46,6 +47,7 @@ class RouteEvents:
     def _socket():
         stream = socket.socket(socket.AF_ROUTE, socket.SOCK_RAW, 0)
         try:
+            stream.set_inheritable(False)
             stream.setblocking(False)
             return stream
         except BaseException:
@@ -79,7 +81,8 @@ class RouteEvents:
             stream.close()
         except OSError:
             pass
-        util.log("路由通知中断，保留定时检查：%s" % exc, "watch")
+        if self._connect is not None:
+            util.log("路由通知中断，保留定时检查：%s" % exc, "watch")
 
     def interrupted(self):
         """Nonblocking veto even during wake coalescing. Preserve the normal wake."""
@@ -143,3 +146,44 @@ class RouteEvents:
         if self.stream is not None:
             self.stream.close()
             self.stream = None
+
+
+class Session:
+    """An independent, one-use veto for an unprivileged launch.
+
+    Never reopen or renew this observer. A missing event channel, an
+    ambiguous read or a change ends this session even if the daemon has
+    not yet finished its current HTTPS request. No permission originates
+    here. The daemon's grant, process and tunnel checks are still required.
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._listener = None
+        self._closed = False
+
+    def _retire(self):
+        self._closed = True
+        if self._listener is not None:
+            try:
+                self._listener.close()
+            except OSError:
+                pass
+            self._listener = None
+
+    def unchanged(self):
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                if self._listener is None and sys.platform == "darwin":
+                    self._listener = RouteEvents(RouteEvents._socket())
+                if self._listener is not None and not self._listener.interrupted():
+                    return True
+            except (AttributeError, OSError, ValueError):
+                pass
+            self._retire()
+            return False
+
+    def close(self):
+        with self._lock:
+            self._retire()

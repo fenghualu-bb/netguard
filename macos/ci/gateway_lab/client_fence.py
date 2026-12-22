@@ -268,6 +268,7 @@ def selected(pid, uid):
 
 def applications(user, pf, verify, replace, gate, other, directory):
     from client_enrollment import decisions
+    from client_verdict import cut_live, prepare_cut
     if ROLE == "fence-chrome":
         import client_chrome as adapter
     elif ROLE == "fence-desktop":
@@ -277,6 +278,7 @@ def applications(user, pf, verify, replace, gate, other, directory):
     tmp = directory / "work"
     tmp.mkdir(mode=0o700)
     os.chown(tmp, user.pw_uid, user.pw_gid)
+    contexts = prepare_cut()
     children = []
 
     def spawn(args, env, cwd):
@@ -309,8 +311,7 @@ def applications(user, pf, verify, replace, gate, other, directory):
         replace(None, report=conn)
         report_socket.append(conn)
 
-    def live_cut(conn, challenge):
-        from client_verdict import cut_live
+    def live_cut(conn, challenge, recheck=None):
         # Desktop creates its own empty support directory after exec.
         # Revalidate this live child and socket, never re-use a clean
         # startup predicate to identify a running process.
@@ -324,8 +325,9 @@ def applications(user, pf, verify, replace, gate, other, directory):
             print("OBS browser while down: verdict/new SYN/direct IPv4/direct IPv6/new STUN port", hits, flush=True)
             require(report_socket == [conn] and min(hits) > 0, "insufficient offline browser evidence")
         else:
+            require(callable(recheck), "missing live Desktop attribution")
             checkpoint()
-        cut_live(conn, challenge, pf, replace)
+        cut_live(conn, challenge, pf, replace, contexts, recheck)
         verify()
 
     try:

@@ -16,7 +16,7 @@ import time
 from unittest import mock
 
 from flow_fixture import fixed_service
-from netguard import launcher, paths, tunnel
+from netguard import launcher, paths, route_events, tunnel
 from netguard.launch_gate import Gate, Refused
 from peer_shape import schema
 
@@ -768,8 +768,10 @@ def verify_signed_relay(case, tmp, client_env, arguments):
                 case.assertEqual(service.write_status()["egress_review"]["code"], "observed")
                 with case.assertRaises(Refused):
                     gate.verify()
+                routes = cleanup.enter_context(contextlib.closing(route_events.Session()))
                 gate = Gate(True, root=Path(paths.STATE).parent, owner=os.getuid(), clock=clock,
-                            factory=lambda _: probes)
+                            factory=lambda _: probes, routes=routes)
+                case.assertTrue(routes.unchanged())
                 print("PASS signed image check interrupted after TLS pair, stale display and replay refused, "
                       "fresh gate required before launch", flush=True)
                 final = measured_check(gate, port)
@@ -794,6 +796,8 @@ def verify_signed_relay(case, tmp, client_env, arguments):
                 with case.assertRaisesRegex(Refused, "不可重复"):
                     final(gate)
             worker.join(timeout=6)
+            case.assertTrue(routes.unchanged())
+            print("PASS independent route observer remained healthy through the signed relay control", flush=True)
         case.assertEqual(observed[:9], ["connect", "tls", "trace"] * 3)
         case.assertEqual(observed[9:10], ["image"])
         case.assertEqual(observed[-3:], ["connect", "tls", "post"])
