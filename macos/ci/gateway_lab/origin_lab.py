@@ -1,5 +1,6 @@
 """SOCKS5 and origin-bound request experiment in the isolated hosted guest."""
 import contextlib
+import errno
 import json
 import multiprocessing
 import os
@@ -169,7 +170,12 @@ def ordinary(_, args):
         if kind == "tcp":
             require(sock.connect_ex((ip, port)) != 0, "unexpected TCP success")
         else:
-            sock.sendto(b"test", (ip, port))
+            # Linux can report a local OUTPUT drop synchronously. In both
+            # cases we still require an incrementing counter and a quiet wire.
+            try:
+                sock.sendto(b"test", (ip, port))
+            except PermissionError as error:
+                require(error.errno == errno.EPERM, "unexpected UDP errno")
 
 
 def blocked(client, sink, relay):
