@@ -159,6 +159,18 @@ def check_exit(gate):
     return before_launch
 
 
+def _reserve_v6(port):
+    """Seatbelt's localhost rule also admits ::1. Never listen on that alias."""
+    hold = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    try:
+        hold.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        hold.bind(("::1", port))
+        return hold
+    except BaseException:
+        hold.close()
+        raise
+
+
 class Relay:
     """Stop forwarding on revocation, including existing tunnels. Never resume a revoked session."""
     def __init__(self, gate):
@@ -175,13 +187,18 @@ class Relay:
         self.live_until = 0
         self._wall_until = 0
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._v6 = None
         try:
             self.listener.bind((LOCAL, 0))
             self.port = self.listener.getsockname()[1]
+            try:
+                self._v6 = _reserve_v6(self.port)
+            except OSError:
+                raise Refused("无法独占本次中继的 IPv6 回环端口，拒绝启动。") from None
             self.listener.listen(16)
             self.listener.settimeout(0.2)
         except BaseException:
-            self.listener.close()
+            self.close()
             raise
 
     @contextlib.contextmanager
@@ -314,5 +331,12 @@ class Relay:
             self.slots.release()
 
     def close(self):
-        self.withdraw()
-        self.listener.close()
+        try:
+            self.withdraw()
+        finally:
+            try:
+                self.listener.close()
+            finally:
+                if self._v6 is not None:
+                    self._v6.close()
+                    self._v6 = None

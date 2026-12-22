@@ -1,4 +1,4 @@
-"""End-to-end in a disposable macOS VM. All peers bind to IPv4 loopback."""
+"""Disposable macOS VM. All listening peers bind to loopback only."""
 import contextlib
 import errno
 import os
@@ -20,11 +20,77 @@ from netguard.launch_gate import Gate, Refused
 from peer_shape import schema
 
 
+def address_held(port, address, reuse=None):
+    """Try a bind only. Never listen on a wildcard, even on an unexpected success."""
+    v6 = ":" in address
+    with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET) as test:
+        if v6:
+            test.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        if reuse is not None:
+            test.setsockopt(socket.SOL_SOCKET, reuse, 1)
+        try:
+            test.bind((address, port))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+            raise
+    return False
+
+
+def address_controls(case):
+    """Use the real relay and a real Seatbelt child, without an upstream."""
+    script = ("import errno, socket, sys\n"
+              "port = int(sys.argv[1])\n"
+              "with socket.socket() as v4:\n"
+              "    v4.settimeout(2)\n"
+              "    v4.connect(('127.0.0.1', port))\n"
+              "with socket.socket(socket.AF_INET6) as v6:\n"
+              "    v6.settimeout(2)\n"
+              "    rc = v6.connect_ex(('::1', port))\n"
+              "    sys.exit(0 if rc in (errno.EPERM, errno.EACCES, errno.ECONNREFUSED) else 1)\n")
+    with contextlib.closing(tunnel.Relay(mock.Mock())) as relay:
+        port = relay.port
+        case.assertTrue(relay._v6.getsockname()[:2] == ("::1", port))
+        case.assertTrue(relay._v6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
+        for flag in (None, socket.SO_REUSEADDR, socket.SO_REUSEPORT):
+            case.assertTrue(address_held(port, "::1", flag))
+        case.assertTrue(address_held(port, "::"))
+        command = launcher.sandbox(port) + [sys.executable, "-IB", "-c", script, str(port)]
+        result = subprocess.run(command, capture_output=True, timeout=8)
+        case.assertEqual(result.returncode, 0)
+        with relay.listener.accept()[0] as peer:
+            peer.settimeout(1)
+            case.assertEqual(peer.recv(1), b"")
+        case.assertFalse(select.select([relay.listener], [], [], .1)[0])
+        relay.withdraw()
+        case.assertTrue(address_held(port, "::1"))
+    case.assertFalse(address_held(port, "::1"))
+    print("PASS relay and sandbox: IPv4 reached, IPv6 alias refused, duplicate and wildcard binds denied", flush=True)
+
+    reserve = tunnel._reserve_v6
+    for address in ("::1", "::"):
+        with socket.socket(socket.AF_INET6) as conflict:
+            conflict.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+
+            def compete(number):
+                conflict.bind((address, number))
+                return reserve(number)
+
+            with mock.patch.object(tunnel, "_reserve_v6", compete), mock.patch.object(launcher, "subprocess") as sp:
+                with case.assertRaisesRegex(Refused, "IPv6"):
+                    launcher.supervise(mock.Mock(), Path(sys.executable), [], mock.Mock())
+                sp.Popen.assert_not_called()
+            claimed = conflict.getsockname()[1]
+            case.assertGreater(claimed, 0)
+            case.assertFalse(address_held(claimed, "127.0.0.1"))
+        case.assertFalse(address_held(claimed, "::1"))
+    print("PASS occupied IPv6 loopback or wildcard prevents process creation and releases IPv4", flush=True)
+
+
 def shutdown_control(case, home):
     """Hang up only this test launcher. Its sandboxed fixture ignores TERM."""
     gate = mock.Mock()
     relay = tunnel.Relay(gate)
-    address = ("127.0.0.1", relay.port)
     ready = home / "child-ready"
     script = ("import pathlib, signal, sys, time\n"
               "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -35,20 +101,11 @@ def shutdown_control(case, home):
     children, events = [], []
     deadline = time.monotonic() + 7
 
-    def bound():
-        with socket.socket() as test:
-            try:
-                test.bind(address)
-            except OSError as exc:
-                if exc.errno == errno.EADDRINUSE:
-                    return True
-                raise
-        return False
-
     def observe(method, stage):
         def action():
             try:
-                events.append((stage, relay.stop.is_set(), bound()))
+                events.append((stage, relay.stop.is_set(), address_held(relay.port, "127.0.0.1"),
+                               address_held(relay.port, "::1")))
             finally:
                 method()
         return action
@@ -75,15 +132,16 @@ def shutdown_control(case, home):
                 launcher.supervise(gate, Path(sys.executable), ["-IB", "-c", script, str(ready)], lambda _: None)
         case.assertEqual(signal.getsignal(signal.SIGHUP), prior)
         case.assertTrue(ready.is_file() and len(children) == 1 and children[0].returncode == -signal.SIGKILL)
-        case.assertEqual(events, [("term", True, True), ("kill", True, True)])
-        case.assertFalse(bound())
+        case.assertEqual(events, [("term", True, True, True), ("kill", True, True, True)])
+        case.assertFalse(address_held(relay.port, "127.0.0.1"))
+        case.assertFalse(address_held(relay.port, "::1"))
     finally:
         for child in children:
             if child.poll() is None:
                 child.send_signal(signal.SIGKILL)
                 child.wait(timeout=3)
         relay.close()
-    print("PASS HUP revoked relay, port held across TERM and KILL, reusable only after child exit", flush=True)
+    print("PASS HUP revoked relay, both families held across TERM and KILL, reusable after child exit", flush=True)
 
 
 def refused_peer_control(case):
@@ -162,6 +220,7 @@ def measured_check(gate, port):
 def verify_relay(case, tmp, client_env, arguments):
     case.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
     case.assertNotEqual(os.geteuid(), 0)
+    address_controls(case)
     refused_peer_control(case)
     home = tmp / "relay"
     home.mkdir(mode=0o700)
@@ -395,7 +454,7 @@ for family, addr, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREA
             with alias.accept()[0] as accepted:
                 accepted.settimeout(1)
                 case.assertEqual(accepted.recv(1), b"")
-            print("LIMIT sandbox allows IPv6 loopback on the approved port, zero application bytes", flush=True)
+            print("CONTROL sandbox alone allows IPv6 loopback on the approved port, zero application bytes", flush=True)
         else:
             case.assertTrue(result.returncode == 0 and not received)
             print("PASS sandbox rejected IPv6 loopback on the approved IPv4 port", flush=True)

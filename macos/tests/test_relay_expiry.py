@@ -20,6 +20,9 @@ class RelayExpiry(unittest.TestCase):
         self.clock = clock.start()
         self.addCleanup(clock.stop)
         self.socket = sock.start()
+        self.hold = mock.Mock()
+        self.socket.side_effect = lambda family, kind: (
+            self.hold if family == socket.AF_INET6 else self.socket.return_value)
         self.socket.return_value.getsockname.return_value = ("127.0.0.1", 49152)
         self.addCleanup(sock.stop)
         self.at(100)
@@ -51,6 +54,47 @@ class RelayExpiry(unittest.TestCase):
                 launcher.supervise(self.gate, Path("fixture"), [], mock.Mock())
             process.Popen.assert_not_called()
         self.socket.return_value.close.assert_called_once()
+        self.hold.close.assert_called_once()
+
+    def test_v6_must_be_reserved_first_and_never_listens_or_forwards(self):
+        order = mock.Mock()
+        order.attach_mock(self.socket.return_value, "v4")
+        order.attach_mock(self.hold, "v6")
+        relay = self.relay()
+        order.assert_has_calls([
+            mock.call.v4.bind(("127.0.0.1", 0)), mock.call.v4.getsockname(),
+            mock.call.v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1),
+            mock.call.v6.bind(("::1", 49152)), mock.call.v4.listen(16)])
+        relay.renew()
+        relay.withdraw()
+        self.assertEqual(self.hold.method_calls, [
+            mock.call.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1),
+            mock.call.bind(("::1", 49152))])
+        relay.close()
+        self.hold.close.assert_called_once()
+
+    def test_v6_unavailable_refuses_before_listen_or_child(self):
+        for step in ("bind", "setsockopt", "family"):
+            self.hold.reset_mock(side_effect=True)
+            self.socket.return_value.reset_mock()
+            if step == "family":
+                self.socket.side_effect = [self.socket.return_value, OSError()]
+            else:
+                getattr(self.hold, step).side_effect = OSError()
+            with self.subTest(step=step), mock.patch.object(launcher, "subprocess") as process:
+                with self.assertRaisesRegex(Refused, "IPv6"):
+                    launcher.supervise(self.gate, Path("fixture"), [], mock.Mock())
+                process.Popen.assert_not_called()
+                self.socket.return_value.listen.assert_not_called()
+                self.socket.return_value.close.assert_called_once()
+                self.assertEqual(self.hold.close.call_count, int(step != "family"))
+
+    def test_listener_setup_failure_frees_both_addresses(self):
+        self.socket.return_value.listen.side_effect = OSError()
+        with self.assertRaises(OSError):
+            tunnel.Relay(self.gate)
+        self.socket.return_value.close.assert_called_once()
+        self.hold.close.assert_called_once()
 
     def test_success_cannot_add_probe_time_to_either_lease(self):
         relay = self.relay()
@@ -175,6 +219,7 @@ class RelayExpiry(unittest.TestCase):
             events = []
             relay = tunnel.Relay(self.gate)
             relay.listener.close.side_effect = lambda: events.append("close")
+            self.hold.close.side_effect = lambda: events.append("close-v6")
             child = mock.Mock(pid=9001)
             child.poll.return_value = None
 
@@ -206,7 +251,7 @@ class RelayExpiry(unittest.TestCase):
                     mock.patch("builtins.print", side_effect=BrokenPipeError()):
                 with self.assertRaisesRegex(Refused, "locked"):
                     launcher.supervise(self.gate, Path("fixture"), [], mock.Mock())
-            self.assertEqual(events, ["term"] + (["kill"] if delayed else []) + ["reap", "close"])
+            self.assertEqual(events, ["term"] + (["kill"] if delayed else []) + ["reap", "close", "close-v6"])
             self.assertEqual(handlers, old)
 
     def test_cancel_during_lookup_prevents_a_connect_and_closes_live_peers(self):

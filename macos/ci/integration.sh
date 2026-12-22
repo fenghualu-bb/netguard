@@ -379,20 +379,22 @@ check "规则生效时普通用户直连被拦截" bash -c "! sudo -u $RUNNER cu
 
 section "5b. 主进程离线时，独立 LaunchDaemon 必须在暂停到期后阻断"
 check "仅移除虚拟机内主进程，保留独立监测" launchctl bootout system/com.netguard.daemon
-check "建立还剩约八秒的暂停记录（合成时间戳）" py "
+check "建立还剩约十二秒的暂停记录（合成时间戳）" py "
 import time
 from netguard import state, strict, util
 with util.StateLock():
     st, gd = state.read()
     assert st['killswitch'] and st['core_gid'] == $GID
     st['strict'] = strict._record('paused', time.time())
-    elapsed = strict.PAUSE - 8
+    elapsed = strict.PAUSE - 12
     st['strict']['since'] -= elapsed
     st['strict']['mono'] -= elapsed
     state.commit(st, gd)
     util.write_text(strict.path('required'), '1', mode=0o600)"
 # Use two actual interpreter launches. A process-relative clock used to make
 # the watchdog close immediately, which an eventual-block-only check missed.
+# Leave time for the second interpreter and pfctl to start on a busy VM.
+# Check again inside the final second without starting another subprocess.
 sleep 7
 check "相隔七秒的新进程确认监测心跳已更新、暂停未提前结束且基础规则仍在" py "
 import os, time
@@ -400,19 +402,31 @@ from netguard import pfrules, state, strict
 st, _ = state.read()
 rec = st['strict']
 now = time.time()
+assert rec['mode'] == 'paused', 'closed before the cross-process observation'
 expires = rec['since'] + strict.PAUSE
-assert 0 < expires - now <= 1
+assert 0 < expires - now <= 5, 'invalid cross-process sample time'
 assert strict.mode(st) == 'paused' and strict.current(rec, now)
 beat = os.stat(strict.path('heartbeat')).st_mtime
-assert beat > expires - 8 and strict.alive(time.time())
+assert beat > expires - 12 and strict.alive(time.time())
 rules = pfrules.PF().anchor_rules()
 assert 'ng_block_all' in rules and 'ng_strict_' not in rules
+time.sleep(max(0, expires - time.time() - .9))
+latest, _ = state.read()
 remaining = expires - time.time()
-assert remaining > 0
-time.sleep(remaining)
+assert 0 < remaining <= 1, 'guest missed the final-second observation'
+assert latest['strict'] == rec and strict.mode(latest) == 'paused'
+assert strict.current(rec, time.time()) and strict.alive(time.time())
+print('PASS independent monitor still paused in final second, %.3fs left' % remaining)
+time.sleep(max(0, expires - time.time()))
+limit = time.monotonic() + 10
 after, _ = state.read()
-if strict.mode(after) != 'paused':
-    assert after['strict']['mode'] == 'blocked' and after['strict']['since'] >= expires"
+while strict.mode(after) == 'paused' and time.monotonic() < limit:
+    time.sleep(.05)
+    after, _ = state.read()
+assert strict.mode(after) == after['strict']['mode'] == 'blocked'
+assert after['strict']['since'] >= expires, 'early closure before wall deadline'
+assert after['strict']['mono'] >= rec['mono'] + strict.PAUSE, 'early closure before monotonic deadline'
+print('PASS both deadlines elapsed before lockdown, %.3fs after wall expiry' % (after['strict']['since'] - expires))"
 strict_closed() { /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q ng_strict_closed; }
 for _ in $(seq 1 40); do strict_closed && break; sleep 0.25; done
 check "主进程不在时独立监测实际加载阻断" strict_closed
