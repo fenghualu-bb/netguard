@@ -412,6 +412,11 @@ def main():
             verify(user)
         os.execve("/usr/bin/sudo", ["sudo", "-n", "-E", "/usr/bin/python3", "-IB",
                                     str(Path(__file__).resolve()), "--fixture"], os.environ)
+    if ROLE == "fence-probe":
+        from client_owner import exercise as verify_descriptors
+        from client_hold import run as check_hold
+        verify_descriptors(user)
+        check_hold(user)
     experiment(user)
 
 
