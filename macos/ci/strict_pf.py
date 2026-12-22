@@ -27,6 +27,34 @@ def wait_for_payload(tun, payload, expected):
     require(got == expected, "unexpected utun datagram result")
 
 
+def check_dhcp(applied, interface, server):
+    """Check the kernel's expanded client rules without ever sending a DHCP packet."""
+    local = "(" + interface + ")"
+    expected = [("0.0.0.0", "255.255.255.255", "ng_link_dhcp"),
+                (local, "255.255.255.255", "ng_link_dhcp"),
+                (local, server, "ng_link_renew")]
+    actual = []
+    for row in applied.splitlines():
+        if 'label "ng_link_' not in row:
+            continue
+        # pfctl may print service names instead of port numbers.
+        match = re.fullmatch(
+            r'pass out on ' + re.escape(interface) + r' inet proto udp '
+            r'from (\S+) port = (?:68|bootpc) to (\S+) port = (?:67|bootps) '
+            r'no state label "(ng_link_\w+)"', " ".join(row.split()))
+        if not match:
+            # Only the runner's fixture grammar is useful here. Never log
+            # unrelated rules or interface addresses on the public workflow.
+            tokens = {"pass", "out", "on", "inet", "proto", "udp", "from", "to", "port", "=",
+                      "no", "state", "label", "quick", "68", "67", "bootpc", "bootps", "any",
+                      "0.0.0.0", "255.255.255.255", local, interface, server,
+                      '"ng_link_dhcp"', '"ng_link_renew"'}
+            raise RuntimeError("unexpected DHCP rule scope: " + " ".join(
+                token if token in tokens else "?" for token in row.split()))
+        actual.append(match.groups())
+    require(sorted(actual) == sorted(expected), "wrong DHCP source, destination or rule count")
+
+
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -36,6 +64,7 @@ def main():
     sys.path.insert(0, "/Library/NetGuard/lib")
     from netguard import config, pfrules, util
     from netguard.admission import Admission, Path, Proof, Receipt, Transport
+    from netguard.auto_gate import AutoGate
 
     runner, gid = os.environ["SUDO_USER"], int(sys.argv[1])
     require(gid > 0 and runner != "root", "missing fixture identity")
@@ -154,6 +183,42 @@ def main():
                     changed = admitted.revoke(9, identity="new", link=True, confirmed=True)
                     require("ng_strict_tun" not in candidate(changed.receive(proof, 9), 9), "late result")
                     business(b"after-switch", False)
+
+                    # A new synthetic session starts without a grant. Keep the
+                    # same connected socket across both faults and recoveries.
+                    # Only the receipts and time are synthetic. Each completed
+                    # round is explicitly installed in the guest's PF anchor.
+                    gate = AutoGate(checking)
+                    target = current.target
+                    rounds = (("initial-A", target, False), ("confirmed-A", target, True),
+                              ("changed-B", "203.0.113.9", False),
+                              ("return-A", target, False), ("restored-A", target, True),
+                              ("missing", None, False),
+                              ("retry-A", target, False), ("recovered-A", target, True))
+                    for index, (label, address, passes) in enumerate(rounds):
+                        n = 12 + 4 * index
+                        gate = gate.begin(n)
+                        a = gate.admission
+                        result = None
+                        if address is not None:
+                            receipts = tuple(Receipt(a.path, a.round_id, receiver, address)
+                                             for receiver in ("fixture-a", "fixture-b"))
+                            result = Proof(a.path, n, n + 100, True, receipts, a.round_id)
+                        gate = gate.finish(result, n + 1)
+                        require(gate.admission.path.target == target, label + " changed the target")
+                        applied = candidate(gate.admission, n + 1)
+                        check_dhcp(applied, interface, pins.dhcp_server)
+                        require(("ng_strict_tun" in applied) == passes, label + " incorrect business rule")
+                        business(("auto-" + label).encode("ascii"), passes)
+                        if passes:
+                            require(pf.packet_count("ng_strict_tun") > 0, label + " missed utun pass")
+                        blocked(label + " ordinary physical", lambda: assert_refused("", peer, 443))
+                        before = pf.packet_count("ng_strict_peer")
+                        with socket.create_connection((peer, 443), timeout=1) as helper:
+                            require(helper.getsockname()[0] == source and pf.packet_count("ng_strict_peer") > before,
+                                    label + " lost pinned helper")
+                    print("PASS synthetic A/B and missing proof: real utun held socket stops twice, "
+                          "two A rounds restore each time; DHCP rules, pinned helper, ordinary deny checked each round")
                 print("PASS staged reconnect: link rules loaded, helper only, real utun opened after proof, held socket revoked")
                 install(dict(active, source_ip="192.0.2.123"))
                 blocked("wrong physical source", lambda: assert_refused("-core", peer, 443))
