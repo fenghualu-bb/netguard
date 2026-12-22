@@ -15,6 +15,8 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 
@@ -71,7 +73,41 @@ def environment(folder):
         (folder / name).mkdir(mode=0o700)
     home = str(folder / "home")
     return dict(HOME=home, CFFIXED_USER_HOME=home, TMPDIR=str(folder / "tmp") + "/",
-                USER="runner", LOGNAME="runner", PATH="/usr/bin:/bin", LANG="en_US.UTF-8")
+                USER="runner", LOGNAME="runner", SHELL="/bin/zsh", PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+                LANG="en_US.UTF-8", LC_CTYPE="UTF-8")
+
+
+def desktop_sandbox(port):
+    """Electron uses local Unix sockets. Restrict all IP traffic independently."""
+    from netguard.launcher import SANDBOX
+
+    require(type(port) is int and 0 < port <= 65535, "invalid local listener")
+    return [SANDBOX, "-p", '(version 1)(allow default)'
+            '(deny network* (local ip) (remote ip))'
+            '(allow network-outbound (remote tcp "localhost:%d"))' % port]
+
+
+def errors(stream, flags):
+    # Drain the pipe to avoid a blocked child. Retain no credentials, hostnames,
+    # paths, stderr text, or crash reports; emit only preselected booleans.
+    patterns = {
+        "permission": rb"permission denied|operation not permitted|eacces|eperm",
+        "sandbox": rb"sandbox_init|seatbelt|sandbox profile|already sandboxed",
+        "ipc": rb"singleton|unix.socket|singletonlock|mach_port|socketpair",
+        "long_path": rb"enametoolong|too long|sun_path",
+        "crashpad": rb"crashpad|crash reporter",
+        "fatal": rb"fatal|uncaught exception|check failed|abort trap",
+        "gpu": rb"gpu process|gpu-process|gpu_process_host",
+        "profile": rb"user.data.dir|app support|application support|failed to create directory",
+    }
+    with stream:
+        while True:
+            part = stream.readline(8192)
+            if not part:
+                return
+            for key, pattern in patterns.items():
+                if re.search(pattern, part, re.I):
+                    flags.add(key)
 
 
 def listener():
@@ -84,16 +120,22 @@ def listener():
 
 def sandbox_controls(tmp, gate, canary):
     """The same profile must deny the wrong TCP port AND UDP, without touching a remote."""
-    from netguard.launcher import sandbox
-
     probe = """
-import errno, socket, sys
+import errno, os, socket, sys
 gate, other = map(int, sys.argv[1:])
+path = os.path.join(os.environ['TMPDIR'], 'ipc')
+with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+    server.bind(path)
+    server.listen(1)
+    client.connect(path)
+    peer, _ = server.accept()
+    peer.close()
 with socket.create_connection(('127.0.0.1', gate), timeout=2) as s:
     s.sendall(b'control')
 for af, host, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREAM, other),
                              (socket.AF_INET6, '::1', socket.SOCK_STREAM, other),
-                             (socket.AF_INET, '127.0.0.1', socket.SOCK_DGRAM, gate)]:
+                             (socket.AF_INET, '127.0.0.1', socket.SOCK_DGRAM, gate),
+                             (socket.AF_INET6, '::1', socket.SOCK_DGRAM, gate)]:
     with socket.socket(af, kind) as s:
         s.settimeout(2)
         try:
@@ -108,7 +150,7 @@ for af, host, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREAM, o
             sys.exit(1)
 """
     port, other = gate.getsockname()[1], canary.getsockname()[1]
-    cmd = sandbox(port) + [sys.executable, "-IB", "-c", probe, str(port), str(other)]
+    cmd = desktop_sandbox(port) + [sys.executable, "-IB", "-c", probe, str(port), str(other)]
     child = subprocess.run(cmd, env=environment(tmp / "control"), cwd=tmp, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
     require(child.returncode == 0 and select.select([gate, canary], [], [], 1)[0] == [gate],
@@ -117,14 +159,14 @@ for af, host, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREAM, o
     with conn:
         conn.settimeout(2)
         require(conn.recv(7, socket.MSG_WAITALL) == b"control", "control not received")
-    print("PASS independent sandbox control: allowed TCP, explicit other TCP v4/v6 and UDP denials",
+    print("PASS independent sandbox control: Unix IPC, local TCP, explicit other TCP and UDP v4/v6 denials",
           flush=True)
 
 
 @contextlib.contextmanager
 def signed_child(tmp, phase, permit, direct_port, proxy):
     from desktop import desktop
-    from netguard.launcher import sandbox, verify_signature
+    from netguard.launcher import verify_signature
 
     require(not desktop(), "existing Desktop process")
     pristine_home()
@@ -134,13 +176,15 @@ def signed_child(tmp, phase, permit, direct_port, proxy):
     # Map Chromium's direct attempts to a local observation port. The OS
     # sandbox remains mandatory even if the resolver rule is ignored.
     args = [str(EXECUTABLE), "--user-data-dir=" + str(folder / "profile"),
-            "--use-mock-keychain", "--disable-background-networking", "--disable-component-update",
-            "--no-first-run", "--disable-crash-reporter",
+            "--use-mock-keychain", "--disable-component-update", "--no-first-run",
             "--host-resolver-rules=MAP * 127.0.0.1:%d, EXCLUDE 127.0.0.1, EXCLUDE localhost" % direct_port,
             "--proxy-server=http://127.0.0.1:%d" % permit if proxy else "--no-proxy-server"]
     print("VM signed Desktop", phase, flush=True)
-    proc = subprocess.Popen(sandbox(permit) + args, env=env, cwd=folder, start_new_session=True,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(desktop_sandbox(permit) + args, env=env, cwd=folder, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    flags = set()
+    reader = threading.Thread(target=errors, args=(proc.stderr, flags), daemon=True)
+    reader.start()
     try:
         end = time.monotonic() + 8
         while not any(r["pid"] == proc.pid and r["path"] == str(EXECUTABLE) for r in desktop()):
@@ -148,7 +192,8 @@ def signed_child(tmp, phase, permit, direct_port, proxy):
             time.sleep(.1)
         yield proc
     finally:
-        if proc.poll() is None:
+        early = proc.poll()
+        if early is None:
             require(os.getpgid(proc.pid) == proc.pid, "unexpected process group")
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -158,6 +203,12 @@ def signed_child(tmp, phase, permit, direct_port, proxy):
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=4)
+        reader.join(timeout=2)
+        print("OBS Desktop diagnostics: early_exit=%s crash_signal=%s" %
+              (early is not None, early is not None and early < 0),
+              " ".join("%s=%s" % (key, key in flags) for key in
+                       ("permission", "sandbox", "ipc", "long_path", "crashpad", "fatal", "gpu", "profile")),
+              flush=True)
         end = time.monotonic() + 5
         while desktop():
             require(time.monotonic() < end, "Desktop helpers did not exit")
@@ -250,8 +301,15 @@ def observe(proc, permit, canary, seconds, reject=None):
 
 
 def main():
-    tmp = clean_guest()
+    clean_guest()
     sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 2)]
+    # Darwin sockaddr_un paths have a small fixed limit. Keep Chromium's
+    # generated singleton socket names clear of long runner checkout paths.
+    with tempfile.TemporaryDirectory(prefix="ngd-", dir="/tmp") as short:
+        experiment(Path(short))
+
+
+def experiment(tmp):
     with listener() as gate, listener() as canary, socket.socket() as reserved:
         sandbox_controls(tmp, gate, canary)
         port, other = gate.getsockname()[1], canary.getsockname()[1]
