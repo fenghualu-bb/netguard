@@ -28,8 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-both]') && '["arm64","x86_64"]' || contains(github.event.head_commit.message, '[mac-arm]') && '["arm64"]' || '["x86_64"]') }}
-        role: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-probe]') && '["probe"]' || contains(github.event.head_commit.message, '[mac-web]') && '["chrome"]' || contains(github.event.head_commit.message, '[mac-app]') && '["desktop"]' || '["desktop","chrome"]') }}
-    runs-on: ${{ matrix.arch == 'arm64' && (contains(github.event.head_commit.message, '[arm-15]') && 'macos-15' || 'macos-26') || 'macos-26-intel' }}
+        role: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-probe]') && '["probe"]' || contains(github.event.head_commit.message, '[mac-web]') && '["chrome"]' || contains(github.event.head_commit.message, '[mac-app]') && '["desktop"]' || contains(github.event.head_commit.message, '[with-probe]') && '["desktop","chrome","probe"]' || '["desktop","chrome"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && (contains(github.event.head_commit.message, '[arm-27]') && 'xcode-27' || contains(github.event.head_commit.message, '[arm-15]') && 'macos-15' || 'macos-26') || 'macos-26-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -39,9 +39,13 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           NG_CLIENT_ARCH: ${{ matrix.arch }}
+          EXPECT_OS_27: ${{ matrix.arch == 'arm64' && contains(github.event.head_commit.message, '[arm-27]') }}
         run: |
           set -eu
           /usr/bin/sw_vers -productVersion
+          if test "$EXPECT_OS_27" = true; then
+            test "$(/usr/bin/sw_vers -productVersion | cut -d. -f1)" = 27
+          fi
           bash macos/ci/gateway_lab/client_clean.sh fence-${{ matrix.role }}
   signed:
     if: >-

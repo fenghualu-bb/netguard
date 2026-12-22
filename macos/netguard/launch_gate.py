@@ -32,7 +32,7 @@ def read(root, name, owner):
     fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(fd)
-        check(stat.S_ISREG(info.st_mode) and info.st_uid == owner and not info.st_mode & 0o022
+        check(stat.S_ISREG(info.st_mode) and info.st_uid == owner and info.st_nlink == 1 and not info.st_mode & 0o022
               and 0 < info.st_size <= 1024 * 1024, "保护文件的权限或大小异常。")
         obj = json.loads(f.read(info.st_size))
         check(isinstance(obj, dict), "保护文件损坏。")
@@ -65,6 +65,7 @@ class Gate:
         self.root, self.owner, self.clock, self.code = root, owner, clock, code
         self.lock = threading.Lock()
         self.binding = None
+        self.enrollment = None
         self.port = None
         self.last_verified = 0
         directory = root.lstat()
@@ -92,25 +93,53 @@ class Gate:
         """
         layer = status.get("strict") or {}
         live = strict.enrollment_stamp(self.root / "strict.target", self.owner)
+        check(self.enrollment is None or self.enrollment == live,
+              "本次会话的指定出口登记已变更，需重新核验。")
         if (live is None and not layer.get("target") and layer.get("enrolled", False) is False
                 and layer.get("enrollment_stamp") is None and layer.get("mode", "off") == "off"):
-            return
+            return None
         review = status.get("egress_review") or {}
         sample = status.get("observations") or {}
         check(live and layer.get("enrolled") is True and layer.get("enrollment_stamp") == live
               and layer.get("mode") in ("off", "active") and layer.get("target")
               and review.get("code") == "observed" and review.get("matched") is True
+              and review["valid_until"] <= obs["checked_at"] + (
+                  policy.STRICT_TTL if layer["mode"] == "active" else policy.EXIT_TTL)
               and status.get("exit_check") == "both" and status.get("flow_authorized") is True
               and obs.get("egress_checked") is True and obs.get("egress_ok") is True
               and obs.get("egress") == obs.get("claude_egress")
               and all(obs.get(k) == sample.get(k) for k in
                       ("egress", "claude_egress", "checked_at", "policy_key", "identity", "tun_binding")),
               "尚未确认本轮两个出口都匹配登记目标，拒绝通过 NetGuard 启动。")
+        return live
+
+    def _still_current(self, status, files, enrollment):
+        """Reject a new lock, publication or enrollment during the read itself."""
+        flags = ["strict.fault", "strict.maintenance"]
+        if (status.get("strict") or {}).get("mode") != "active":
+            flags.append("strict.required")
+        for name in flags:
+            try:
+                (self.root / name).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            raise Refused("后台正在维护、故障或切换中，无法授权。")
+        check(strict.enrollment_stamp(self.root / "strict.target", self.owner) == enrollment,
+              "核验期间登记已改变。")
+        for name, expected in files:
+            try:
+                info = (self.root / name).lstat()
+            except OSError:
+                raise Refused("核验期间保护文件不可用。") from None
+            check(stat.S_ISREG(info.st_mode) and info.st_uid == self.owner and info.st_nlink == 1
+                  and not info.st_mode & 0o022 and stamp(info) == expected, "核验期间保护文件已变化。")
 
     def _verify(self):
         """Read status before state. A newer restrictive commit wins over a green display."""
-        status, _ = read(self.root, "status.json", self.owner)
-        snapshot, _ = read(self.root, "state.json", self.owner)
+        status, published = read(self.root, "status.json", self.owner)
+        snapshot, committed = read(self.root, "state.json", self.owner)
         now = self.clock()
         status = policy.status_view(status, now)
         check(status and status.get("status_version") == 2 and status.get("phase") == "protected"
@@ -154,7 +183,10 @@ class Gate:
         check(bool(obs.get("tun_binding")), "等待后台核实当前 TUN 网卡身份。")
         binding = (obs["identity"], obs["tun"], obs["claude_egress"], obs["tun_binding"])
         check(self.binding is None or binding == self.binding, "代理、隧道或出口已变化，请重新核验后启动。")
-        self._check_enrollment(status, obs)
+        enrollment = self._check_enrollment(status, obs)
+        self._still_current(status, [("config.json", self.stamp), ("status.json", published),
+                                     ("state.json", committed)], enrollment)
+        self.enrollment = enrollment
         self.binding = binding
         self.last_verified = verified
         return obs

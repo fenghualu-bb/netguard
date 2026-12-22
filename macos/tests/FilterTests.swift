@@ -9,10 +9,73 @@ enum FilterTests {
         checks += 1
     }
 
+    static func enrolled(root: String, time: Double) throws {
+        let dir = URL(fileURLWithPath: root)
+        let marker = dir.appendingPathComponent("strict.target")
+        let status = dir.appendingPathComponent("status.json")
+        let state = dir.appendingPathComponent("state.json")
+        let green = try Data(contentsOf: status)
+        let snapshot = try Data(contentsOf: state)
+        let store = FlowStore(testRoot: root, owner: getuid())
+        func allows(_ age: Double = 0, hook: () -> Void = {}) -> Bool {
+            store.permits(now: time + age, uptime: 600, interfaceExists: { _ in hook(); return true })
+        }
+        check(allows())
+        check(allows(29.99))
+        check(!allows(30))
+        for name in ["before-marker", "mismatch"] {
+            try Data(contentsOf: dir.appendingPathComponent(name)).write(to: status)
+            check(!allows())
+        }
+        for (parent, key, value): (String, String, Any) in [
+            ("strict", "mode", "paused"), ("strict", "enrolled", false),
+            ("strict", "enrollment_stamp", "replaced"), ("strict", "target", ""),
+            ("egress_review", "valid_until", time), ("egress_review", "valid_until", time + 90),
+            ("egress_review", "matched", false), ("egress_review", "can_activate", true),
+            ("observations", "identity", "different"), ("observations", "tun_binding", "other"),
+            ("observations", "egress_checked", false), ("observations", "policy_key", "old"),
+            ("observations", "egress", "203.0.113.11"), ("observations", "checked_at", time - 1)
+        ] {
+            var data = try JSONSerialization.jsonObject(with: green) as! [String: Any]
+            var nested = data[parent] as! [String: Any]
+            nested[key] = value
+            data[parent] = nested
+            try JSONSerialization.data(withJSONObject: data).write(to: status)
+            check(!allows())
+        }
+        try green.write(to: status)
+        for flag in ["strict.maintenance", "strict.required", "strict.fault"] {
+            let file = dir.appendingPathComponent(flag)
+            try Data().write(to: file)
+            check(!allows())
+            try FileManager.default.removeItem(at: file)
+        }
+        check(allows())
+        for (file, bytes) in [(state, snapshot), (status, green)] {
+            check(!allows(hook: { try! bytes.write(to: file, options: .atomic) }))
+            check(allows())
+        }
+        let mark = try Data(contentsOf: marker)
+        check(!allows(hook: {
+            try! mark.write(to: marker, options: .atomic)
+            check(chmod(marker.path, 0o600) == 0)
+        }))
+        check(!allows())
+        try FileManager.default.removeItem(at: marker)
+        check(!allows())
+        try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: state)
+        check(!allows())
+        print("FlowGuard: \(checks) enrollment checks passed (synthetic, no live filter)")
+    }
+
     static func main() throws {
         let args = CommandLine.arguments
         let root = args[1]
         let time = Double(args[2])!
+        if args.count == 5, args[4] == "enrolled" {
+            try enrolled(root: root, time: time)
+            return
+        }
         let app = URL(fileURLWithPath: args[3])
         let nested = app.appendingPathComponent("Contents/Library/SystemExtensions/" +
                                                 FilterControl.providerID + ".systemextension")
@@ -134,6 +197,7 @@ enum FilterTests {
             check(!permits())
         }
         try patch(nil, "pending", ["prev": [:]])
+        try patch(nil, "strict", ["mode": "paused"])
         try patch(nil, "flow_grant", NSNull())
         try patch(nil, "claude_block", true)
         try patch(nil, "killswitch", false)
@@ -151,6 +215,11 @@ enum FilterTests {
         try JSONSerialization.data(withJSONObject: stale).write(to: status)
         check(!permits())
         try green.write(to: status)
+        check(permits())
+        let marker = dir.appendingPathComponent("strict.target")
+        try Data("invalid".utf8).write(to: marker)
+        check(!permits())
+        try FileManager.default.removeItem(at: marker)
         check(permits())
         try Data("broken".utf8).write(to: state)
         check(!permits())

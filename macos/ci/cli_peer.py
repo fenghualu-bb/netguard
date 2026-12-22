@@ -180,6 +180,23 @@ def main():
         service.tick()
         require(service.write_status()["phase"] == "protected", "release failed")
         run_peer(port, tmp, root, clock(), "after-release", "target allow", True)
+        from flow_fixture import enrollment_fixture
+        target_root, at = enrollment_fixture(case)
+        run_peer(port, tmp, target_root, at, "enrolled", "target allow", True)
+        review = target_root / "status.json"
+        approved = review.read_bytes()
+        for stage in ("before-marker", "mismatch", "replaced"):
+            if stage == "replaced":
+                review.write_bytes(approved)
+                marker = target_root / "strict.target"
+                marker.unlink()
+                marker.write_text("b" * 64 + "\n")
+                marker.chmod(0o600)
+            else:
+                review.write_bytes((target_root / stage).read_bytes())
+            run_peer(port, tmp, target_root, at, stage, "target deny", True)
+            run_peer(port, tmp, target_root, at, stage, "control allow", False)
+        print("PASS enrollment and same-list mismatch on live peers, receiver only, NE NOT LOADED.")
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from cli_relay import verify_relay
         verify_relay(case, tmp, client_env, arguments)

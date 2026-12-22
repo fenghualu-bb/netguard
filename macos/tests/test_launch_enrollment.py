@@ -53,6 +53,46 @@ class EnrolledLaunch(unittest.TestCase):
         util.write_text(str(self.marker), "b" * 64 + "\n", mode=0o600)
         self.denied()
 
+    def test_existing_session_cannot_fall_back_after_marker_removal_or_republication(self):
+        self.publish()
+        code, desktop = self.make(True), self.make(False)
+        self.marker.unlink()
+        self.assertTrue(self.s.write_status()["flow_authorized"])
+        for gate in (code, desktop):
+            with self.assertRaises(Refused):
+                gate.verify()
+        util.write_text(str(self.marker), "a" * 64 + "\n", mode=0o600)
+        self.publish()
+        for gate in (code, desktop):
+            with self.assertRaises(Refused):
+                gate.verify()
+        self.make(True)
+        self.make(False)
+
+    def test_guard_transition_even_with_a_still_green_display(self):
+        self.publish()
+        for flag in ("required", "fault", "maintenance"):
+            file = self.root / ("strict." + flag)
+            util.write_text(str(file), "1\n", mode=0o600)
+            self.denied()
+            file.unlink()
+        self.make(True)
+
+    def test_replacement_while_checking_invalidates_the_whole_read(self):
+        self.publish()
+        for name in ("state.json", "status.json", "strict.target"):
+            gate = self.make(True)
+            original = gate._check_enrollment
+            def replace(status, obs):
+                result = original(status, obs)
+                file = self.root / name
+                util.write_text(str(file), file.read_text(), mode=0o600)
+                return result
+            with patch.object(gate, "_check_enrollment", side_effect=replace), self.assertRaises(Refused):
+                gate.verify()
+        self.publish()
+        self.make(False)
+
     def test_wrong_target_also_denied_with_legacy_grant_and_both_exits_whitelisted(self):
         status = self.publish(B)
         self.assertTrue(status["flow_authorized"])

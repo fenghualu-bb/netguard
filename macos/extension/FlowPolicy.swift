@@ -36,25 +36,58 @@ struct FlowSnapshot: Decodable {
         let observations: Observation
         let check_error: String?
     }
-    struct Observation: Decodable {
+    struct Observation: Decodable, Equatable {
         let proxy_up, claude_egress_ok, egress_checked, egress_ok: Bool
-        let tun, route: String
+        let tun, route, tun_binding, identity, policy_key, claude_egress: String
+        let egress: String?
         let checked_at: Double
+        let path_changed, continuity_pending, probe_inconclusive, direct_unverified: Bool?
+    }
+    struct Enrollment: Decodable {
+        let mode, target: String
+        let enrolled: Bool
+        let enrollment_stamp: String?
+    }
+    struct Review: Decodable {
+        let code: String
+        let matched, can_activate: Bool
+        let valid_until: Double
     }
     let flow_grant: Grant?
     let killswitch, claude_block: Bool
     let `guard`: Guard
-    // Non-null pending transactions are objects and fail decoding.
-    let pending: NeverPending?
+    // This preview does not support the legacy system-wide active or paused modes.
+    let pending, strict: NeverPending?
     struct NeverPending: Decodable {
         init(from decoder: Decoder) throws { throw CocoaError(.fileReadCorruptFile) }
     }
 
     struct Status: Decodable {
         let status_version: Int
-        let phase: String
+        let phase, exit_check: String
+        let verification_ttl: Int
         let updated_at: Double
-        let killswitch_complete, wanted_killswitch, claude_block: Bool
+        let killswitch_complete, wanted_killswitch, claude_block, flow_authorized: Bool
+        let strict: Enrollment
+        let egress_review: Review
+        let observations: Observation
+        let pending: NeverPending?
+
+        func matches(_ marker: String?, now: Double) -> Bool {
+            guard strict.mode == "off", !egress_review.can_activate else { return false }
+            guard let marker else {
+                return !strict.enrolled && strict.target.isEmpty && strict.enrollment_stamp == nil
+                    && !egress_review.matched && egress_review.code == "no_target"
+            }
+            // Only the daemon evaluates the private target. An allow-list grant
+            // or a previous observation cannot replace that exact verdict.
+            return strict.enrolled && !strict.target.isEmpty && strict.enrollment_stamp == marker
+                && exit_check == "both" && observations.egress_checked && observations.egress_ok
+                && observations.egress == observations.claude_egress
+                && egress_review.code == "observed" && egress_review.matched
+                && now < egress_review.valid_until
+                && egress_review.valid_until <= observations.checked_at + Double(verification_ttl)
+        }
     }
 
     func permits(_ status: Status, config: String, now: Double, uptime: Double,
@@ -66,6 +99,13 @@ struct FlowSnapshot: Decodable {
               !g.manual_required, g.check_error == nil, g.last_findings.isEmpty,
               status.status_version == 2, status.phase == "protected",
               status.killswitch_complete, status.wanted_killswitch, !status.claude_block,
+              status.flow_authorized, status.verification_ttl == proof.ttl,
+              status.observations == obs, status.updated_at >= g.last_check,
+              ["both", "claude"].contains(status.exit_check),
+              obs.egress_checked == (status.exit_check == "both"),
+              !obs.identity.isEmpty, !obs.tun_binding.isEmpty, !obs.policy_key.isEmpty,
+              !obs.claude_egress.isEmpty, obs.path_changed != true, obs.continuity_pending != true,
+              obs.probe_inconclusive != true, obs.direct_unverified != true,
               obs.proxy_up, obs.claude_egress_ok, !obs.egress_checked || obs.egress_ok,
               obs.checked_at == proof.verified, g.last_verified == proof.verified,
               proof.verified <= g.last_check, obs.tun == obs.route,
@@ -91,8 +131,27 @@ struct FlowStore {
     private func trusted(_ fd: Int32, type: mode_t) -> stat? {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_uid == owner,
-              (info.st_mode & S_IFMT) == type, (info.st_mode & 0o022) == 0 else { return nil }
+              (info.st_mode & S_IFMT) == type, (info.st_mode & 0o022) == 0,
+              type != S_IFREG || info.st_nlink == 1 else { return nil }
         return info
+    }
+
+    // Compare metadata only. No target digest, private configuration, or IP is logged.
+    private func matchesEnrollment(_ status: FlowSnapshot.Status, in dir: Int32, now: Double) -> Bool {
+        var info = stat()
+        for flag in ["strict.required", "strict.fault", "strict.maintenance"] {
+            guard fstatat(dir, flag, &info, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT else { return false }
+        }
+        if fstatat(dir, "strict.target", &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            return errno == ENOENT && status.matches(nil, now: now)
+        }
+        guard info.st_uid == owner, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+              (info.st_mode & 0o077) == 0, info.st_size == 64 || info.st_size == 65 else { return false }
+        func ns(_ t: timespec) -> String {
+            String(format: "%lld%09ld", Int64(t.tv_sec), t.tv_nsec)
+        }
+        let stamp = "\(info.st_dev)-\(info.st_ino)-\(ns(info.st_mtimespec))-\(ns(info.st_ctimespec))"
+        return status.matches(stamp, now: now)
     }
 
     func permits(now: Double = Date().timeIntervalSince1970,
@@ -104,6 +163,7 @@ struct FlowStore {
         defer { close(dir) }
         guard trusted(dir, type: S_IFDIR) != nil else { return false }
 
+        var files: [(String, stat)] = []
         func decode<T: Decodable>(_ name: String) -> T? {
             let fd = openat(dir, name, flags)
             guard fd >= 0 else { return nil }
@@ -114,11 +174,13 @@ struct FlowStore {
             var data = Data(count: size)
             let count = data.withUnsafeMutableBytes { read(fd, $0.baseAddress, size) }
             guard count == size else { return nil }
+            files.append((name, file))
             return try? JSONDecoder().decode(T.self, from: data)
         }
 
         // Read state last: a newly committed lockdown vetoes an older green status.
         guard let status: FlowSnapshot.Status = decode("status.json"),
+              matchesEnrollment(status, in: dir, now: now),
               let snapshot: FlowSnapshot = decode("state.json") else { return false }
         let fd = openat(dir, "config.json", flags)
         guard fd >= 0 else { return false }
@@ -126,6 +188,17 @@ struct FlowStore {
         guard let cfg = trusted(fd, type: S_IFREG), cfg.st_size > 0 else { return false }
         let ns = String(format: "%lld%09ld", Int64(cfg.st_mtimespec.tv_sec), cfg.st_mtimespec.tv_nsec)
         let stamp = "\(ns):\(cfg.st_size):\(cfg.st_ino)"
-        return snapshot.permits(status, config: stamp, now: now, uptime: uptime, interfaceExists: interfaceExists)
+        guard snapshot.permits(status, config: stamp, now: now, uptime: uptime, interfaceExists: interfaceExists),
+              matchesEnrollment(status, in: dir, now: now) else { return false }
+        files.insert(("config.json", cfg), at: 0)
+        for (name, old) in files {
+            var live = stat()
+            guard fstatat(dir, name, &live, AT_SYMLINK_NOFOLLOW) == 0,
+                  live.st_dev == old.st_dev, live.st_ino == old.st_ino,
+                  live.st_size == old.st_size, live.st_nlink == 1,
+                  live.st_ctimespec.tv_sec == old.st_ctimespec.tv_sec,
+                  live.st_ctimespec.tv_nsec == old.st_ctimespec.tv_nsec else { return false }
+        }
+        return true
     }
 }
