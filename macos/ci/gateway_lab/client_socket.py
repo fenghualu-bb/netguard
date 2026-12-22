@@ -50,3 +50,5 @@ def verify(user):
                     continue
                 require(False, "wrong peer accepted")
     print("PASS guest owner in both directions, wrong owner refused", flush=True)
+    from client_keeper_check import verify as check_setup
+    check_setup(user)
