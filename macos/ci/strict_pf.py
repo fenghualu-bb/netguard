@@ -35,7 +35,7 @@ def main():
             "Only for a disposable macOS runner")
     sys.path.insert(0, "/Library/NetGuard/lib")
     from netguard import config, pfrules, util
-    from netguard.admission import Admission, Path, Proof
+    from netguard.admission import Admission, Path, Proof, Receipt, Transport
 
     runner, gid = os.environ["SUDO_USER"], int(sys.argv[1])
     require(gid > 0 and runner != "root", "missing fixture identity")
@@ -112,7 +112,8 @@ def main():
                 # Synthetic proof, real PF/utun, no global route or lease changes.
                 # Verify that the independent bootstrap cannot carry ordinary
                 # application traffic before admission or after a path switch.
-                current = Path("guest", 1, "test-link", "203.0.113.8")
+                pins = Transport(interface, source, name, cfg["tun_v4"], (peer,), 443, gid, "192.0.2.1")
+                current = Path("guest", 1, "test-link", "203.0.113.8", pins)
                 def candidate(a, instant):
                     text = pfrules.candidate_rules(
                         cfg, a, instant, interface=interface, helper_gid=gid,
@@ -141,10 +142,13 @@ def main():
                             blocked("lease boundary", lambda: app.send(data))
                         wait_for_payload(tun, data, passes)
                     business(b"before-proof", False)
-                    proof = Proof(checking.path, 3, 8, True, (current.target,) * 2)
+                    receipts = tuple(Receipt(checking.path, checking.round_id, receiver, current.target)
+                                     for receiver in ("fixture-a", "fixture-b"))
+                    proof = Proof(checking.path, 3, 8, True, receipts, checking.round_id)
                     admitted = checking.receive(proof, 3)
                     require("ng_strict_tun" in candidate(admitted, 4), "new grant unavailable")
                     business(b"valid-lease", True)
+                    # Explicit re-render simulates expiry. PF itself has no lease timer.
                     require("ng_strict_tun" not in candidate(admitted, 8), "expired grant re-used")
                     business(b"expired-lease", False)
                     changed = admitted.revoke(9, identity="new", link=True, confirmed=True)

@@ -53,6 +53,18 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn(A, out.getvalue())
         self.assertNotIn(B, out.getvalue())
 
+    def test_inconsistent_or_damaged_snapshot_cannot_lend_a_positive_label(self):
+        status = self.svc.write_status()
+        info = status["egress_review"]
+        for change in ({"matched": False}, {"headline": ""}, {"next_step": None},
+                       {"detail": 42}, {"code": "unexpected"}, {"valid_until": float("nan")},
+                       {"can_activate": True}):
+            changed = dict(status, egress_review=dict(info, **change))
+            self.assertEqual(policy.status_view(changed, self.clock())["egress_review"],
+                             policy.expired_review())
+        changed = dict(status, egress_review=dict(info, observations={"address": A}))
+        self.assertNotIn("observations", policy.status_view(changed, self.clock())["egress_review"])
+
     def test_reject_before_any_change_even_with_live_legacy_grant(self):
         before = Path(paths.STATE).read_bytes(), self.pf.anchor_text
         self.assertTrue(state.read_with_grant()[2])

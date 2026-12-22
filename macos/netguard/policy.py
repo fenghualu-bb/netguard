@@ -46,7 +46,12 @@ def status_view(status, now):
             or not fresh(view.get("updated_at"), now) or info.get("can_activate") is not False
             or view.get("phase") != status.get("phase")):
         return dict(view, egress_review=expired_review())
-    if info.get("code") == "observed" or info.get("matched"):
+    code = info.get("code")
+    if (code not in ("no_target", "unavailable", "observed", "mismatch", "isolated", "unconfirmed")
+            or info.get("matched") is not (code == "observed")
+            or not all(type(info.get(k)) is str and info[k].strip() for k in ("headline", "detail", "next_step"))):
+        return dict(view, egress_review=expired_review())
+    if code == "observed":
         obs = view.get("observations")
         if (view.get("phase") != "protected" or view.get("flow_authorized") is not True
                 or not isinstance(obs, dict) or not obs.get("egress")
@@ -54,7 +59,9 @@ def status_view(status, now):
                 or not fresh(obs.get("checked_at"), now)
                 or now - obs["checked_at"] >= (STRICT_TTL if (view.get("strict") or {}).get("mode") == "active" else EXIT_TTL)):
             return dict(view, egress_review=expired_review())
-    return view
+    # JSON consumers must never inherit arbitrary fields from a stale publication.
+    fields = ("code", "matched", "headline", "detail", "next_step", "can_activate", "valid_until")
+    return dict(view, egress_review={k: info[k] for k in fields})
 
 
 def _status_view(status, now):

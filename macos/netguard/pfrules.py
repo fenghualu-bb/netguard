@@ -555,22 +555,35 @@ def candidate_rules(cfg, admission, now_ns, *, interface, transport=None, helper
     The verification process must own a dedicated identity and have no client
     listener. A general purpose shared SOCKS daemon is NOT a verification agent.
     Only insert the negotiated DHCP server when its lease is bound to this path.
+    PF text has no deadline. The external enforcement point must close on
+    expiry without waiting for a controller poll or another render.
     """
     from .admission import Stage
     stage = admission.stage(now_ns)
     if stage is Stage.UNKNOWN:
         return render(cfg, 0, 1, strict={"mode": "blocked"})
-    if not isinstance(interface, str) or not re.fullmatch(r"en[0-9]{1,6}", interface):
+    pins = admission.path.transport
+    if (not isinstance(interface, str) or not re.fullmatch(r"en[0-9]{1,6}", interface)
+            or pins.interface != interface):
         raise PFError("Invalid link interface")
     lines = ['pass out quick on lo0 all no state label "ng_loopback"']
     if stage is Stage.CONNECT:
         lines.append('block return out all label "ng_block_all"')
     else:
-        if (type(helper_gid) is not int or not isinstance(transport, dict)
+        if (type(helper_gid) is not int or helper_gid != pins.helper_gid
+                or not isinstance(transport, dict) or cfg.get("tun_v4") != pins.tun_v4
                 or transport.get("mode") != "active" or transport.get("interface") != interface
-                or transport.get("path") != admission.path):
+                or transport.get("path") != admission.path or transport.get("tun") != pins.tun
+                or transport.get("source_ip") != pins.source_ip
+                or type(transport.get("peer_port")) is not int or transport["peer_port"] != pins.peer_port
+                or not isinstance(transport.get("peer_ips"), (tuple, list))
+                or tuple(transport["peer_ips"]) != pins.peer_ips):
             raise PFError("No transport bound to this path")
-        lines.extend(_strict_tail(cfg, transport, helper_gid, tunnel=stage is Stage.OPEN))
+        # Render immutable approved values, never the caller's mutable peer list.
+        bound = dict(mode="active", interface=pins.interface, source_ip=pins.source_ip,
+                     tun=pins.tun, peer_port=pins.peer_port, peer_ips=pins.peer_ips)
+        lines.extend(_strict_tail(dict(cfg, tun_v4=pins.tun_v4), bound, pins.helper_gid,
+                                  tunnel=stage is Stage.OPEN))
     # Keep only DHCP client traffic on the one physical link. No generic DNS,
     # public IPv6, private subnet, forwarding, or arbitrary UDP exceptions.
     lines.append('pass out on %s inet proto udp from { 0.0.0.0, (%s) } port = 68 '
@@ -579,6 +592,7 @@ def candidate_rules(cfg, admission, now_ns, *, interface, transport=None, helper
         try:
             server = ipaddress.IPv4Address(lease["server"])
             if (lease["path"] != admission.path or str(server) != lease["server"]
+                    or str(server) != pins.dhcp_server
                     or server.is_unspecified or server.is_loopback or server.is_multicast or server.is_reserved
                     or type(lease["deadline_ns"]) is not int or now_ns >= lease["deadline_ns"]):
                 raise ValueError
