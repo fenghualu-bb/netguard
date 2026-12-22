@@ -363,5 +363,7 @@ def exercise_channel(client, gw, sink):
                     cases(sender, observer, relay, client, sink, gw)
                 from broker_lab import exercise
                 exercise(client, sink, observer, relay, client_ctx)
+                from freeze_lab import exercise as interrupt_before_write
+                interrupt_before_write(client, sink, observer, relay, client_ctx)
     finally:
         gw.cmd("ip route del " + route)
