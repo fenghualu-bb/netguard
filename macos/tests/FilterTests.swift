@@ -68,6 +68,94 @@ enum FilterTests {
         print("FlowGuard: \(checks) enrollment checks passed (synthetic, no live filter)")
     }
 
+    static func attributionChanges() {
+        for identifier in ClaudeIdentity.identifiers {
+            func result(_ signer: String?, _ valid: Bool) -> ClaudeIdentity.Claim {
+                ClaudeIdentity.claim(identifier: identifier, signer: signer, valid: valid)
+            }
+            check(result(ClaudeIdentity.team, true) == .target)
+            check(result(ClaudeIdentity.team, false) == .disputed)
+            check(result(nil, true) == .disputed)
+            check(result("OTHER", true) == .disputed)
+            check(ClaudeIdentity.claim(identifier: identifier + ".other", signer: nil, valid: false) == .other)
+        }
+        check(ClaudeIdentity.inspect(Data([7])) == .unknown)
+
+        // Full tokens with identical PID bytes must remain independent.
+        let subject = Data(repeating: 50, count: 32)
+        var peer = subject
+        peer[31] = 51
+        var user: ClaudeIdentity.Claim = .disputed
+        var helper: ClaudeIdentity.Claim = .other
+        var reads = 0
+        let classifier = FlowClassifier { $0 == subject ? user : helper }
+        func drop(_ p: Data?, _ a: Data?, green: Bool = true) -> Bool {
+            classifier.shouldDrop(outbound: true, process: p, app: a) { reads += 1; return green }
+        }
+        check(drop(subject, nil))
+        check(drop(peer, subject))
+        user = .unknown
+        check(drop(subject, nil))
+        check(!drop(peer, nil))
+        user = .other
+        check(drop(nil, subject))
+        check(reads == 0)
+        user = .target
+        check(!drop(peer, subject))
+        check(!drop(subject, subject))
+        check(drop(subject, nil, green: false))
+        check(reads == 3)
+        helper = .unknown
+        check(drop(subject, peer))
+        check(drop(peer, subject))
+        check(drop(Data([0]), subject))
+        check(!drop(nil, peer))
+        helper = .disputed
+        check(drop(subject, peer))
+        helper = .other
+        check(drop(subject, peer))
+        check(reads == 3)
+        helper = .target
+        check(!drop(subject, peer))
+
+        // Re-enter while reading a green grant. The conflict invalidates the
+        // outer flow even after a later flow has independently revalidated.
+        check(classifier.shouldDrop(outbound: true, process: subject, app: nil) {
+            user = .unknown
+            check(drop(subject, nil))
+            user = .target
+            check(!drop(subject, nil))
+            return true
+        })
+        check(!drop(subject, nil))
+        helper = .other
+        // Heavy unrelated traffic never fills the veto history.
+        for n in 0..<600 {
+            var unrelated = Data(repeating: 0, count: 32)
+            unrelated[30] = UInt8(n >> 8)
+            unrelated[31] = UInt8(n & 255)
+            precondition(!drop(unrelated, nil))
+        }
+        user = .unknown
+        check(drop(subject, nil))
+
+        // Simulate capacity pressure from *protected* tokens while a check
+        // is in flight. An evicted and re-added entry cannot revive the old flow.
+        helper = .target
+        user = .target
+        check(classifier.shouldDrop(outbound: true, process: subject, app: nil) {
+            for n in 0..<512 {
+                var protected = Data(repeating: 4, count: 32)
+                protected[30] = UInt8(n >> 8)
+                protected[31] = UInt8(n & 255)
+                precondition(drop(protected, nil, green: false))
+            }
+            check(!drop(subject, nil))
+            return true
+        })
+        check(!drop(subject, nil))
+    }
+
     static func main() throws {
         let args = CommandLine.arguments
         let root = args[1]
@@ -139,11 +227,12 @@ enum FilterTests {
         var other = token
         other[31] = 2 // different audit token, same PID bytes
         let unknown = Data(repeating: 3, count: 32)
-        var now = 0.0, lookups = 0, reads = 0
+        attributionChanges()
+        var lookups = 0, reads = 0
         let classifier = FlowClassifier(resolve: { value in
             lookups += 1
-            return value == unknown ? nil : value == token
-        }, clock: { now })
+            return value == unknown ? .unknown : value == token ? .target : .other
+        })
         func drop(_ p: Data?, _ a: Data?, good: Bool = false, out: Bool = true) -> Bool {
             classifier.shouldDrop(outbound: out, process: p, app: a) { reads += 1; return good }
         }
@@ -154,15 +243,14 @@ enum FilterTests {
         check(!drop(other, other))
         check(!drop(unknown, other))
         check(!drop(unknown, nil))
-        check(lookups == 3 && reads == 0)
+        check(lookups == 4 && reads == 0)
         check(drop(token, nil))
         check(drop(other, token))
         check(!drop(token, other, good: true))
         check(drop(token, other))
-        check(reads == 4 && lookups == 4)
-        now += 5
+        check(reads == 4 && lookups == 11)
         check(drop(nil, token))
-        check(lookups == 5)
+        check(lookups == 12)
 
         let dir = URL(fileURLWithPath: root)
         let state = dir.appendingPathComponent("state.json")

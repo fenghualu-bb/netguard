@@ -99,7 +99,7 @@ class LaunchGate(unittest.TestCase):
 
     def test_desktop_rechecks_signature_and_exit_on_reissue(self):
         with self.as_user() as run, mock.patch.object(launcher, "time") as clock, \
-                mock.patch.object(tunnel, "check_exit", side_effect=[Rechecking("wait"), None]) as trace:
+                mock.patch.object(tunnel, "check_exit", side_effect=[Rechecking("wait"), mock.Mock()]) as trace:
             clock.monotonic.return_value = 10
             self.assertEqual(launcher.launch("desktop", []), 0)
             clock.sleep.assert_called_once()
@@ -237,6 +237,7 @@ class LaunchGate(unittest.TestCase):
         with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
             self.assertEqual(launcher.launch("desktop", []), 0)
             trace.assert_called_once_with(self.gate)
+            trace.return_value.assert_called_once_with(self.gate)
             self.assertEqual(run.call_args_list[-1].args[0][-2:],
                              ["--args", "--proxy-server=http://127.0.0.1:7890"])
             self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign", "/usr/bin/open"])
@@ -252,6 +253,16 @@ class LaunchGate(unittest.TestCase):
             with self.assertRaises(Refused):
                 launcher.launch("desktop", [])
             self.assertEqual(run.call_count, 1)
+
+    def test_desktop_late_final_check_or_unknown_target_never_opens(self):
+        with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
+            trace.return_value.side_effect = Refused("expired")
+            with self.assertRaisesRegex(Refused, "expired"):
+                launcher.launch("desktop", [])
+            with self.assertRaises(Refused):
+                launcher.launch("other", [])
+            trace.return_value.assert_called_once_with(self.gate)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign"])
 
     def test_lock_while_verifying_signature(self):
         def lock(*args, **kw):
@@ -396,6 +407,7 @@ class RelayTests(unittest.TestCase):
 
     def test_bounded_header_and_no_pipelining(self):
         sock = mock.Mock()
+        sock.gettimeout.return_value = 5
         sock.recv.side_effect = [b"CONNECT claude.ai:443 HTTP/1.1\r\n", b"Host: claude.ai\r\n\r\n"]
         self.assertEqual(tunnel.target(tunnel.header(sock)), "claude.ai")
         for data in (b"x" * 8192, b"abc\r\n\r\nsmuggled", b""):

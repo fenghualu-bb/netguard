@@ -69,12 +69,13 @@ def verify_relay(case, tmp, client_env, arguments):
 
         def endpoint():
             try:
+                nonces = set()
                 for attempt in range(12):
                     conn, _ = proxy.accept()
                     with conn:
                         conn.settimeout(8)
                         name = tunnel.target(tunnel.header(conn))
-                        if not attempt and name != "claude.ai":
+                        if attempt < 2 and name != "claude.ai":
                             raise RuntimeError("Unexpected local CONNECT target")
                         observed.append("connect")
                         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -86,8 +87,7 @@ def verify_relay(case, tmp, client_env, arguments):
                                 if not chunk:
                                     break
                                 buf += chunk
-                            if not attempt:
-                                nonces = set()
+                            if attempt < 2:
                                 for step in range(2):
                                     if step:
                                         buf = b""
@@ -147,7 +147,18 @@ def verify_relay(case, tmp, client_env, arguments):
         timer.start()
         try:
             with mock.patch.object(ssl, "create_default_context", return_value=client):
-                tunnel.check_exit(gate)
+                expired = tunnel.check_exit(gate)
+                time.sleep(tunnel.LIVE_TTL + .25)
+                gate.verify()  # The durable fixture is still green.
+                with mock.patch.object(launcher, "subprocess") as denied:
+                    with case.assertRaisesRegex(Refused, "网络核验已过期"):
+                        launcher.supervise(gate, binary, arguments(), expired)
+                    with case.assertRaisesRegex(Refused, "不可重复"):
+                        expired(gate)
+                    denied.Popen.assert_not_called()
+                case.assertEqual(observed, ["connect", "tls", "trace"])
+                print("PASS expired TLS pair denied before exec, replay refused with green daemon", flush=True)
+                final = tunnel.check_exit(gate)
             print("PASS loopback CONNECT, peer PID check, TLS and two fresh simulated egress echoes", flush=True)
             original = subprocess.Popen
 
@@ -159,13 +170,15 @@ def verify_relay(case, tmp, client_env, arguments):
                 sp.Popen = quiet
                 sp.TimeoutExpired = subprocess.TimeoutExpired
                 with case.assertRaises(Refused):
-                    launcher.supervise(gate, binary, arguments())
+                    launcher.supervise(gate, binary, arguments(), final)
+                with case.assertRaisesRegex(Refused, "不可重复"):
+                    final(gate)
             worker.join(timeout=6)
         finally:
             resume.set()
             timer.cancel()
             print("Local mock stages:", observed, "errors:", errors, flush=True)
-        case.assertEqual(observed[:3], ["connect", "tls", "trace"])
+        case.assertEqual(observed[:6], ["connect", "tls", "trace"] * 2)
         case.assertEqual(observed[-3:], ["connect", "tls", "post"])
         case.assertTrue(cut.is_set() and not worker.is_alive() and not errors)
         case.assertTrue(probe_stalled.is_set())

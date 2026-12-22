@@ -48,17 +48,31 @@ def confirm_peer(conn, expected):
           "无法确认本地连接归属，拒绝转发。")
 
 
-def header(sock):
+def _remaining(budget):
+    try:
+        return budget.remaining()
+    except exit_proof.Denied:
+        raise Refused("网络核验已过期或时钟发生变化。") from None
+
+
+def header(sock, budget=None):
     buf = bytearray()
-    deadline = time.monotonic() + 5
-    while len(buf) < LIMIT and time.monotonic() < deadline:
-        part = sock.recv(LIMIT - len(buf))
-        if not part:
-            break
-        buf.extend(part)
-        if b"\r\n\r\n" in buf:
-            check(buf.index(b"\r\n\r\n") == len(buf) - 4, "拒绝混合请求。")
-            return bytes(buf).split(b"\r\n", 1)[0]
+    budget = budget or exit_proof.Budget(LIVE_TTL)
+    previous = sock.gettimeout()
+    try:
+        while len(buf) < LIMIT:
+            left = _remaining(budget)
+            sock.settimeout(min(previous, left) if previous is not None else left)
+            part = sock.recv(LIMIT - len(buf))
+            _remaining(budget)
+            if not part:
+                break
+            buf.extend(part)
+            if b"\r\n\r\n" in buf:
+                check(buf.index(b"\r\n\r\n") == len(buf) - 4, "拒绝混合请求。")
+                return bytes(buf).split(b"\r\n", 1)[0]
+    finally:
+        sock.settimeout(previous)
     raise Refused("本地代理请求无效。")
 
 
@@ -83,27 +97,35 @@ def _verify(gate, relay):
         check(relay.live(), "本次受限连接的核验已过期。")
 
 
-def connect(gate, name, *, relay=None):
+def connect(gate, name, *, relay=None, budget=None):
     """Only dial a numeric loopback address. Forward no caller-controlled headers or credentials."""
     check(name in DOMAINS, "未授权的代理目标。")
+    budget = budget or exit_proof.Budget(LIVE_TTL)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.settimeout(5)
+        sock.settimeout(_remaining(budget))
         sock.connect((LOCAL, gate.port))
         confirm_peer(sock, gate.pid)
         _verify(gate, relay)
         request = "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\n\r\n".format(name)
+        sock.settimeout(_remaining(budget))
         sock.sendall(request.encode("ascii"))
-        check(re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header(sock)), "代理拒绝连接。")
+        check(re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header(sock, budget)), "代理拒绝连接。")
+        sock.settimeout(LIVE_TTL)
         return sock
     except BaseException:
         sock.close()
         raise
 
 
+def _binding(gate):
+    return gate.binding, gate.enrollment, gate.pid, gate.port, gate.code
+
+
 def check_exit(gate):
-    """Veto launch on a missing or stale response. This is not a grant for other sockets."""
+    """Return a one-use final check. No socket or transferable network grant escapes."""
     host = "claude.ai"
+    binding = _binding(gate)
     expected = gate.binding[2]
     budget = exit_proof.Budget(LIVE_TTL)
 
@@ -111,7 +133,7 @@ def check_exit(gate):
         sock.settimeout(budget.remaining())
 
     try:
-        with connect(gate, host) as raw, budget.watch(raw):
+        with connect(gate, host, budget=budget) as raw, budget.watch(raw):
             context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
             context.set_alpn_protocols(["http/1.1"])
             check_time(raw)
@@ -123,6 +145,25 @@ def check_exit(gate):
         budget.remaining()
     except (exit_proof.Denied, OSError, ValueError, http.client.HTTPException):
         raise Refused("无法及时确认两次新的代理出口回显均与后台一致，拒绝启动。") from None
+    check(_binding(gate) == binding, "核验期间出口或代理发生变化。")
+
+    # The timer stops when the TLS descriptor closes. Keep its original deadline
+    # through any later process scan, relay setup and signature checks.
+    lock = threading.Lock()
+    spent = False
+
+    def before_launch(current):
+        nonlocal spent
+        with lock:
+            check(not spent, "本次启动核验不可重复使用。")
+            spent = True
+        check(current is gate, "启动会话已更换。")
+        _remaining(budget)
+        gate.verify()
+        check(_binding(gate) == binding, "启动前出口或代理发生变化。")
+        _remaining(budget)
+
+    return before_launch
 
 
 class Relay:

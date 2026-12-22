@@ -95,7 +95,7 @@ def environment(port, source):
     return env
 
 
-def supervise(gate, path, args):
+def supervise(gate, path, args, before_launch):
     relay = tunnel.Relay(gate)
     child = None
     previous = signal.getsignal(signal.SIGINT)
@@ -105,6 +105,7 @@ def supervise(gate, path, args):
         # Only the foreground CLI handles terminal interrupts. exec resets the caught handler.
         signal.signal(signal.SIGINT, lambda *_: None)
         env = environment(relay.port, os.environ)
+        before_launch(gate)
         check(relay.live(), "启动前核验已过期，拒绝启动。")
         child = subprocess.Popen(command, env=env, close_fds=True)
         worker = threading.Thread(target=relay.run, args=(child.pid,), daemon=True)
@@ -131,18 +132,21 @@ def supervise(gate, path, args):
 
 
 def launch(target, args):
+    check(target in ("desktop", "code"), "未知的启动目标。")
     deadline = time.monotonic() + 4
     gate = None
     while True:
         try:
             check(os.geteuid() != 0 and os.getuid() == os.geteuid() == control.console_uid(),
                   "请用安装 NetGuard 的当前桌面用户启动，不要使用 sudo。")
-            check(target in ("code", "desktop") and (target == "code" or not args), "桌面版不接受额外参数。")
+            check(target == "code" or not args, "桌面版不接受额外参数。")
             if gate is None:
                 gate = Gate(target == "code")
             else:
                 gate.refresh()  # Retain the original identity, port and exit binding.
-            path = prepare(gate, target == "code")
+            path, before_launch = prepare(gate, target == "code")
+            if target == "desktop":
+                before_launch(gate)
             break
         except Rechecking:
             remaining = deadline - time.monotonic()
@@ -150,7 +154,7 @@ def launch(target, args):
                 raise
             time.sleep(min(.15, remaining))
     if target == "code":
-        return supervise(gate, path, args)
+        return supervise(gate, path, args, before_launch)
     check(util.run(["/usr/bin/open", str(path), "--args", "--proxy-server=http://127.0.0.1:%d" % gate.port],
                    timeout=15).returncode == 0, "系统未能打开 Claude。")
     print("启动前已通过核验，已请求打开 Claude。运行期间由原有防护继续监测。")
@@ -169,13 +173,12 @@ def prepare(gate, code):
     before = path.stat()
     verify_signature(path, code)
     gate.refresh()
-    tunnel.check_exit(gate)
+    before_launch = tunnel.check_exit(gate)
     check(os.path.samestat(before, executable(code).stat()), "核验期间程序已变化，请重试。")
     if not code:
         gate.refresh()
         check_desktop_idle(gate)
-        gate.verify()
-    return path
+    return path, before_launch
 
 
 def main(target, args):

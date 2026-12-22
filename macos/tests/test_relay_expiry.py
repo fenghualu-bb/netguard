@@ -18,6 +18,7 @@ class RelayExpiry(unittest.TestCase):
         self.clock = clock.start()
         self.addCleanup(clock.stop)
         self.socket = sock.start()
+        self.socket.return_value.getsockname.return_value = ("127.0.0.1", 49152)
         self.addCleanup(sock.stop)
         self.at(100)
         self.gate = mock.Mock(spec=Gate, port=7890, pid=50)
@@ -45,7 +46,7 @@ class RelayExpiry(unittest.TestCase):
         self.gate.refresh.side_effect = lambda: self.at(105)
         with mock.patch.object(launcher, "signal"), mock.patch.object(launcher, "subprocess") as process:
             with self.assertRaises(Refused):
-                launcher.supervise(self.gate, Path("fixture"), [])
+                launcher.supervise(self.gate, Path("fixture"), [], mock.Mock())
             process.Popen.assert_not_called()
         self.socket.return_value.close.assert_called_once()
 
@@ -145,9 +146,18 @@ class RelayExpiry(unittest.TestCase):
             return {}
         with mock.patch.object(launcher, "signal"), mock.patch.object(launcher, "subprocess") as process, \
                 mock.patch.object(launcher, "environment", side_effect=slow_environment):
-            with self.assertRaises(Refused):
-                launcher.supervise(self.gate, Path("fixture"), [])
+            with self.assertRaisesRegex(Refused, "启动前核验已过期"):
+                launcher.supervise(self.gate, Path("fixture"), [], mock.Mock())
         process.Popen.assert_not_called()
+
+    def test_expired_preflight_prevents_child_with_fresh_relay(self):
+        final = mock.Mock(side_effect=Refused("expired"))
+        with mock.patch.object(launcher, "signal"), mock.patch.object(launcher, "subprocess") as process, \
+                self.assertRaisesRegex(Refused, "expired"):
+            launcher.supervise(self.gate, Path("fixture"), [], final)
+        final.assert_called_once_with(self.gate)
+        process.Popen.assert_not_called()
+        self.socket.return_value.close.assert_called_once()
 
     def test_blocked_probe_cannot_delay_expiry_or_reactivate_on_return(self):
         entered, resume = threading.Event(), threading.Event()

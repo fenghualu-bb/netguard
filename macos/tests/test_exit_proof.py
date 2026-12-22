@@ -36,8 +36,9 @@ class Preflight(unittest.TestCase):
         with mock.patch.object(tunnel, "connect", return_value=self.raw) as connect, \
                 mock.patch.object(tunnel.ssl, "create_default_context", return_value=self.context), \
                 mock.patch.object(proof.secrets, "token_hex", side_effect=nonces):
-            tunnel.check_exit(self.gate)
-            connect.assert_called_once_with(self.gate, HOST)
+            final = tunnel.check_exit(self.gate)
+            connect.assert_called_once_with(self.gate, HOST, budget=mock.ANY)
+            return final
 
     def test_pair_has_no_cookies_credentials_or_reusable_challenges(self):
         self.run_pair(reply(ONE), reply(TWO))
@@ -47,6 +48,75 @@ class Preflight(unittest.TestCase):
             for nonce in (ONE, TWO)])
         self.gate.verify.assert_called_once_with()
         self.raw.dup.return_value.__enter__.return_value.shutdown.assert_not_called()
+
+    def test_launch_check_is_single_use_even_on_failure_and_bound_to_one_session(self):
+        final = self.run_pair(reply(ONE), reply(TWO))
+        final(self.gate)
+        with self.assertRaises(Refused):
+            final(self.gate)
+        final = self.run_pair(reply(ONE), reply(TWO))
+        with self.assertRaises(Refused):
+            final(mock.Mock(binding=self.gate.binding))
+        with self.assertRaises(Refused):
+            final(self.gate)
+        for field in ("binding", "enrollment", "pid", "port", "code"):
+            old = getattr(self.gate, field)
+            final = self.run_pair(reply(ONE), reply(TWO))
+            setattr(self.gate, field, "different")
+            with self.subTest(field=field), self.assertRaises(Refused):
+                final(self.gate)
+            setattr(self.gate, field, old)
+            with self.assertRaises(Refused):
+                final(self.gate)
+
+    def test_final_check_bound_to_first_attempt_and_end_of_last_read(self):
+        with mock.patch.object(proof, "time") as clock:
+            for after, mono, wall in [(False, 105, 1005), (True, 105, 1005), (True, 101, 1003)]:
+                clock.monotonic.return_value, clock.time.return_value = 100, 1000
+                self.gate.verify.side_effect = None
+                final = self.run_pair(reply(ONE), reply(TWO))
+
+                def late():
+                    clock.monotonic.return_value, clock.time.return_value = mono, wall
+
+                if after:
+                    self.gate.verify.side_effect = late
+                else:
+                    late()
+                with self.subTest(after=after, wall=wall), self.assertRaises(Refused):
+                    final(self.gate)
+
+    def test_delayed_local_peer_cannot_receive_connect_name(self):
+        with mock.patch.object(proof, "time") as clock, mock.patch.object(tunnel.socket, "socket") as sock, \
+                mock.patch.object(tunnel, "confirm_peer") as peer:
+            clock.monotonic.return_value, clock.time.return_value = 100, 1000
+
+            def late(*args):
+                clock.monotonic.return_value, clock.time.return_value = 105, 1005
+
+            peer.side_effect = late
+            with self.assertRaises(Refused):
+                tunnel.check_exit(self.gate)
+            sock.return_value.sendall.assert_not_called()
+            sock.return_value.close.assert_called_once()
+
+    def test_late_final_connect_fragment_cannot_extend_the_deadline(self):
+        with mock.patch.object(proof, "time") as clock:
+            clock.monotonic.return_value, clock.time.return_value = 100, 1000
+            sock = mock.Mock()
+            sock.gettimeout.return_value = 6
+
+            def fragment(size):
+                if sock.recv.call_count == 1:
+                    clock.monotonic.return_value, clock.time.return_value = 104, 1004
+                    return b"HTTP/1.1 200 OK\r\n"
+                clock.monotonic.return_value, clock.time.return_value = 105, 1005
+                return b"\r\n"
+
+            sock.recv.side_effect = fragment
+            with self.assertRaises(Refused):
+                tunnel.header(sock)
+            self.assertEqual(sock.settimeout.call_args_list, [mock.call(5), mock.call(1), mock.call(6)])
 
     def test_replay_wrong_issuer_missing_duplicate_and_changed_target(self):
         for old, new in ((ONE, TWO), (TWO, ONE)):
