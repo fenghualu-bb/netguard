@@ -254,10 +254,16 @@ def _restore(svc, st, guard, pause):
         guard.update(last_verified=0, observations={})
         if not required():
             util.write_text(path("required"), "1\n", mode=0o600)
-        st.update(strict=_record("blocked", svc.clock(), "正在恢复基础保护", arming=True), dns_block=True)
+        # The base sampler retires iso_addresses when not isolated. Keep an
+        # independent copy through the transition and every paused tick.
+        prior = old.get("strict")
+        saved = prior.get("deny", []) if isinstance(prior, dict) else []
+        deny = sorted(set(saved) | set(old.get("iso_addresses", [])))
+        st.update(strict=_record("blocked", svc.clock(), "正在恢复基础保护", arming=True, deny=deny),
+                  dns_block=True)
         snapshots.commit(st, guard)
         initial = st["strict"]
-        st["strict"] = _record("paused", svc.clock(), "暂时沿用基础防护")
+        st["strict"] = _record("paused", svc.clock(), "暂时沿用基础防护", deny=deny)
         _clear("fault")
         st["rules_fp"] = svc.apply_rules(st["core_gid"], st)
         check = svc.integrity(st)
@@ -311,7 +317,8 @@ def change(svc, op):
             if os.path.lexists(path("maintenance")):
                 raise Refused("正在维护，请等待完成。")
             # A command interrupted here cannot silently revert to basic mode.
-            st["strict"] = _record("blocked", svc.clock(), "正在核验，尚未授权", arming=True)
+            cache = st.get("strict", {}).get("deny", [])
+            st["strict"] = _record("blocked", svc.clock(), "正在核验，尚未授权", arming=True, deny=cache)
             snapshots.commit(st, guard)
             tun = svc.probes.tun_interface()
             deny, missing = inventory(claude.DOMAINS, svc.probes.isolation_records(claude.DOMAINS, tun))
@@ -368,6 +375,7 @@ def _closed(svc, st, rec):
         return False
     check = svc.integrity(st)
     return (check["rules_match"] and check["main_anchor_ref"] and check["pf_enabled"]
+            and (not st.get("iso_addresses") or check.get("table_match"))
             and svc.token_live() and not svc.pf.foreign_permits(strict=True))
 
 

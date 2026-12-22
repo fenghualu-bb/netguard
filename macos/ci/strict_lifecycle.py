@@ -77,7 +77,9 @@ def main():
                 strict.inspect_deadline(svc)
                 st, guard, grant = state.read_with_grant()
                 assert guard["lockdown"] and not grant and "ng_strict_closed" in pf.anchor_rules()
-                assert svc.integrity(st)["complete"]
+                proof = svc.integrity(st)
+                assert proof["complete"] and proof["table_match"], proof
+                assert sorted(pf.table_addresses()) == sorted(pr.fake_ips)
                 print("PASS strict service: pause expires to a real closed ruleset, no grant")
                 strict.change(svc, "off")
                 st, guard, grant = state.read_with_grant()

@@ -146,6 +146,27 @@ class StrictTests(unittest.TestCase):
         strict.inspect_deadline(self.svc)
         self.closed()
 
+    def test_expiry_preserves_exact_isolation_even_when_tun_lost(self):
+        active = self.start()
+        strict.change(self.svc, "pause")
+        self.svc.tick()
+        self.pr.tun = None
+        self.clock.advance(900)
+        strict.inspect_deadline(self.svc)
+        self.closed()
+        st = state.read()[0]
+        self.assertEqual(sorted(self.pf.table), active["deny"])
+        self.assertTrue(self.svc.integrity(st)["complete"])
+
+    def test_watchdog_repairs_lost_table_under_closed_fence(self):
+        active = self.start()
+        strict.trip(self.svc, "test")
+        self.pf.table = []
+        self.assertFalse(self.svc.integrity(state.read()[0])["complete"])
+        strict.inspect_deadline(self.svc)
+        self.closed()
+        self.assertEqual(sorted(self.pf.table), active["deny"])
+
     def test_arm_again_requires_new_sample(self):
         self.start()
         strict.change(self.svc, "pause")
