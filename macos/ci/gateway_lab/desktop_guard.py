@@ -317,6 +317,11 @@ def observe(proc, permit, canary, seconds, reject=None):
 def main():
     tmp = clean_guest()
     sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 2)]
+    if os.environ.get("NG_SIGNED_GUEST") == "fence-desktop":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import client_fence
+        client_fence.main()
+        return
     if os.environ.get("NG_SIGNED_GUEST") == "desktop-peer":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import client_desktop

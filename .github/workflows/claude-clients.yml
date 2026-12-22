@@ -14,6 +14,29 @@ on:
 permissions:
   contents: read
 jobs:
+  scoped:
+    if: >-
+      github.repository == 'fenghualu-bb/netguard' &&
+      github.ref == 'refs/heads/codex/single-egress-independent-20261222' &&
+      (contains(github.event.head_commit.message, '[mac-fence]') ||
+       contains(github.event.head_commit.message, '[mac-probe]') ||
+       contains(github.event.head_commit.message, '[mac-web]') ||
+       contains(github.event.head_commit.message, '[mac-app]'))
+    name: Isolated macOS ${{ matrix.role }}
+    strategy:
+      fail-fast: false
+      matrix:
+        role: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-probe]') && '["probe"]' || contains(github.event.head_commit.message, '[mac-web]') && '["chrome"]' || contains(github.event.head_commit.message, '[mac-app]') && '["desktop"]' || '["desktop","chrome"]') }}
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify group-scoped isolation in a clean guest
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash macos/ci/gateway_lab/client_clean.sh fence-${{ matrix.role }}
   signed:
     if: >-
       github.repository == 'fenghualu-bb/netguard' &&
