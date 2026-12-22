@@ -62,7 +62,11 @@ class Controller(threading.Thread):
             self.enabled = True
 
     def poll(self):
-        if not self.owned() or (self.enabled and A in self.probe.cmd("nft list set ip ng_guest revoked")):
+        if not self.fence.unchanged():
+            self.stop_business()
+            self.gate = self.gate.changed(now(), identity="veth")
+            return "policy"
+        if not self.owned() or (self.enabled and self.fence.revoked()):
             self.stop_business()
             self.gate = self.gate.changed(now(), identity="veth")
             return "lost"
@@ -81,7 +85,8 @@ class Controller(threading.Thread):
         # The trusted fixture owns the terminal classifier and has no later NAT.
         # Positive echoes alone never confer this property on an opaque relay.
         proof = Proof(a.path, a.started_ns, a.started_ns + 6_000 * MS,
-                      self.owned(), receipts, a.round_id)
+                      self.owned() and self.fence.unchanged() and not self.fence.revoked(),
+                      receipts, a.round_id)
         self.gate = self.gate.finish(proof if all(echoes) else None, now())
         self.sync()
         return self.gate.reason
@@ -144,13 +149,16 @@ def exercise_recovery(fence, client, sink):
     ctl.start()
     try:
         restored(0)
-        for why in ("unverified", "missing", "lost"):
+        for why in ("unverified", "missing", "lost", "policy"):
             cut = len(ctl.history)
             rule = "OUTPUT -p tcp -d " + SECOND + " --dport " + str(PORT) + " -j REJECT"
+            split = f"POSTROUTING -o wan0 -s {CLIENT} -d {THIRD} -j SNAT --to-source {B}"
             if why == "unverified":
                 ctl.mismatch.set()
             elif why == "missing":
                 gw.cmd("iptables -I " + rule)
+            elif why == "policy":
+                gw.cmd("iptables -t nat -I " + split)
             else:
                 gw.cmd(f"ip addr del {A}/32 dev wan0")
             ctl.observe(why, cut)
@@ -164,6 +172,8 @@ def exercise_recovery(fence, client, sink):
                 ctl.mismatch.clear()
             elif why == "missing":
                 gw.cmd("iptables -D " + rule)
+            elif why == "policy":
+                gw.cmd("iptables -t nat -D " + split)
             else:
                 gw.cmd(f"ip addr add {A}/32 dev wan0")
             restored(cut)

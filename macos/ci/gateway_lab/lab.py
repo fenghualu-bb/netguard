@@ -237,6 +237,7 @@ class Gateway:
         cmd(f"ip rule add pref 102 from {A}/32 lookup 100")
         cmd(f"ip rule add pref 103 from {A}/32 prohibit")
         cmd(f"iptables -t nat -A POSTROUTING -o wan0 -s {CLIENT} -d {SITES} -j SNAT --to-source {A}")
+        self.approved_nat = cmd("iptables -t nat -S POSTROUTING")
         # Validate the source on the wire *after* conntrack and all SNAT rules.
         # Only lab ARP and A may reach the selected uplink. IPv6 is denied too.
         # Explicit SNAT can continue translating a live socket to an address
@@ -249,12 +250,16 @@ class Gateway:
         cmd("nft add chain ip ng_guest permits { type filter hook forward priority -10 ; policy drop ; }")
         cmd("nft add rule ip ng_guest permits iifname lan0 ip saddr @clients accept")
         cmd("nft add rule ip ng_guest permits oifname lan0 ip daddr @clients accept")
-        cmd("nft add set ip ng_guest revoked { type ipv4_addr ; flags dynamic ; size 1 ; }")
+        # A source violation at ONE destination cancels the entire uplink.
+        # The key is the single wire interface rather than the wrong address.
+        cmd("nft add set ip ng_guest revoked { type ifname ; flags dynamic ; size 1 ; }")
+        cmd("nft add chain ip ng_guest inbound { type filter hook forward priority -20 ; policy accept ; }")
+        cmd("nft add rule ip ng_guest inbound iifname @revoked counter drop")
         cmd("nft add chain ip ng_guest wire { type filter hook postrouting priority 110 ; policy accept ; }")
-        cmd("nft add rule ip ng_guest wire oifname wan0 ip saddr @revoked counter drop")
+        cmd("nft add rule ip ng_guest wire oifname @revoked counter drop")
         cmd(f"nft add rule ip ng_guest wire oifname wan0 ip saddr {A} fib saddr . oif type local accept")
         # Latch detected loss until the controller runs while forwarding is closed.
-        cmd(f"nft add rule ip ng_guest wire oifname wan0 ip saddr {A} add @revoked {{ ip saddr }} counter drop")
+        cmd("nft add rule ip ng_guest wire oifname wan0 add @revoked { oifname } counter drop")
         cmd("nft add rule ip ng_guest wire oifname wan0 counter drop")
         cmd("tc qdisc add dev wan0 clsact")
         cmd("tc filter add dev wan0 egress pref 5 protocol arp matchall action pass")
@@ -267,6 +272,12 @@ class Gateway:
             cmd(f"iptables -A LAB_FORWARD -i wan0 -o lan0 -s {SITES} -d {CLIENT} -p {proto} "
                 f"--sport {PORT} -m conntrack --ctstate ESTABLISHED -j ACCEPT")
 
+    def unchanged(self):
+        return self.run("iptables -t nat -S POSTROUTING") == self.approved_nat
+
+    def revoked(self):
+        return '"wan0"' in self.run("nft list set ip ng_guest revoked")
+
     def prepare(self):
         # The route and SNAT are not proof of address ownership. Only start a
         # new probe epoch while application traffic is still closed.
@@ -274,6 +285,7 @@ class Gateway:
         addrs = json.loads(cmd("ip -j -4 address show dev wan0"))
         require(any(i["local"] == A for dev in addrs for i in dev["addr_info"]), "A missing on wan0")
         require("-j LAB_FORWARD" not in cmd("iptables -S FORWARD"), "forwarding during verification")
+        require(self.unchanged(), "translation rules changed during verification")
         cmd("nft flush set ip ng_guest clients")
         cmd("nft flush set ip ng_guest revoked")
         cmd(f"ip route replace table 100 {SITES} via {SINK} dev wan0 onlink src {A}")
@@ -332,10 +344,16 @@ def exercise(client, gw, sink):
         counts = gw.cmd("iptables -t nat -nvxL POSTROUTING").splitlines()
         hits = [int(row.split()[0]) for row in counts if row.split() and row.split()[0].isdigit()]
         require(hits and hits[0] >= 2, "the alternate SNAT was not actually exercised")
-        if dst == SECOND:
-            both(SITE, A)
+        require(fence.revoked(), "single-site change did not latch the whole uplink")
+        both(SITE, "", keep=True)
+        both(THIRD, "")
+        client.call("reset")
         gw.cmd("iptables -t nat -D " + rule)
-    print("PASS per-destination and blanket SNAT to B cannot escape", flush=True)
+        both(SITE, "")
+        fence.close()
+        fence.verify_and_open()
+        both(SITE, A, keep=True)
+    print("PASS split or blanket SNAT to B revokes all destinations including live A sessions", flush=True)
 
     # Inject a more specific path via the second uplink. It has working L2 and
     # L3 and would bypass the wan0 classifier without the FORWARD restriction.
@@ -355,7 +373,7 @@ def exercise(client, gw, sink):
     # Some kernels retain the preferred-source route. In that case only
     # the dedicated source check and its negative latch can prove closure.
     if any(str(r.get("table")) == "100" and r.get("dst") == SITES for r in routes):
-        require(A in gw.cmd("nft list set ip ng_guest revoked"), "loss not latched on surviving route")
+        require(fence.revoked(), "loss not latched on surviving route")
     client.call("reset")
     print("PASS removal of A stops live conntrack flows and new TCP/UDP", flush=True)
 
