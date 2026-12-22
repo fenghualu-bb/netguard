@@ -24,11 +24,37 @@ unchanged() {
 online() {
     # Keep the same independent availability requirement at every stage.
     # Timing only, no addresses, DNS configuration, headers or response body.
+    local rc
     echo "OBS ordinary HTTPS stage=$1"
-    /usr/bin/curl -q -fsS --max-time 12 --retry 1 \
+    if /usr/bin/curl -q -fsS --max-time 12 --retry 1 \
         --write-out 'OBS dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total}\n' \
-        https://www.apple.com/library/test/success.html -o "$tmp/body"
-    grep -q Success "$tmp/body"
+        https://www.apple.com/library/test/success.html -o "$tmp/$1.body"; then
+        grep -q Success "$tmp/$1.body"
+    else
+        rc=$?
+        # Diagnostics only. DNS returning later or another name resolving
+        # cannot turn a failed availability check into an accepted upgrade.
+        echo "OBS ordinary HTTPS failure stage=$1 curl=$rc"
+        /usr/bin/python3 -IB - <<'PY' || echo 'OBS resolver diagnostics unavailable'
+import socket, threading, time
+
+def check(role, host):
+    start = time.monotonic()
+    try:
+        found = bool(socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM))
+    except OSError:
+        found = False
+    print("OBS resolver", role, "answer", found, "ms", int((time.monotonic() - start) * 1000), flush=True)
+
+for role, host in (("same", "www.apple.com"), ("independent", "example.com")):
+    task = threading.Thread(target=check, args=(role, host), daemon=True)
+    task.start()
+    task.join(5)
+    if task.is_alive():
+        print("OBS resolver", role, "timeout", flush=True)
+PY
+        return "$rc"
+    fi
 }
 status() {
     /usr/bin/python3 -IB - "$1" "$2" "$3" <<'PY'

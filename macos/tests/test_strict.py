@@ -316,9 +316,11 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(witness.read_text().strip(), one)
         self.assertEqual(strict.registration(svc.cfg), ("", None))
         self.assertFalse(strict.required())
+        self.assertNotIn("target_enrolled", svc.read_state())
         with self.assertRaises(strict.Refused):
             strict.enroll(svc, two)
         strict.enroll(svc, one)
+        self.assertTrue(svc.read_state()["target_enrolled"])
         self.assertEqual(strict.target(svc.cfg), a)
         self.assertNotEqual(primary.stat().st_ino, witness.stat().st_ino)
         self.assertEqual(witness.stat().st_mode & 0o777, 0o600)

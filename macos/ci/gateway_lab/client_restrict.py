@@ -1,4 +1,4 @@
-"""One already-stopped, reparented helper in the sealed Desktop CI guest.
+"""One verified parent, then its paused helper in the sealed Desktop CI guest.
 
 The fixture exercises the real state writer, approval revocation, process
 classification and signal path. Its addresses, clock and service PF are
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
 import unittest
 
@@ -16,7 +17,7 @@ from desktop import BUNDLE
 from netguard import claude, paths, procs, state, watch_lease
 
 
-def verify_orphan(user, group, worker):
+def _check_guest(user):
     # The original clean guest check precedes the first app launch. Its
     # empty-home test cannot describe an app that has already run.
     require(sys.platform == "darwin" and sys.flags.isolated and not sys.flags.optimize
@@ -27,6 +28,83 @@ def verify_orphan(user, group, worker):
             and os.environ.get("GITHUB_REPOSITORY") == "fenghualu-bb/netguard"
             and os.environ.get("GITHUB_REF") == "refs/heads/codex/single-egress-independent-20261222"
             and not os.path.lexists("/Library/NetGuard"), "expected isolated Desktop fixture")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+
+
+def verify_parent(user, proc, parent):
+    """Replace the parent's scheduled teardown with a real quick veto.
+
+    Only the authenticated main process is exposed to the fixture scanner.
+    Its paused helper is reserved for the separate orphan test below.
+    """
+    _check_guest(user)
+    from flow_fixture import fixed_service
+    pid = parent["pid"]
+    identity = claude.identity(parent)
+    require(pid == proc.pid and pid > 1 and parent["start"] and parent["uid"] == user.pw_uid
+            and parent["gid"] == GID and Path(parent["path"]) == BUNDLE / "Contents/MacOS/Claude"
+            and claude.role(parent["path"], (), [str(BUNDLE)]) == "main", "unexpected main process")
+
+    def exact():
+        row = procs.current(pid)
+        require(proc.poll() is None and row and claude.identity(row) == identity
+                and row["uid"] == user.pw_uid and selected(pid, user.pw_uid)
+                and os.getpgid(pid) == pid, "lost signed guest parent")
+        return row
+
+    case = unittest.TestCase()
+    sent = []
+    try:
+        svc, fake, probe, now, *_ = fixed_service(case, second_entry=True, supervised=True)
+        root = Path(paths.STATE).parent
+        require(root != Path("/Library/NetGuard") and root.stat().st_uid == 0, "unsafe fixture directory")
+        probe.boot = int(now()) - 200_000_000
+        anchor = fake.anchor_text
+
+        def sweep():
+            stop = threading.Event()
+            svc.enforcer_loop(stop, wait=lambda _: stop.set())
+
+        # The client has not entered the synthetic process inventory yet.
+        svc._killer = lambda: 0
+        svc.tick()
+        require(not svc.write_status()["egress_review"]["matched"], "no initial scan")
+        sweep()
+        svc.tick()
+        require(svc.write_status()["egress_review"]["matched"], "no process approval")
+        stamp = svc._watch_stamp
+        require(stamp and watch_lease.active(root, 0, stamp), "no live approval")
+
+        def deliver(row, sig):
+            st, guard = state.read()
+            require(not sent and sig == signal.SIGKILL and claude.identity(row) == identity
+                    and st["killswitch"] and not st["claude_block"] and not guard["lockdown"]
+                    and not watch_lease.active(root, 0, stamp), "unexpected main process signal")
+            result = procs.signal_if_same(exact(), sig)
+            require(result == 0, "parent signal failed")
+            sent.append(True)
+            return result
+
+        svc.engine = claude.Engine(svc.cfg, snapshot=lambda: [exact()], args_of=lambda _: (),
+                                   roots=lambda: [str(BUNDLE)], sender=deliver)
+        svc._killer = None
+        sweep()
+        require(not sent and exact(), "matched process interrupted")
+        probe.egress_ip = svc.cfg["whitelist"][1]
+        require(svc.fast_egress_due() and svc._fast_finding is None and not svc._watch_stamp,
+                "other allowed exit retained permission")
+        sweep()
+        require(sent == [True] and proc.wait(timeout=5) == -signal.SIGKILL and fake.anchor_text == anchor,
+                "parent did not exit under the process-only veto")
+        print("PASS signed Desktop parent killed by independent process scan after another allowed "
+              "fixture exit, watch withdrawn and service PF unchanged, simulated exit and inventory scope",
+              flush=True)
+    finally:
+        case.doCleanups()
+
+
+def verify_orphan(user, group, worker):
+    _check_guest(user)
     pid = worker["pid"]
     identity = claude.identity(worker)
     require(group > 1 and pid > 1 and pid != group and worker["start"] and worker["gid"] == GID
@@ -41,7 +119,6 @@ def verify_orphan(user, group, worker):
         return row
 
     exact()
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
     from flow_fixture import fixed_service
     case = unittest.TestCase()
     sent = []

@@ -84,8 +84,8 @@ def orphan_test(proc, user, peer, start):
             time.sleep(.05)
         else:
             require(False, "helper did not pause")
-        require(procs.signal_if_same(parent, signal.SIGKILL) == 0
-                and proc.wait(timeout=5) == -signal.SIGKILL, "guest parent did not exit")
+        from client_restrict import verify_parent, verify_orphan
+        verify_parent(user, proc, parent)
         live = tree(user)
         require(all(r["path"] != str(BINARY) for r in live)
                 and any(r["pid"] == peer and r["start"] == start and r["path"] == worker["path"]
@@ -97,7 +97,6 @@ def orphan_test(proc, user, peer, start):
                 "orphan did not veto launch")
         print("PASS actual signed network helper after parent death vetoed re-entry without main process",
               flush=True)
-        from client_restrict import verify_orphan
         verify_orphan(user, proc.pid, worker)
     finally:
         procs.signal_if_same(worker, signal.SIGCONT)

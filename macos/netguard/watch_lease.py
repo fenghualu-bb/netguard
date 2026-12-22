@@ -11,6 +11,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
 
 from . import paths
@@ -84,6 +85,75 @@ def _versions():
         return None
 
 
+class ClientHold:
+    """One sampler, one independent process scanner. No I/O under this lock.
+
+    A withdrawal cannot be hidden by an A/B/A sequence between scans. A
+    signal request isn't proof of exit. Require a later scan without a
+    target or a signal failure, then a new matching publication.
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._enabled = False
+        self._invalid = False
+        self._pending = self._live = None
+
+    def configure(self, enabled):
+        with self._lock:
+            if enabled != self._enabled:
+                self._enabled = enabled
+                self._invalid = False
+                self._live = None
+                self._pending = object() if enabled else None
+                return True
+            return False
+
+    def ready(self):
+        with self._lock:
+            return self._pending is None and not self._invalid
+
+    def invalidated(self):
+        with self._lock:
+            return self._invalid
+
+    def retire(self, force):
+        with self._lock:
+            self._invalid = False
+            if self._enabled and (force or self._live is not None):
+                self._pending, self._live = object(), None
+
+    def publish(self, enrollment, stamp, wall, mono, deadline):
+        with self._lock:
+            if not self._enabled:
+                return True
+            if self._invalid or self._pending is not None or not enrollment or not stamp:
+                return False
+            self._live = (enrollment, stamp, wall, mono, deadline)
+            return True
+
+    def inspect(self, enrollment, stamp, now, mono):
+        with self._lock:
+            if not self._enabled:
+                return None
+            if self._live is not None:
+                expected, writer, wall, start, end = self._live
+                if (enrollment == expected and writer == stamp and wall <= now < end
+                        and mono >= start and abs(now - wall - (mono - start)) < .25):
+                    return None
+                # Only the sampler may close or replace the POSIX writer.
+                # It must retire the old writer even if time has recovered.
+                self._invalid = True
+                self._live = None
+            if self._pending is None:
+                self._pending = object()
+            return self._pending
+
+    def cleared(self, ticket):
+        with self._lock:
+            if self._pending is ticket:
+                self._pending = None
+
+
 class Approval:
     """Veto only. Forget old sessions even if no reader ran during the fault.
 
@@ -95,12 +165,24 @@ class Approval:
         self._mono = monotonic
         self.stamp = replace()
         self._previous = None
+        self.clients = None
+
+    def monitor_clients(self):
+        self.clients = ClientHold()
+
+    def client_scan(self, enrollment, now):
+        return self.clients.inspect(enrollment, self.stamp, now, self._mono())
+
+    def visible_stamp(self):
+        return self.stamp if not self.clients or self.clients.ready() else None
 
     def retire(self, *, force=False):
         if self._previous is None and not force:
             return False
         self._previous = None
         self.stamp = None
+        if self.clients:
+            self.clients.retire(force)
         # A negative observation only closes the descriptor. File creation
         # waits for a new full sample and cannot delay ordinary isolation.
         self._replace(False)
@@ -110,7 +192,8 @@ class Approval:
         if self._previous is None:
             return False
         elapsed = self._mono() - self._start
-        if (not self._wall <= now < self._deadline or not elapsed >= 0
+        if ((self.clients and self.clients.invalidated())
+                or not self._wall <= now < self._deadline or not elapsed >= 0
                 or not abs(now - self._wall - elapsed) < .25):
             self.retire()
             return False
@@ -150,6 +233,9 @@ class Approval:
                            "policy_key", "egress", "claude_egress")}
         self._files = versions
         self._start, self._wall, self._deadline = self._mono(), now, review["valid_until"]
+        if self.clients and not self.clients.publish(obs.get("enrollment_stamp"), self.stamp, now,
+                                                    self._start, self._deadline):
+            self.retire(force=True)
 
 
 def _writer(fd):

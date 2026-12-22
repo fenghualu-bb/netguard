@@ -260,6 +260,14 @@ class Service:
                     summary[:180], key="cleanup", every=5)
         return result
 
+    def _enrolled_clients(self, state, guard):
+        # Only the standard enrolled, dual-exit installation. Never infer
+        # permission to end processes from a file error or an unarmed install.
+        return bool(state.get("target_enrolled") is True and state["killswitch"]
+                    and guard["enabled"] and not state["direct"] and "strict" not in state
+                    and not state["pending"] and self.checks_ordinary_exit()
+                    and self.cfg["proxy_down"] == "block")
+
     def enforcer_loop(self, stop, wait=None):
         """Dedicated thread: the only place that scans for Claude processes.
 
@@ -270,12 +278,19 @@ class Service:
         wait = wait or stop.wait
         blocked = False
         reported_stall = False
+        reported_hold = False
         while not stop.is_set():
             try:
+                ticket = None
+                approval = self._approval
                 try:
                     state, guard = snapshots.read()
                     stalled = policy.stalled(state, guard, self.clock())
-                    blocked = state["claude_block"] or stalled
+                    if approval and approval.clients and self._enrolled_clients(state, guard):
+                        enrollment = (strict.current_stamp() if not self._config_error
+                                      and self._cfg_stamp == self._config_stamp() else None)
+                        ticket = approval.client_scan(enrollment, self.clock())
+                    blocked = state["claude_block"] or stalled or ticket is not None
                     if stalled and not reported_stall:
                         message = "后台检查和出口验证均已过期，暂时限制 Claude 进程，等待重新核验"
                         events.add("guard_stalled", message, [events.finding("unverified", message)])
@@ -287,8 +302,16 @@ class Service:
                         wait(CLEANUP_EVERY)
                         continue
                 if blocked:
-                    self._enforce_block()
+                    process_only = ticket is not None and not state["claude_block"] and not stalled
+                    killed = self.kill_claude() if process_only else self._enforce_block()
+                    if ticket is not None:
+                        if not killed and not self._process_error:
+                            approval.clients.cleared(ticket)
+                        if killed and not reported_hold and process_only:
+                            events.add("target_hold", "指定出口证据中断，限制 Claude 进程，等待重新核验")
+                            reported_hold = True
                 else:
+                    reported_hold = False
                     self.cleanup_claude()
             except Exception as exc:
                 util.log("Claude 进程检查出错：%s" % exc, "enforcer")
@@ -536,7 +559,7 @@ class Service:
 
     @property
     def _watch_stamp(self):
-        return self._approval.stamp if self._approval else None
+        return self._approval.visible_stamp() if self._approval else None
 
     def _retire_approval(self):
         if self._approval:
@@ -698,6 +721,9 @@ class Service:
             self.reload_config()
             state, guard, issued = snapshots.read_with_grant()
             if self._approval:
+                clients = self._approval.clients
+                if clients and clients.configure(self._enrolled_clients(state, guard)):
+                    self._approval.retire(force=True)
                 # An administrator could have committed while we waited.
                 self._approval.begin(self.clock(), not issued or bool(self._config_error))
             if strict.mode(state) not in ("off", "paused"):
@@ -1544,6 +1570,7 @@ class Service:
             return self._watch_loop(False, route_events)
         with watch_lease.owner(os.path.dirname(paths.STATE)) as replace:
             self._approval = watch_lease.Approval(replace)
+            self._approval.monitor_clients()
             try:
                 return self._watch_loop(True, route_events)
             finally:
@@ -1783,6 +1810,9 @@ class Service:
             self._require_admin_mode(state)
             if state["claude_block"] != isolated or state["pending"] or not unchanged():
                 raise UserError("预检期间代理、设置或隔离状态变化，未操作防火墙")
+            # An offline recovery can reset the snapshot while preserving
+            # the private pair. Restore the binding on explicit re-enable.
+            strict.remember_registration(self.cfg, state)
             prev = {k: state.get(k) for k in ("killswitch", "core_gid", "dns_block", "direct",
                                              "direct_block", "direct_check")}
             state["pending"] = {"deadline": self.clock() + PENDING_SECONDS, "prev": prev}

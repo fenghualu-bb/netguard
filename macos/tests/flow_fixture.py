@@ -74,7 +74,7 @@ def fixture_writer(case, service):
     return writer
 
 
-def fixed_service(case, *, second_entry=False):
+def fixed_service(case, *, second_entry=False, supervised=False):
     """A synthetic registration with real file digests, grant and review."""
     address = "203.0.113.10"
     entries = [address, "203.0.113.11"] if second_entry else [address]
@@ -108,6 +108,9 @@ def fixed_service(case, *, second_entry=False):
     svc._publish = synthetic_address(svc._publish)
     svc._release_checked = synthetic_address(svc._release_checked)
     fixture_writer(case, svc)
+    if supervised:
+        synthetic_address(strict.enroll)(svc, digest)
+        svc._approval.monitor_clients()
     return fixtures
 
 

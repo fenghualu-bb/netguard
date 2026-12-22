@@ -142,6 +142,10 @@ def enroll(svc, digest):
         util.write_text(path("target"), digest + "\n", mode=0o600)
         if target(svc.cfg) != target(svc.cfg, digest):
             raise Refused("未能核实指定出口登记。")
+        # Only an administrator-verified pair may extend process enforcement.
+        # A torn or unreadable first registration can veto release, nothing more.
+        state["target_enrolled"] = True
+        snapshots.commit(state, guard)
 
 
 def alive(now):
@@ -193,6 +197,20 @@ def registration(cfg):
     return before, address
 
 
+def remember_registration(cfg, state):
+    """Administrative init/enable only, under StateLock. Never infer a target."""
+    stamp, address = registration(cfg)
+    if stamp is None:
+        return False
+    changes = {"release_requires_target": True}
+    if stamp and address:
+        changes["target_enrolled"] = True
+    if all(state.get(key) is True for key in changes):
+        return False
+    state.update(changes)
+    return True
+
+
 def status(svc, st, guard, now, *, registered=None):
     rec = st.get("strict") or {}
     if not isinstance(rec, dict):
@@ -203,7 +221,7 @@ def status(svc, st, guard, now, *, registered=None):
     available = False
     reason = rec.get("reason") or ""
     if name == "off":
-        reason = ("末端未验证，保持原策略" if address else
+        reason = ("已登记，末端未验证" if address else
                   "登记文件异常，请核对" if enrolled else "尚未登记指定出口")
     remaining = 0
     if name in ("active", "paused") and (not current(rec, now) or not alive(now)):

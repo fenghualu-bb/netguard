@@ -92,8 +92,22 @@ class ReleaseTarget(unittest.TestCase):
         util.write_text(str(self.target), digest(A) + "\n", mode=0o600)
         with util.StateLock(), patch("builtins.print"):
             self.assertEqual(cli._init_config(), 0)
+        self.assertIs(state.read()[0]["target_enrolled"], True)
         self.target.unlink()
         self.bound.unlink()
+        self.lock(enrolled=False)
+        with self.assertRaises(UserError):
+            self.svc.release(out=quiet)
+        self.retained()
+
+    def test_damaged_first_registration_only_refuses_release(self):
+        from netguard import cli
+        util.write_text(str(self.bound), "malformed\n", mode=0o600)
+        with util.StateLock(), patch("builtins.print"):
+            self.assertEqual(cli._init_config(), 0)
+        current, _ = state.read()
+        self.assertTrue(current["release_requires_target"])
+        self.assertNotIn("target_enrolled", current)
         self.lock(enrolled=False)
         with self.assertRaises(UserError):
             self.svc.release(out=quiet)
@@ -138,6 +152,15 @@ class ReleaseTarget(unittest.TestCase):
         with self.assertRaises(UserError):
             self.svc.release(out=quiet)
         self.retained()
+
+    def test_explicit_enable_recognizes_an_existing_valid_private_pair(self):
+        for marker in (self.target, self.bound):
+            util.write_text(str(marker), digest(A) + "\n", mode=0o600)
+        self.assertNotIn("target_enrolled", state.read()[0])
+        self.svc.enable(out=quiet)
+        st, _ = state.read()
+        self.assertIs(st["target_enrolled"], True)
+        self.assertIs(st["release_requires_target"], True)
 
     def test_one_marker_or_disagreement_denies_unisolate(self):
         self.lock(automatic=False)

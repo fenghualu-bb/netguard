@@ -143,8 +143,7 @@ def _init_config():
             cfg = config.load()  # validates the kept configuration
             print("保留现有配置 %s" % paths.CONFIG)
         strict.migrate_enrollment(cfg)
-        if strict.current_stamp() is not None and state.get("release_requires_target") is not True:
-            state["release_requires_target"] = True
+        if strict.remember_registration(cfg, state):
             snapshots.commit(state, guard)
         return 0
     cfg = config.validate({})
@@ -289,7 +288,7 @@ def _dispatch(args):
     if command == "strict":
         if args.op == "enroll":
             strict.enroll(svc, sys.stdin.readline(66).strip())
-            print("固定目标校验值已登记，原策略保持不变。")
+            print("指定出口已登记。标准双出口防护下，核验中断会结束 Claude 进程。原白名单保持不变。")
         else:
             try:
                 strict.change(svc, args.op)

@@ -132,6 +132,13 @@ def protected_directory(path):
         raise ControlError('本地控制接口的父目录不安全')
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(pairs) != len(fields):
+        raise ValueError('duplicate field')
+    return fields
+
+
 def read_message(connection, limit):
     data = b''
     while b'\n' not in data:
@@ -145,7 +152,7 @@ def read_message(connection, limit):
     if extra:
         raise ControlError('每次连接只允许一个请求')
     try:
-        return json.loads(message.decode('utf-8'))
+        return json.loads(message.decode('utf-8'), object_pairs_hook=_unique_fields)
     except (ValueError, UnicodeError):
         raise ControlError('本地请求格式无效')
 
@@ -274,9 +281,24 @@ def request_release(path=SOCKET, credentials=peer_uid, directory_check=protected
         connection.connect(str(path))
         if credentials(connection) != 0:
             raise ControlError('本地服务不是 root，拒绝发送请求')
-        connection.sendall(b'{"version":1,"action":"release"}\n')
-        response = read_message(connection, MAX_RESPONSE)
-    if not isinstance(response, dict) or type(response.get('ok')) is not bool:
+        sent = False
+        try:
+            connection.sendall(b'{"version":1,"action":"release"}\n')
+            sent = True
+        except BrokenPipeError:
+            # Caller verification precedes the first server read. A local
+            # refusal may already be queued when the client starts writing.
+            # Only consume a denial on this verified connection. Never resend.
+            connection.settimeout(3)
+        try:
+            response = read_message(connection, MAX_RESPONSE)
+        except OSError as exc:
+            raise ControlError('本地服务连接已中断，未确认解除结果') from exc
+    if (not isinstance(response, dict) or set(response) != {'ok', 'code', 'output'}
+            or type(response['ok']) is not bool or type(response['code']) is not int
+            or not isinstance(response['output'], str)
+            or response['ok'] != (response['code'] == 0)
+            or (not sent and response['ok'])):
         raise ControlError('本地服务返回无效结果')
     return response
 
@@ -294,7 +316,7 @@ def main():
             return 0 if response['ok'] else 1
         raise ControlError('仅支持 serve 或 release；不接受任意命令')
     except Exception as exc:
-        print('操作未完成（保护未被此接口关闭）：' + str(exc), file=sys.stderr)
+        print('未能确认操作结果，请查看当前防护状态。本次不会自动重试。' + str(exc), file=sys.stderr)
         return 2
 
 
