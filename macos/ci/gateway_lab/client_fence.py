@@ -63,7 +63,7 @@ def guest():
     return user
 
 
-def rules(port, forbidden):
+def rules(port, forbidden, *, closed=False):
     require(type(forbidden) is int and 1024 <= forbidden <= 65535 and port != forbidden, "invalid trap")
     require(type(port) is int and 1024 <= port <= 65535, "invalid port")
     rows = [f'pass out quick on lo0 inet proto tcp from {LOOP} to {LOOP} port = {port} '
@@ -73,6 +73,9 @@ def rules(port, forbidden):
     for af, v in (("inet", "4"), ("inet6", "6")):
         for proto in ("tcp", "udp"):
             rows.append(f'block return out quick {af} proto {proto} all group {GID} label "ng_vm_{proto}{v}"')
+    if closed:
+        rows[0] = (f'block return out quick on lo0 inet proto tcp from {LOOP} to {LOOP} port = {port} '
+                   f'group {GID} label "ng_vm_sealed"')
     return "\n".join(rows) + "\n"
 
 
@@ -102,8 +105,29 @@ def isolated(port, forbidden):
             require(pf.enabled() and pfrules.token_in_references(token, pf.references()) and
                     pf.main_rules() == base and pfrules.fingerprint(pf.anchor_rules()) == initial,
                     "changed PF policy or token")
+        used, active = {port}, port
+
+        def replace(next_gate):
+            nonlocal initial, active
+            verify()
+            if next_gate is None:
+                require(active is not None, "already sealed")
+                replacement = rules(active, forbidden, closed=True)
+                active = None
+            else:
+                require(active is None and next_gate.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+                        and next_gate.getsockname()[0] == LOOP, "new live local endpoint required")
+                candidate = next_gate.getsockname()[1]
+                require(candidate not in used, "stale endpoint")
+                replacement = rules(candidate, forbidden)
+                used.add(candidate)
+                active = candidate
+            pf.load(replacement)
+            initial = pfrules.fingerprint(pf.anchor_rules())
+            verify()
+
         verify()
-        yield pf, verify
+        yield pf, verify, replace
         verify()
     finally:
         require(not any(row["gid"] == GID for row in procs.snapshot()),
@@ -267,14 +291,18 @@ def experiment(user):
         directory = Path(name).resolve()
         directory.chmod(0o711)
         with util.StateLock(directory / "lock"), listener() as gate, listener() as other, \
-                isolated(gate.getsockname()[1], other.getsockname()[1]) as (pf, verify):
+                isolated(gate.getsockname()[1], other.getsockname()[1]) as (pf, verify, replace):
             controls(user, pf, gate, other)
             verify()
             from client_link import verify_link
             verify_link(user, pf, identity, command, GID)
             verify()
-            if ROLE != "fence-probe":
-                applications(user, pf, verify, gate, other, directory)
+            from client_rollover import rotate
+            with listener() as fresh:
+                rotate(user, pf, gate, fresh, replace)
+                verify()
+                if ROLE != "fence-probe":
+                    applications(user, pf, verify, fresh, other, directory)
 
 
 def main():
