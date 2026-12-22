@@ -98,6 +98,8 @@ def errors(stream, flags):
         "crashpad": rb"crashpad|crash reporter",
         "fatal": rb"fatal|uncaught exception|check failed|abort trap",
         "gpu": rb"gpu process|gpu-process|gpu_process_host",
+        "flags": rb"command.line|argument|flag|unsupported|switch",
+        "quit": rb"quitting|quit|exiting|shutdown",
         "profile": rb"user.data.dir|app support|application support|failed to create directory",
     }
     with stream:
@@ -164,7 +166,7 @@ for af, host, kind, port in [(socket.AF_INET, '127.0.0.1', socket.SOCK_STREAM, o
 
 
 @contextlib.contextmanager
-def signed_child(tmp, phase, permit, direct_port, proxy):
+def signed_child(tmp, phase, permit, proxy_port):
     from desktop import desktop
     from netguard.launcher import verify_signature
 
@@ -173,17 +175,16 @@ def signed_child(tmp, phase, permit, direct_port, proxy):
     verify_signature(APP, False)
     folder = tmp / phase
     env = environment(folder)
-    # Map Chromium's direct attempts to a local observation port. The OS
-    # sandbox remains mandatory even if the resolver rule is ignored.
-    args = [str(EXECUTABLE), "--user-data-dir=" + str(folder / "profile"),
-            "--use-mock-keychain", "--disable-component-update", "--no-first-run",
-            "--host-resolver-rules=MAP * 127.0.0.1:%d, EXCLUDE 127.0.0.1, EXCLUDE localhost" % direct_port,
-            "--proxy-server=http://127.0.0.1:%d" % permit if proxy else "--no-proxy-server"]
+    # Same entry point as the ordinary guest smoke test. Only the requested
+    # proxy may change. Every phase gets a new, empty user home.
+    args = [str(EXECUTABLE)]
+    if proxy_port is not None:
+        args.append("--proxy-server=http://127.0.0.1:%d" % proxy_port)
     print("VM signed Desktop", phase, flush=True)
     proc = subprocess.Popen(desktop_sandbox(permit) + args, env=env, cwd=folder, start_new_session=True,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     flags = set()
-    reader = threading.Thread(target=errors, args=(proc.stderr, flags), daemon=True)
+    reader = threading.Thread(target=errors, args=(proc.stdout, flags), daemon=True)
     reader.start()
     try:
         end = time.monotonic() + 8
@@ -204,10 +205,10 @@ def signed_child(tmp, phase, permit, direct_port, proxy):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=4)
         reader.join(timeout=2)
-        print("OBS Desktop diagnostics: early_exit=%s crash_signal=%s" %
-              (early is not None, early is not None and early < 0),
+        print("OBS Desktop diagnostics: early_exit=%s status=%s" % (early is not None, early),
               " ".join("%s=%s" % (key, key in flags) for key in
-                       ("permission", "sandbox", "ipc", "long_path", "crashpad", "fatal", "gpu", "profile")),
+                       ("permission", "sandbox", "ipc", "long_path", "crashpad", "fatal", "gpu", "profile",
+                        "flags", "quit")),
               flush=True)
         end = time.monotonic() + 5
         while desktop():
@@ -313,7 +314,7 @@ def experiment(tmp):
     with listener() as gate, listener() as canary, socket.socket() as reserved:
         sandbox_controls(tmp, gate, canary)
         port, other = gate.getsockname()[1], canary.getsockname()[1]
-        with signed_child(tmp, "proxy", port, other, True) as proc:
+        with signed_child(tmp, "proxy", port, port) as proc:
             positive(proc, gate, canary, True)
             observe(proc, port, canary, 4, reject=gate)
             gate.close()
@@ -326,7 +327,7 @@ def experiment(tmp):
                 require(control.connect_ex((LOOP, port)) == errno.ECONNREFUSED, "gate still listening")
             observe(proc, port, canary, 5)
         require(not select.select([canary], [], [], .2)[0], "late bypass after gate exit")
-        with signed_child(tmp, "no-proxy", port, other, False) as proc:
+        with signed_child(tmp, "wrong-port", port, other) as proc:
             seen = observe(proc, port, canary, 10)
         # Include late attempts until the entire app tree has exited. Never
         # reuse an old queued connection as the positive control below.
@@ -337,12 +338,11 @@ def experiment(tmp):
                                  timeout=20, capture_output=True)
         denied = sum(b"deny" in row and any(b"(%d)" % pid in row for pid in seen)
                      for row in records.stdout.splitlines())
-        print("OBS no-proxy matching kernel denial count", denied, flush=True)
-        # Positive control: the *same* direct canary must receive actual TLS
-        # when a separate fresh child's single allowed port is the canary.
-        with listener() as unused, signed_child(tmp, "canary", other, other, False) as proc:
-            positive(proc, canary, unused, False)
-        require(records.returncode == 0 and denied > 0, "no explicit no-proxy denial evidence")
+        print("OBS wrong-port matching kernel denial count", denied, flush=True)
+        # Reuse the identical destination on a new positive-control launch.
+        with listener() as unused, signed_child(tmp, "canary", other, other) as proc:
+            positive(proc, canary, unused, True)
+        require(records.returncode == 0 and denied > 0, "no explicit wrong-port denial evidence")
     print("PASS logged-out signed Desktop loopback controls only; no external destination tested", flush=True)
 
 
