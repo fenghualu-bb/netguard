@@ -5,6 +5,8 @@ on:
     paths:
       - "macos/**"
       - "!macos/ci/gateway_lab/**"
+      - "macos/ci/gateway_lab/channel.py"
+      - "macos/ci/gateway_lab/mac_cli.py"
       - ".github/workflows/**"
       - ".github/guest-exit/**"
   pull_request:

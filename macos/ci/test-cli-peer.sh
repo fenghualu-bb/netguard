@@ -35,3 +35,7 @@ PY
 xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_FILTER_TESTS -target "$(uname -m)-apple-macos13.0" \
     -o "$tmp/decision" ci/ProbeDecision.swift extension/FlowPolicy.swift extension/Identity.swift -framework Security
 /usr/bin/python3 -IB ci/cli_peer.py "$tmp"
+if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REPOSITORY:-}" = fenghualu-bb/netguard ] &&
+   [ "${GITHUB_REF:-}" = refs/heads/codex/single-egress-independent-20261222 ]; then
+    /usr/bin/python3 -IB ci/gateway_lab/mac_cli.py "$tmp"
+fi

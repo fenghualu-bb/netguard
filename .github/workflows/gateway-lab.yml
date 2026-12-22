@@ -5,6 +5,7 @@ on:
     paths:
       - "macos/ci/gateway_lab/**"
       - "macos/netguard/admission.py"
+      - "macos/netguard/auto_gate.py"
       - "macos/netguard/policy.py"
       - ".github/workflows/gateway-lab.yml"
 permissions:
