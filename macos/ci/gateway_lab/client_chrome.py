@@ -152,13 +152,25 @@ def check_owner(proc, runner, connection, verified):
         if ancestor == proc.pid:
             break
         ancestor = rows.get(ancestor, {}).get("ppid")
-    require(ancestor == proc.pid and proc.poll() is None and rows[ancestor]["path"] == str(BINARY)
-            and rows[ancestor]["uid"] == runner.pw_uid and rows[ancestor]["gid"] == row["gid"],
-            "owner outside confined Chrome tree")
+    require(ancestor == proc.pid and proc.poll() is None and proc.pid in rows,
+            "Chrome peer outside launched child tree")
+    main = rows[proc.pid]
+    require(main["start"] and main["uid"] == runner.pw_uid and main["gid"] == row["gid"],
+            "Chrome main process identity changed")
+    # Chromium's macOS CodeSignCloneManager creates a second hard link to
+    # its own executable. Kernel path strings may differ on APFS. Require
+    # the same device AND file number, never a basename or signature alone.
+    live = Path(main["path"]).resolve(strict=True)
+    same = live.samefile(BINARY)
+    print("OBS main Chrome canonical path/same file", live == BINARY, same, flush=True)
+    require(same, "different Chrome executable")
     if path not in verified:
         signed(next(p for p in path.parents if p.suffix == ".app"))
         verified.add(path)
     current = procs.current(child)
+    running = procs.current(proc.pid)
+    require(running and running["start"] == main["start"] and Path(running["path"]).samefile(BINARY)
+            and selected(proc.pid, runner.pw_uid), "Chrome main identity changed during checks")
     require(current and current["start"] == row["start"] and current["path"] == row["path"],
             "Chrome peer identity changed")
 
