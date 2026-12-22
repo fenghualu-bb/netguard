@@ -68,7 +68,7 @@ class Service:
         self._path_changed = False
         self._resample = False
         self._watch_error = None
-        self._watch_stamp = None
+        self._approval = None
         self._config_error = None
         self._process_error = None
         self._isolation_failures = 0
@@ -534,9 +534,18 @@ class Service:
     def checks_ordinary_exit(self):
         return policy.check_ordinary(self.cfg)
 
+    @property
+    def _watch_stamp(self):
+        return self._approval.stamp if self._approval else None
+
+    def _retire_approval(self):
+        if self._approval:
+            self._approval.retire()
+
     def inspector(self):
         return Inspector(self.cfg, self.probes, self.pf, self.clock, enrollment=strict.current_stamp,
-                         watch_stamp=self._watch_stamp)
+                         watch_stamp=self._watch_stamp,
+                         compare=self._approval.compare if self._approval else None)
 
     def observe(self, state, integ=None, require=False):
         return self.inspector().observe(state, integ, require)
@@ -644,6 +653,15 @@ class Service:
                         key="exempt-" + ",".join(sorted(new)), every=3600)
 
     def tick(self):
+        if self._approval:
+            self._approval.begin(self.clock(), self._path_changed or bool(self._fast_finding))
+        try:
+            return self._tick()
+        except Exception:
+            self._retire_approval()
+            raise
+
+    def _tick(self):
         if (strict.required() or "strict" in self.read_state()) and strict.sample(self):
             self._fast_finding = self._timeout_recovery = None
             self._path_changed = False
@@ -652,6 +670,9 @@ class Service:
         with util.StateLock():
             self.reload_config()
             state, guard, issued = snapshots.read_with_grant()
+            if self._approval:
+                # An administrator could have committed while we waited.
+                self._approval.begin(self.clock(), not issued or bool(self._config_error))
             if strict.mode(state) not in ("off", "paused"):
                 return guard  # a concurrent admin armed the gate
             was_waiting = bool(guard["observations"].get("continuity_pending"))
@@ -1038,6 +1059,7 @@ class Service:
         guard.update(reasons=[f["text"] for f in findings], reason_codes=sorted({f["key"] for f in findings}))
 
     def _lock(self, state, guard, findings, *, check_base=False):
+        self._retire_approval()
         self._timeout_recovery = None
         if self.direct_on(state) and any(f["key"] == "proxy_down" for f in findings):
             # The fast veto can arrive before the resolver has seen the outage.
@@ -1219,9 +1241,16 @@ class Service:
         return killed
 
     def write_status(self):
-        with util.StateLock():
-            self.reload_config()
-            return self._publish()
+        try:
+            with util.StateLock():
+                self.reload_config()
+                status = self._publish()
+                if self._approval:
+                    self._approval.published(status, self.clock())
+                return status
+        except Exception:
+            self._retire_approval()
+            raise
 
     def _publish(self):
         try:
@@ -1274,6 +1303,8 @@ class Service:
             if status["phase"] == "protected":
                 status["phase"] = "unverified"
         # Read-only assessment. Never use an observation to issue a grant.
+        if self._approval:
+            self._approval.current(self.clock())
         status["egress_review"] = egress_review.assess_snapshot(
             state, guard, self.cfg, target=registered[1], now=self.clock(), status=status,
             watch_stamp=self._watch_stamp)
@@ -1368,18 +1399,31 @@ class Service:
         if self.clock() - self._last_fast < EGRESS_FAST:
             return False
         self._last_fast = self.clock()
+        try:
+            stamp = self._watch_stamp
+            if self._approval:
+                self._approval.inspect(self.clock(), self._path_changed)
+            return self._fast_egress() or stamp != self._watch_stamp
+        except Exception:
+            self._retire_approval()
+            raise
+
+    def _fast_egress(self):
         self.reload_config()
         version = recheck.revision()
         state, guard, issued = snapshots.read_with_grant()
         wl = self.cfg["whitelist"]
         if not guard["enabled"] or guard["lockdown"] or not wl or state["claude_block"]:
+            self._retire_approval()
             return False
         tun = self.probes.tun_interface()
         if not tun or self.probes.route_interface() != tun:
+            self._retire_approval()
             if self.direct_on(state):
                 self._fast_finding = events.finding("proxy_down", "快速核验未确认代理隧道路由")
             return True
         if guard["observations"].get("tun") not in (None, tun):
+            self._retire_approval()
             return True
         if not self._config_error and continuity.eligible(state, guard, self.cfg):
             # Keep local tripwires between full observations. Remote HTTPS
@@ -1388,7 +1432,13 @@ class Service:
             return (not obs or bool(self.inspector().confirm_path(dict(obs)))
                     or not self.integrity(state)["complete"] or not self.token_live())
         if self.checks_ordinary_exit():
+            if self._approval and self._approval.current(self.clock()):
+                self._approval.compare(policy_key=policy.config_key(self.cfg),
+                                       tun_binding=self.probes.tun_binding(tun))
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
+            if self._approval:
+                # Keep the original escalation below for an unlisted address.
+                self._approval.compare(egress=ip)
         elif state["killswitch"]:
             stats = {}
             start = time.monotonic()
@@ -1426,12 +1476,12 @@ class Service:
     def watch(self, forever=True, route_events=None):
         if not forever:
             return self._watch_loop(False, route_events)
-        with watch_lease.hold(os.path.dirname(paths.STATE)) as stamp:
-            self._watch_stamp = stamp
+        with watch_lease.owner(os.path.dirname(paths.STATE)) as replace:
+            self._approval = watch_lease.Approval(replace)
             try:
                 return self._watch_loop(True, route_events)
             finally:
-                self._watch_stamp = None
+                self._approval = None
 
     def _watch_loop(self, forever, route_events):
         self._route_events = route_events

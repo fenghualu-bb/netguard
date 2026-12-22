@@ -280,4 +280,6 @@ class EnrolledLaunch(unittest.TestCase):
         self.s.tick()
         self.denied()
         self.publish()
-        self.gate.verify()
+        with self.assertRaises(Refused):
+            self.gate.verify()  # A rewritten status interrupted this session.
+        self.make(True).verify()

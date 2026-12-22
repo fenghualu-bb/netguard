@@ -91,6 +91,23 @@ def exercise(proc, gate, tmp, case):
             svc.tick()
             require(svc.write_status()["phase"] == "protected", "stale fixture")
             check(identity, port, source, tmp, root, clock(), "allow")
+            files = [root / "status.json", root / "state.json"]
+            old = [p.read_bytes() for p in files]
+            writer = svc.fixture_writer
+            probes.egress_ip = "203.0.113.11"
+            require(svc.fast_egress_due() and not svc._fast_finding and old == [f.read_bytes() for f in files],
+                    "missing independent quick veto")
+            check(identity, port, source, tmp, root, clock(), "deny")
+            probes.egress_ip = "203.0.113.10"
+            svc.tick()
+            require(svc.write_status()["egress_review"]["code"] == "observed", "missing quick recovery")
+            check(identity, port, source, tmp, root, clock(), "allow")
+            for f, data in zip(files, old):
+                f.write_bytes(data)
+            check(identity, port, source, tmp, root, clock(), "deny")
+            require(writer.poll() is None, "unexpected fixture exit")
+            print("PASS signed Desktop receiver, stale healthy files and their replay denied with same writer",
+                  flush=True)
             probes.claude_ip = probes.egress_ip = "203.0.113.11"
             svc.tick()
             wrong = svc.write_status()

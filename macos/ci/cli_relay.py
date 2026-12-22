@@ -450,9 +450,10 @@ def stream_recheck(case):
             buf.extend(part)
         case.assertTrue(buf == data)
 
-    for reason in ("outbound-lock", "inbound-grant", "outbound-files", "outbound-daemon", "inbound-daemon"):
+    for reason in ("outbound-lock", "inbound-grant", "outbound-files", "outbound-daemon", "inbound-daemon",
+                   "outbound-recovered", "inbound-recovered"):
         with contextlib.ExitStack() as scope:
-            service, _, probes, clock, *_ = fixed_service(case)
+            service, _, probes, clock, *_ = fixed_service(case, second_entry=True)
             root = Path(paths.STATE).parent
             case.assertNotEqual(root.resolve(), Path("/Library/NetGuard"))
             server = scope.enter_context(socket.socket())
@@ -499,11 +500,32 @@ def stream_recheck(case):
                 service.fixture_writer.kill()
                 service.fixture_writer.wait(timeout=3)
                 case.assertTrue(state.read_with_grant()[2])
+            elif reason.endswith("-recovered"):
+                # No supervisor or renewal. Restore the same address before
+                # the active relay even gets to read the first new byte.
+                writer = service.fixture_writer
+                probes.egress_ip = "203.0.113.11"
+                if reason == "outbound-recovered":
+                    case.assertTrue(service.fast_egress_due())
+                    case.assertIsNone(service._fast_finding)
+                    case.assertTrue(Path(paths.STATUS).read_bytes() == green)
+                else:
+                    probes.claude_ip = probes.egress_ip
+                    service.tick()
+                    case.assertEqual(service.write_status()["egress_review"]["code"], "mismatch")
+                probes.egress_ip = probes.claude_ip = "203.0.113.10"
+                service.tick()
+                case.assertEqual(service.write_status()["egress_review"]["code"], "observed")
+                fresh = Gate(True, root=root, owner=os.getuid(), clock=clock, factory=lambda _: probes)
+                case.assertEqual(fresh.binding[:-1], gate.binding[:-1])
+                case.assertNotEqual(fresh.binding[-1], gate.binding[-1])
+                case.assertIsNone(writer.poll())
             else:
                 for name in ("strict.target", "strict.bound"):
                     (root / name).unlink()
                 case.assertTrue(state.read_with_grant()[2])
-            case.assertTrue(Path(paths.STATUS).read_bytes() == green)
+            if not reason.endswith("-recovered"):
+                case.assertTrue(Path(paths.STATUS).read_bytes() == green)
             case.assertTrue(relay.live() and worker.is_alive())
             src, dst = (upstream, caller) if reason.startswith("inbound-") else (caller, upstream)
             started = time.monotonic()
@@ -516,7 +538,8 @@ def stream_recheck(case):
             case.assertFalse(worker.is_alive())
             case.assertTrue(relay.stop.is_set() and time.monotonic() - started < 2)
             case.assertLess(time.monotonic(), relay.live_until)  # Expiry cannot explain the drop.
-            print("PASS rechecked before write", reason, "prior traffic both ways, stale display, no late bytes")
+            print("PASS rechecked before write", reason, "prior traffic both ways, no late bytes",
+                  "fresh replacement" if reason.endswith("-recovered") else "stale display")
 
 
 def registration_loss(case):

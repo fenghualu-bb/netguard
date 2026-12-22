@@ -7,10 +7,11 @@ from . import config, events, pfrules, policy, quick
 
 
 class Inspector:
-    def __init__(self, cfg, probes, pf, clock, *, enrollment=None, watch_stamp=None):
+    def __init__(self, cfg, probes, pf, clock, *, enrollment=None, watch_stamp=None, compare=None):
         self.cfg, self.probes, self.pf, self.clock = cfg, probes, pf, clock
         self.enrollment = enrollment
         self.watch_stamp = watch_stamp
+        self.compare = compare
 
     def identity(self, cores=None, profile=None):
         """Detect a replaced process or changed proxy profile even on the same utun."""
@@ -82,6 +83,9 @@ class Inspector:
         obs.update(tun=tun, route=route, proxy_up=proxy_up, policy_key=policy.config_key(cfg))
         if proxy_up:
             obs.update(identity=self.identity(), tun_binding=self.probes.tun_binding(tun))
+        if self.compare:
+            self.compare(enrollment_stamp=stamp, tun=tun, route=route, tun_binding=obs.get("tun_binding"),
+                         identity=obs.get("identity"), policy_key=obs["policy_key"])
         direct_down = policy.direct_on(state) and not proxy_up
         obs["proxy_down_direct"] = direct_down
         if direct_down:
@@ -114,6 +118,10 @@ class Inspector:
             obs["egress_checked"] = ordinary
             why = ("复核期间未取得" if review else self.probes.why.get("egress")) if not ip else None
             obs["egress_why"] = why
+            if self.compare:
+                # Withdraw only the controlled session before the next
+                # potentially slow request, including for another listed IP.
+                self.compare(egress=ip)
             # exit_check "claude": the ordinary exit is informational (other traffic may use
             # nodes whose address changes); only claude.ai's exit decides.
             if require and not ip and review is None:
@@ -158,6 +166,8 @@ class Inspector:
             obs["claude_egress"] = cip
             obs["claude_egress_ok"] = config.ip_in_whitelist(cip, wl)
             obs["claude_egress_why"] = cwhy
+            if self.compare:
+                self.compare(claude_egress=cip)
             if require and not cip:
                 f.append(events.finding("unverified", "claude.ai 出口未取得%s，保持锁定" % self.because(cwhy)))
             if cip and wl and not obs["claude_egress_ok"]:

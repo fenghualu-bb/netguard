@@ -78,7 +78,12 @@ class LaunchGate(unittest.TestCase):
             self.s.tick()
             sampled.assert_called_once()
         self.assertNotIn("resampling", util.read_json(paths.STATE))
+        with self.assertRaises(Refused):
+            self.make(False)  # Same-second old publication cannot approve the new grant.
+        self.s.write_status()
         self.make(False)
+        with self.assertRaises(Refused):
+            self.gate.verify()
 
     def test_recheck_marker_cannot_defer_an_unsafe_or_expired_state(self):
         current, guard = state.read()

@@ -11,6 +11,9 @@ import stat
 import struct
 import sys
 import tempfile
+import time
+
+from . import paths
 
 
 NAME = "watch.lease"
@@ -22,7 +25,7 @@ def _tag(info, pid):
 
 @contextlib.contextmanager
 def hold(root):
-    """Keep this single descriptor open throughout watch, including slow probes.
+    """Keep one descriptor for an uninterrupted series of good samples.
 
     Closing any descriptor for this inode in the writer would release POSIX
     locks. Never reopen it from the daemon. A later watch gets a new inode.
@@ -50,6 +53,103 @@ def hold(root):
         if temporary is not None:
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
+
+
+@contextlib.contextmanager
+def owner(root):
+    """Retire the kernel lock before attempting any replacement or disk I/O."""
+    with contextlib.ExitStack() as stack:
+        def replace(acquire=True):
+            stack.close()
+            if acquire:
+                return stack.enter_context(hold(root))
+
+        yield replace
+
+
+def _versions():
+    # Only metadata of existing files. Never reopen the lease in its owner.
+    try:
+        result = []
+        root = os.path.dirname(paths.STATE)
+        for path in (paths.CONFIG, paths.STATE, paths.STATUS,
+                     os.path.join(root, "strict.target"), os.path.join(root, "strict.bound")):
+            info = os.lstat(path)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o022):
+                return None
+            result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(result)
+    except OSError:
+        return None
+
+
+class Approval:
+    """Veto only. Forget old sessions even if no reader ran during the fault.
+
+    Owned by the single sampling loop. No callback here grants, writes the
+    firewall snapshot, changes the allow-list or releases an isolation.
+    """
+    def __init__(self, replace, monotonic=time.monotonic):
+        self._replace = replace
+        self._mono = monotonic
+        self.stamp = replace()
+        self._previous = None
+
+    def retire(self, *, force=False):
+        if self._previous is None and not force:
+            return False
+        self._previous = None
+        self.stamp = None
+        # A negative observation only closes the descriptor. File creation
+        # waits for a new full sample and cannot delay ordinary isolation.
+        self._replace(False)
+        return True
+
+    def current(self, now):
+        if self._previous is None:
+            return False
+        elapsed = self._mono() - self._start
+        if (not self._wall <= now < self._deadline or not elapsed >= 0
+                or not abs(now - self._wall - elapsed) < .25):
+            self.retire()
+            return False
+        return True
+
+    def inspect(self, now, interrupted=False):
+        # Before sampling, detect any intervening commit, even if the
+        # next tick would produce exactly the same address and timestamp.
+        if interrupted or (self.current(now) and self._files != _versions()):
+            self.retire()
+
+    def begin(self, now, interrupted=False):
+        self.inspect(now, interrupted)
+        if not self.stamp:
+            self.stamp = self._replace()
+
+    def compare(self, **fields):
+        if self._previous is not None and any(self._previous.get(k) != v for k, v in fields.items()):
+            return self.retire()
+        return False
+
+    def published(self, status, now):
+        review = status.get("egress_review") or {}
+        obs = status.get("observations") or {}
+        if (not self.stamp or self.stamp != obs.get("watch_stamp") or not review.get("matched")
+                or review["valid_until"] <= now):
+            self.retire()
+            return
+        versions = _versions()
+        if not versions:
+            # No safe baseline to compare next time. Retire even a newly
+            # published positive result that has not yet had a reader.
+            self.retire(force=True)
+            return
+        self._previous = {k: obs.get(k) for k in
+                          ("enrollment_stamp", "tun", "route", "tun_binding", "identity",
+                           "policy_key", "egress", "claude_egress")}
+        self._files = versions
+        self._start, self._wall, self._deadline = self._mono(), now, review["valid_until"]
 
 
 def _writer(fd):

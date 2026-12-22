@@ -11,18 +11,24 @@ import unittest
 from unittest.mock import patch
 
 from fakes import make_service
-from netguard import config, paths, strict, util
+from netguard import config, paths, strict, util, watch_lease
 
 
 WRITER = """
 import sys
 sys.path.insert(0, sys.argv[1])
 from netguard import watch_lease
-with watch_lease.hold(sys.argv[2]) as stamp:
-    if not stamp:
-        raise SystemExit(92)
-    print(stamp, flush=True)
-    sys.stdin.buffer.read(1)
+with watch_lease.owner(sys.argv[2]) as replace:
+    while True:
+        key = sys.stdin.buffer.read(1)
+        if not key:
+            break
+        if key not in (b'R', b'D'):
+            raise SystemExit(91)
+        stamp = replace(key == b'R')
+        if bool(stamp) != (key == b'R'):
+            raise SystemExit(92)
+        print(stamp or 'D', flush=True)
 """
 
 
@@ -49,10 +55,21 @@ def fixture_writer(case, service):
             writer.stdout.close()
 
     case.addCleanup(cleanup)
-    case.assertTrue(select.select([writer.stdout], [], [], 5)[0])
-    stamp = writer.stdout.readline(100).decode("ascii").strip()
-    case.assertTrue(stamp.startswith(str(writer.pid) + ":"))
-    service._watch_stamp = stamp
+
+    def replace(acquire=True):
+        if writer.poll() is not None:
+            return None
+        writer.stdin.write(b"R" if acquire else b"D")
+        writer.stdin.flush()
+        case.assertTrue(select.select([writer.stdout], [], [], 5)[0])
+        stamp = writer.stdout.readline(100).decode("ascii").strip()
+        if not acquire:
+            case.assertEqual(stamp, "D")
+            return None
+        case.assertTrue(stamp.startswith(str(writer.pid) + ":"))
+        return stamp
+
+    service._approval = watch_lease.Approval(replace, monotonic=service.clock)
     service.fixture_writer = writer
     return writer
 
@@ -125,6 +142,20 @@ def admission_steps(case):
     review("observed")
     initial = launch()
     yield initial.verify()["egress_ok"]
+    files = [Path(paths.STATUS), Path(paths.STATE)]
+    green = [p.read_bytes() for p in files]
+    sleeper = launch()
+    probes.egress_ip = "203.0.113.11"
+    case.assertTrue(svc.fast_egress_due())
+    case.assertIsNone(svc._fast_finding)
+    case.assertTrue(green == [p.read_bytes() for p in files])
+    yield denied()
+    probes.egress_ip = "203.0.113.10"
+    svc.tick()
+    review("observed")
+    with case.assertRaises(Refused):
+        sleeper.verify()
+    launch().verify()
     clock.advance(1)
     probes.egress_ip = probes.claude_ip = "203.0.113.11"
     svc.tick()
@@ -203,13 +234,16 @@ if __name__ == "__main__":
         case.assertEqual(svc.write_status()["egress_review"]["code"], "observed")
         root = Path(paths.STATE).parent
         case.assertNotEqual(str(root), "/Library/NetGuard")
-        # Leave a stale green status next to a real committed lockdown.
-        good = Path(paths.STATE).read_bytes()
+        # Preserve a genuine lockdown for Swift, then obtain a fresh
+        # positive control. Replaying the old pair cannot revive the lease.
         probes.claude_ip = "192.0.2.73"
         svc.tick()
         case.assertTrue(svc.read_guard()["lockdown"])
         (root / "locked").write_bytes(Path(paths.STATE).read_bytes())
-        Path(paths.STATE).write_bytes(good)
+        probes.claude_ip = "203.0.113.10"
+        svc.release(out=lambda *_: None)
+        svc.tick()
+        case.assertEqual(svc.write_status()["egress_review"]["code"], "observed")
         subprocess.run([sys.argv[1], str(root), str(clock()), sys.argv[2]], check=True)
     finally:
         case.doCleanups()
@@ -222,7 +256,7 @@ if __name__ == "__main__":
             case.doCleanups()
     case = unittest.TestCase()
     try:
-        svc, _, probes, clock, *_ = fixed_service(case)
+        svc, _, probes, clock, *_ = fixed_service(case, second_entry=True)
         root = Path(paths.STATE).parent
 
         def check_reader(expected):
@@ -241,5 +275,21 @@ if __name__ == "__main__":
         svc.tick()
         case.assertEqual(svc.write_status()["egress_review"]["code"], "observed")
         check_reader("watch-live")
+        files = [Path(paths.STATUS), Path(paths.STATE)]
+        old = [f.read_bytes() for f in files]
+        writer = svc.fixture_writer
+        probes.egress_ip = "203.0.113.11"
+        case.assertTrue(svc.fast_egress_due())
+        case.assertTrue(old == [f.read_bytes() for f in files])
+        check_reader("watch-stale")
+        probes.egress_ip = "203.0.113.10"
+        svc.tick()
+        case.assertEqual(svc.write_status()["egress_review"]["code"], "observed")
+        check_reader("watch-live")
+        for path, record in zip(files, old):
+            path.write_bytes(record)
+        check_reader("watch-stale")
+        case.assertIsNone(writer.poll())
+        print("FlowGuard: quick mismatch and same-process replay verified")
     finally:
         case.doCleanups()
