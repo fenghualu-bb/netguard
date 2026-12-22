@@ -216,6 +216,7 @@ def blocked(client, sink, relay):
             "an ordinary caller reached a receiver")
     print("PASS client UID fence: ordinary SOCKS, TCP, DNS, UDP/443 and IPv6 denied with wire control", flush=True)
 
+
 def cases(sender, observer, relay, client, sink, gw):
     def events(fault=None):
         observer.send(("fault", fault))
@@ -242,7 +243,8 @@ def cases(sender, observer, relay, client, sink, gw):
         seen = new[len(old):]
         require([v for _, _, v in seen] == ["trace"] * traces + ["business"] * int(business)
                 and complete - completed == int(business) and all(ip == peer for _, ip, _ in seen)
-                and len({ident for ident, _, _ in seen}) == int(bool(seen)), "wrong peer or socket reuse")
+                and len({ident for ident, _, _ in seen}) == int(bool(seen)),
+                f"wrong peer or socket reuse in {scenario}/{fault}: events={seen!r}")
         if old and seen:
             require(seen[0][0] != old[-1][0], "cross-transaction grant")
 
@@ -320,11 +322,21 @@ def cases(sender, observer, relay, client, sink, gw):
         wire = sink.call("packets", THIRD)[start:]
         require(wire and set(wire) == {B} and events() == (baseline, completed),
                 "expected B TCP payload on wire only, no HTTP business")
-        relay.cut()
         print("LIMIT live source rewrite after two true A checks: B ciphertext on wire, zero new origin POSTs",
               flush=True)
     finally:
         gw.cmd("nft delete table ip changed_source")
+
+    # Restoring A may release previously transmitted bytes from a kernel
+    # retransmission queue, long after the client gave up. Never confuse
+    # this with a retry by the application or the next transaction.
+    time.sleep(4.3)  # longer than the observer's four-second input timeout
+    after, count = events()
+    late = after[len(baseline):]
+    require(late in ([], [(baseline[-1][0], A, "business")]) and count == completed + len(late),
+            "unexpected late receiver traffic")
+    print("OBSERVED late completion on the original A connection after client timeout:", len(late), flush=True)
+    relay.cut()
 
     # Explicit negative control: TLS authenticates a reporter, not its honesty.
     # This intentionally sends one synthetic message under a false origin claim.
