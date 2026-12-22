@@ -12,6 +12,17 @@ from netguard import cli, config, launcher, paths, policy, state, tunnel, util
 from netguard.launch_gate import Gate, Rechecking, Refused, port_for, started
 from netguard.probes import Probes
 
+FIXTURE_HOME = str(Path("/") / "Users" / "fixture")
+DESKTOP_CONFLICTS = (
+    FIXTURE_HOME + "/Applications/Claude.app/Contents/MacOS/Claude",
+    "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper",
+    FIXTURE_HOME + "/Library/Caches/com.anthropic.claudefordesktop.ShipIt/ShipIt",
+    FIXTURE_HOME + "/Library/Application Support/Claude/claude-code/bin/claude",
+    "/Volumes/Fixture/Claude.app/Contents/MacOS/Claude",
+    "/private/tmp/Fixture.app/Contents/MacOS/Claude",
+    "/private/tmp/Fixture.app/Contents/MacOS/Claude Helper (Renderer)",
+)
+
 
 class LaunchGate(unittest.TestCase):
     def setUp(self):
@@ -213,6 +224,8 @@ class LaunchGate(unittest.TestCase):
     def as_user(self):
         with mock.patch.object(os, "getuid", return_value=501), mock.patch.object(os, "geteuid", return_value=501), \
                 mock.patch.object(launcher.control, "console_uid", return_value=501), \
+                mock.patch.object(self.p, "user_home", return_value=FIXTURE_HOME, create=True), \
+                mock.patch.object(launcher.probes, "find_claude_apps", return_value=[]), \
                 mock.patch.object(launcher, "Gate", return_value=self.gate), \
                 mock.patch.object(launcher, "executable", return_value=Path(paths.CONFIG)), \
                 mock.patch.object(util, "run") as run, contextlib.redirect_stdout(io.StringIO()):
@@ -256,6 +269,58 @@ class LaunchGate(unittest.TestCase):
             with self.assertRaises(Refused):
                 launcher.launch("desktop", [])
             run.assert_not_called()
+
+    def test_foreign_entry_points_veto_desktop_without_authorizing_code(self):
+        for path in DESKTOP_CONFLICTS:
+            with self.subTest(path=path), self.as_user() as run:
+                self.p.procs = [{"uid": 501, "path": path, "comm": "/bin/sh"}]
+                self.assertFalse(launcher.desktop_running(self.gate))
+                with self.assertRaises(Refused):
+                    launcher.launch("desktop", [])
+                run.assert_not_called()
+
+    def test_new_conflict_after_slow_checks_prevents_open(self):
+        for path in DESKTOP_CONFLICTS:
+            with self.subTest(path=path), self.as_user() as run, \
+                    mock.patch.object(tunnel, "check_exit") as trace:
+                trace.side_effect = lambda gate: self.p.procs.append({"uid": 501, "comm": path})
+                with self.assertRaises(Refused):
+                    launcher.launch("desktop", [])
+                self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign"])
+
+    def test_rediscover_renamed_desktop_before_open(self):
+        with self.as_user() as run, mock.patch.object(tunnel, "check_exit"):
+            app = FIXTURE_HOME + "/Applications/Fixture.app"
+            self.p.procs.append({"uid": 501, "path": app + "/Contents/MacOS/Fixture"})
+            launcher.probes.find_claude_apps.side_effect = [[], [app]]
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            self.assertEqual(launcher.probes.find_claude_apps.call_args_list, [mock.call(FIXTURE_HOME)] * 2)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign"])
+
+    def test_desktop_veto_does_not_capture_unrelated_processes(self):
+        with self.as_user() as run, mock.patch.object(tunnel, "check_exit"):
+            self.p.procs.extend({"uid": 502, "path": path} for path in DESKTOP_CONFLICTS)
+            self.p.procs.extend({"uid": 501, "path": path} for path in (
+                "/opt/homebrew/bin/claude", "/Applications/ClaudeGuard.app/Contents/MacOS/ClaudeGuard",
+                "/Applications/Fixture.app/Contents/MacOS/Claude Helper Tool",
+                "/usr/local/bin/Claude", "/Applications/OtherClaude.app/Contents/MacOS/OtherClaude"))
+            self.assertEqual(launcher.launch("desktop", []), 0)
+            self.assertEqual(run.call_args_list[-1].args[0][0], "/usr/bin/open")
+
+    def test_incomplete_snapshot_or_console_change_never_opens_desktop(self):
+        for rows in ([], [None], [{}], [{"uid": 501}], [{"uid": True, "comm": "/bin/sh"}],
+                     [{"uid": 501, "path": "", "comm": "/bin/sh"}], [{"uid": 501, "comm": "Claude"}]):
+            with self.subTest(rows=rows), self.as_user() as run:
+                self.p.procs = rows
+                with self.assertRaises(Refused):
+                    launcher.launch("desktop", [])
+                run.assert_not_called()
+        with self.as_user() as run, mock.patch.object(tunnel, "check_exit") as trace:
+            trace.side_effect = lambda gate: setattr(self.p, "user", ("other", 502))
+            with self.assertRaises(Refused):
+                launcher.launch("desktop", [])
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/codesign"])
 
     def test_no_admin_or_foreign_session(self):
         with self.as_user() as run:

@@ -1,13 +1,14 @@
 """Explicit, unprivileged launch paths. Never replace Claude, its links or a user's shell."""
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 
-from . import claude, control, tunnel, util
+from . import claude, control, probes, tunnel, util
 from .launch_gate import Gate, Rechecking, Refused, check
 
 APP = Path("/Applications/Claude.app")
@@ -43,6 +44,42 @@ def desktop_running(gate):
                for row in rows)
 
 
+def has_desktop_conflict(rows, uid, roots):
+    """An existing Desktop instance or helper may inherit an earlier network path.
+
+    Only veto a new launch. These wider matches never authorize Code, identify
+    processes for termination or assume that another launch path is protected.
+    """
+    unknown = "无法确认桌面版及其辅助进程的运行状态。"
+    check(isinstance(rows, (list, tuple)) and rows and type(uid) is int and uid > 0, unknown)
+    for row in rows:
+        check(isinstance(row, dict) and type(row.get("uid")) is int and row["uid"] >= 0, unknown)
+        if row["uid"] != uid:
+            continue
+        path = row.get("path", row.get("comm"))
+        check(isinstance(path, str) and os.path.isabs(path) and "\0" not in path, unknown)
+        if claude.role(path, (), roots) in claude.DESKTOP_ROLES:
+            return True
+        # A copy launched from a disk image, Downloads or a translocated
+        # directory may not appear in the installed bundle inventory.
+        if not claude.excluded(path) and ("/Claude.app/Contents/" in path or re.search(
+                r"\.app/Contents/MacOS/Claude(?: Helper(?: \([^/()]+\))?)?\Z", path)):
+            return True
+    return False
+
+
+def check_desktop_idle(gate):
+    # Rediscover renamed installations on each side of the slow signature
+    # and exit checks. Take the process snapshot after bundle discovery.
+    user = gate.probe.console_user()
+    check(user and user[1] == os.getuid(), "当前桌面用户已变化，拒绝启动。")
+    home = gate.probe.user_home(user)
+    check(isinstance(home, str) and os.path.isabs(home), "无法确认当前用户的应用目录。")
+    roots = list(gate.cfg["claude_app_paths"]) + probes.find_claude_apps(home)
+    check(not has_desktop_conflict(gate.probe.processes(), user[1], roots),
+          "检测到 Claude 桌面版、辅助进程或更新程序。请退出已有实例并等待更新完成后重试。")
+
+
 def sandbox(port):
     check(type(port) is int and 1 <= port <= 65535, "本次启动的端口无效。")
     return [SANDBOX, "-p", '(version 1)(allow default)(deny network*)'
@@ -67,7 +104,9 @@ def supervise(gate, path, args):
         command = sandbox(relay.port) + [str(path)] + list(args)
         # Only the foreground CLI handles terminal interrupts. exec resets the caught handler.
         signal.signal(signal.SIGINT, lambda *_: None)
-        child = subprocess.Popen(command, env=environment(relay.port, os.environ), close_fds=True)
+        env = environment(relay.port, os.environ)
+        check(relay.live(), "启动前核验已过期，拒绝启动。")
+        child = subprocess.Popen(command, env=env, close_fds=True)
         worker = threading.Thread(target=relay.run, args=(child.pid,), daemon=True)
         worker.start()
         while child.poll() is None:
@@ -125,7 +164,7 @@ def prepare(gate, code):
             check(desktop_running(gate), "当前退出清理策略会结束单独的 Claude Code，请先核验并启动桌面版。")
     else:
         check(str(APP) in gate.cfg["claude_app_paths"], "标准桌面版未加入当前保护范围。")
-        check(not desktop_running(gate), "Claude 已运行。请先用 ⌘Q 退出，再通过此入口启动。")
+        check_desktop_idle(gate)
     path = executable(code)
     before = path.stat()
     verify_signature(path, code)
@@ -134,7 +173,7 @@ def prepare(gate, code):
     check(os.path.samestat(before, executable(code).stat()), "核验期间程序已变化，请重试。")
     if not code:
         gate.refresh()
-        check(not desktop_running(gate), "Claude 已由其他入口启动，请退出后重试。")
+        check_desktop_idle(gate)
         gate.verify()
     return path
 

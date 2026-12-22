@@ -1,5 +1,7 @@
 """A short-lived, local CONNECT relay for one sandboxed Claude Code process."""
+import contextlib
 import http.client
+import math
 import re
 import select
 import socket
@@ -14,6 +16,9 @@ LOCAL = "127.0.0.1"
 LIMIT = 8192
 DOMAINS = frozenset(claude.DOMAINS)
 LIVE_TTL = 5
+# Reject a wall clock that advances while the monotonic clock pauses.
+# Small scheduling differences between the two reads must not look like sleep.
+SUSPEND_GAP = 0.25
 
 
 def owner(table, local, foreign):
@@ -65,7 +70,20 @@ def target(line):
     return name
 
 
-def connect(gate, name):
+def _verify(gate, relay):
+    try:
+        gate.verify()
+    except Exception:
+        if relay is not None:
+            relay.withdraw()
+        raise
+    # Peer lookup and grant verification may themselves take the rest of
+    # the lease. Revalidate before sending even the upstream CONNECT name.
+    if relay is not None:
+        check(relay.live(), "本次受限连接的核验已过期。")
+
+
+def connect(gate, name, *, relay=None):
     """Only dial a numeric loopback address. Forward no caller-controlled headers or credentials."""
     check(name in DOMAINS, "未授权的代理目标。")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -73,7 +91,7 @@ def connect(gate, name):
         sock.settimeout(5)
         sock.connect((LOCAL, gate.port))
         confirm_peer(sock, gate.pid)
-        gate.verify()
+        _verify(gate, relay)
         request = "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\n\r\n".format(name)
         sock.sendall(request.encode("ascii"))
         check(re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header(sock)), "代理拒绝连接。")
@@ -104,7 +122,13 @@ class Relay:
         self.stop = threading.Event()
         self.slots = threading.BoundedSemaphore(16)
         self.client = None
+        self._streams_lock = threading.Lock()
+        self._streams = set()
+        self._lease_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._last = None
         self.live_until = 0
+        self._wall_until = 0
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self.listener.bind((LOCAL, 0))
@@ -115,10 +139,75 @@ class Relay:
             self.listener.close()
             raise
 
+    @contextlib.contextmanager
+    def track(self, stream):
+        # Serialize enrollment with withdrawal. Use the socket object, never
+        # an fd number that could be recycled after another thread exits.
+        with self._streams_lock:
+            check(not self.stop.is_set(), "本次转发已关闭。")
+            self._streams.add(stream)
+        try:
+            yield
+        finally:
+            with self._streams_lock:
+                self._streams.discard(stream)
+
+    def withdraw(self):
+        """Interrupt blocked reads and writes on both sides of every active tunnel."""
+        with self._streams_lock:
+            self.stop.set()
+            streams = tuple(self._streams)
+            self._streams.clear()
+        for stream in streams:
+            with contextlib.suppress(OSError):
+                stream.shutdown(socket.SHUT_RDWR)
+
+    def _sample_locked(self):
+        """Serialize both clock reads with expiry checks, including across worker threads."""
+        if self.stop.is_set():
+            return None
+        try:
+            mono, wall = time.monotonic(), time.time()
+            valid = all(type(n) in (int, float) and math.isfinite(n) and n >= 0 for n in (mono, wall))
+            if valid and self._last is not None:
+                elapsed, real = mono - self._last[0], wall - self._last[1]
+                valid = elapsed >= 0 and 0 <= real < elapsed + SUSPEND_GAP
+            if valid and self.live_until:
+                valid = mono < self.live_until and wall < self._wall_until
+        except Exception:
+            valid = False
+        if not valid:
+            self.withdraw()
+            return None
+        self._last = mono, wall
+        return self._last
+
     def renew(self):
-        self.gate.refresh()
-        if not self.live_until or self.live():
-            self.live_until = time.monotonic() + LIVE_TTL
+        # Serialize probes separately. A stalled probe cannot prevent live()
+        # from expiring the old lease while the route check is still pending.
+        with self._refresh_lock:
+            with self._lease_lock:
+                if self.stop.is_set():
+                    return
+                first = not self.live_until
+                start = self._sample_locked()
+            if start is not None:
+                try:
+                    self.gate.refresh()
+                except BaseException:
+                    self.withdraw()
+                    raise
+                with self._lease_lock:
+                    end = self._sample_locked()
+                    # All probe time counts, even on the very first launch.
+                    if end is not None and end[0] < start[0] + LIVE_TTL and end[1] < start[1] + LIVE_TTL:
+                        self.live_until = start[0] + LIVE_TTL
+                        self._wall_until = start[1] + LIVE_TTL
+                        return
+            self.withdraw()
+            # The first call precedes Popen. Do not launch on a stale reply.
+            if first:
+                raise Refused("首次核验超时或时钟异常，拒绝启动。")
 
     def monitor(self):
         """Route and process probes may block. Never delay the main grant watchdog for them."""
@@ -126,12 +215,13 @@ class Relay:
             while not self.stop.wait(2):
                 self.renew()
         except Exception:
-            self.stop.set()
+            self.withdraw()
 
     def live(self):
-        if time.monotonic() >= self.live_until:
-            self.stop.set()
-        return not self.stop.is_set()
+        with self._lease_lock:
+            if not self.live_until:
+                self.withdraw()
+            return self._sample_locked() is not None
 
     def run(self, pid):
         self.client = pid
@@ -142,7 +232,7 @@ class Relay:
             except socket.timeout:
                 continue
             except OSError:
-                self.stop.set()
+                self.withdraw()
                 return
             if not self.slots.acquire(False):
                 conn.close()
@@ -151,16 +241,14 @@ class Relay:
 
     def serve(self, conn):
         try:
-            with conn:
+            with conn, self.track(conn):
                 conn.settimeout(5)
                 confirm_peer(conn, self.client)
                 name = target(header(conn))
                 if not self.live():
                     return
-                with connect(self.gate, name) as upstream:
-                    self.gate.verify()
-                    if not self.live():
-                        return
+                with connect(self.gate, name, relay=self) as upstream, self.track(upstream):
+                    _verify(self.gate, self)
                     conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     while self.live():
                         ready, _, _ = select.select([conn, upstream], [], [], 0.2)
@@ -173,10 +261,10 @@ class Relay:
             pass
         except Exception:
             # A corrupt state or an unexpected lookup failure cannot authorize a retry.
-            self.stop.set()
+            self.withdraw()
         finally:
             self.slots.release()
 
     def close(self):
-        self.stop.set()
+        self.withdraw()
         self.listener.close()

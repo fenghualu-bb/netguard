@@ -28,7 +28,7 @@ jobs:
       matrix:
         arch: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-both]') && '["arm64","x86_64"]' || contains(github.event.head_commit.message, '[mac-arm]') && '["arm64"]' || '["x86_64"]') }}
         role: ${{ fromJSON(contains(github.event.head_commit.message, '[mac-probe]') && '["probe"]' || contains(github.event.head_commit.message, '[mac-web]') && '["chrome"]' || contains(github.event.head_commit.message, '[mac-app]') && '["desktop"]' || '["desktop","chrome"]') }}
-    runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-26-intel' }}
+    runs-on: ${{ matrix.arch == 'arm64' && (contains(github.event.head_commit.message, '[arm-15]') && 'macos-15' || 'macos-26') || 'macos-26-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -38,7 +38,10 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           NG_CLIENT_ARCH: ${{ matrix.arch }}
-        run: bash macos/ci/gateway_lab/client_clean.sh fence-${{ matrix.role }}
+        run: |
+          set -eu
+          /usr/bin/sw_vers -productVersion
+          bash macos/ci/gateway_lab/client_clean.sh fence-${{ matrix.role }}
   signed:
     if: >-
       github.repository == 'fenghualu-bb/netguard' &&

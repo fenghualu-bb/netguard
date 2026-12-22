@@ -1,0 +1,210 @@
+"""Deterministic relay expiry checks. No real clients, sockets or route probes."""
+import os
+import socket
+from pathlib import Path
+import threading
+import unittest
+from unittest import mock
+
+from test_direct_mode import enabled
+from netguard import launcher, paths, tunnel
+from netguard.launch_gate import Gate, Refused
+
+
+class RelayExpiry(unittest.TestCase):
+    def setUp(self):
+        clock = mock.patch.object(tunnel, "time")
+        sock = mock.patch.object(tunnel.socket, "socket")
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.socket = sock.start()
+        self.addCleanup(sock.stop)
+        self.at(100)
+        self.gate = mock.Mock(spec=Gate, port=7890, pid=50)
+
+    def at(self, mono, wall=None):
+        self.clock.monotonic.return_value = mono
+        self.clock.time.return_value = 1000 + mono if wall is None else wall
+
+    def relay(self):
+        relay = tunnel.Relay(self.gate)
+        self.addCleanup(relay.close)
+        return relay
+
+    def assert_revoked(self, relay):
+        self.assertFalse(relay.live())
+        self.assertTrue(relay.stop.is_set())
+        before = self.gate.refresh.call_count
+        self.gate.refresh.side_effect = None
+        self.at(101)
+        relay.renew()
+        self.assertFalse(relay.live())
+        self.assertEqual(self.gate.refresh.call_count, before)
+
+    def test_first_probe_budget_is_charged_before_launch(self):
+        self.gate.refresh.side_effect = lambda: self.at(105)
+        with mock.patch.object(launcher, "signal"), mock.patch.object(launcher, "subprocess") as process:
+            with self.assertRaises(Refused):
+                launcher.supervise(self.gate, Path("fixture"), [])
+            process.Popen.assert_not_called()
+        self.socket.return_value.close.assert_called_once()
+
+    def test_success_cannot_add_probe_time_to_either_lease(self):
+        relay = self.relay()
+        self.gate.refresh.side_effect = lambda: self.at(101)
+        relay.renew()
+        self.assertEqual(relay.live_until, 105)
+        self.at(102)
+        self.gate.refresh.side_effect = lambda: self.at(104)
+        relay.renew()
+        self.at(106)
+        self.assertTrue(relay.live())
+        self.at(107)
+        self.assert_revoked(relay)
+
+    def test_previous_lease_expires_during_refresh(self):
+        relay = self.relay()
+        relay.renew()
+        self.at(103)
+        self.gate.refresh.side_effect = lambda: self.at(105)
+        relay.renew()
+        self.assert_revoked(relay)
+
+    def test_sleep_during_first_probe(self):
+        relay = self.relay()
+        self.gate.refresh.side_effect = lambda: self.at(100, 1101)
+        with self.assertRaises(Refused):
+            relay.renew()
+        self.assert_revoked(relay)
+
+    def test_sleep_backward_step_and_independent_wall_deadline(self):
+        for mono, wall in ((101, 1161), (101, 1102), (100.5, 1101), (101.5, 1100.5), (104.9, 1105)):
+            with self.subTest(mono=mono, wall=wall):
+                self.at(100)
+                relay = self.relay()
+                relay.renew()
+                self.at(101)
+                self.assertTrue(relay.live())
+                self.at(mono, wall)
+                self.assert_revoked(relay)
+
+    def test_invalid_clock_fails_closed_before_and_after_grant(self):
+        for clock in (self.clock.monotonic, self.clock.time):
+            for invalid in (None, True, float("inf"), float("nan"), -1, OSError("clock")):
+                for initial in (True, False):
+                    with self.subTest(clock=clock, invalid=invalid, initial=initial):
+                        self.at(100)
+                        relay = self.relay()
+                        if not initial:
+                            relay.renew()
+                        clock.side_effect = [invalid]
+                        try:
+                            if initial:
+                                with self.assertRaises(Refused):
+                                    relay.renew()
+                            self.assertFalse(relay.live())
+                        finally:
+                            clock.side_effect = None
+                        self.assert_revoked(relay)
+
+    def test_refused_refresh_is_terminal(self):
+        relay = self.relay()
+        relay.renew()
+        self.gate.refresh.side_effect = Refused("withdrawn")
+        with self.assertRaises(Refused):
+            relay.renew()
+        self.assert_revoked(relay)
+
+    def test_expiry_interrupts_both_directions_and_rejects_new_peers(self):
+        relay = self.relay()
+        relay.renew()
+        client, upstream = mock.Mock(), mock.Mock()
+        client.shutdown.side_effect = OSError("gone")
+        with relay.track(client), relay.track(upstream):
+            self.at(105)
+            self.assertFalse(relay.live())
+            relay.withdraw()
+            for sock in (client, upstream):
+                sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            with self.assertRaises(Refused):
+                with relay.track(mock.Mock()):
+                    self.fail("accepted a peer after withdrawal")
+
+    def test_retired_socket_not_touched_on_later_withdrawal(self):
+        relay = self.relay()
+        relay.renew()
+        retired = mock.Mock()
+        with relay.track(retired):
+            pass
+        relay.close()
+        retired.shutdown.assert_not_called()
+
+    def test_expiry_after_initial_verification_prevents_exec(self):
+        def slow_environment(*args):
+            self.at(105)
+            return {}
+        with mock.patch.object(launcher, "signal"), mock.patch.object(launcher, "subprocess") as process, \
+                mock.patch.object(launcher, "environment", side_effect=slow_environment):
+            with self.assertRaises(Refused):
+                launcher.supervise(self.gate, Path("fixture"), [])
+        process.Popen.assert_not_called()
+
+    def test_blocked_probe_cannot_delay_expiry_or_reactivate_on_return(self):
+        entered, resume = threading.Event(), threading.Event()
+
+        def blocked():
+            entered.set()
+            resume.wait(3)
+
+        relay = self.relay()
+        relay.renew()
+        self.gate.refresh.side_effect = blocked
+        worker = threading.Thread(target=relay.renew, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.at(105)
+            self.assertFalse(relay.live())
+            self.assertTrue(worker.is_alive())
+        finally:
+            resume.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assert_revoked(relay)
+
+    def test_stale_approval_during_peer_check_never_sends_connect(self):
+        for error in (None, Refused("withdrawn")):
+            with self.subTest(error=error), mock.patch.object(tunnel, "confirm_peer"):
+                self.at(100)
+                relay = self.relay()
+                relay.renew()
+                self.gate.verify.side_effect = error or (lambda: self.at(105))
+                with self.assertRaises(Refused):
+                    tunnel.connect(self.gate, "claude.ai", relay=relay)
+                self.socket.return_value.sendall.assert_not_called()
+                self.assert_revoked(relay)
+
+    def test_real_gate_with_simulated_route_probe_and_fresh_daemon_grant(self):
+        svc, _, probe, now, *_ = enabled(self, require_claudeguard=False, exit_check="claude",
+                                        claude_cleanup="off")
+        probe.cores[0]["start"] = (int(now()) - 150, 123456)
+        probe.boot = int(now()) - 300
+        probe.flclash_ports = lambda *_: [7890]
+        svc.tick()
+        self.assertEqual(svc.write_status()["phase"], "protected")
+        gate = Gate(True, root=Path(paths.STATE).parent, owner=os.getuid(), clock=now, factory=lambda _: probe)
+        relay = tunnel.Relay(gate)
+        self.addCleanup(relay.close)
+        route = probe.route_interface
+
+        def late_route():
+            self.at(105)
+            return route()
+
+        with mock.patch.object(probe, "route_interface", side_effect=late_route):
+            with self.assertRaises(Refused):
+                relay.renew()
+        gate.verify()
+        self.assertFalse(relay.live())
+        relay.renew()
+        self.assertFalse(relay.live())

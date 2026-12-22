@@ -106,6 +106,15 @@ def observe(proc, user, gate, other, live_cut):
                         "unexpected early data or authentication")
                 owner, start = peer_owner(proc, user, conn, observed)
                 if not tls:
+                    live_rows = tree(user)
+                    helpers = [row for row in live_rows if row["pid"] != proc.pid]
+                    require(launcher.has_desktop_conflict(live_rows, user.pw_uid, [str(BUNDLE)])
+                            and helpers and launcher.has_desktop_conflict(helpers, user.pw_uid, [str(BUNDLE)]),
+                            "live Desktop helpers did not veto a second launch")
+                    require(not launcher.has_desktop_conflict(live_rows, user.pw_uid + 1, [str(BUNDLE)]),
+                            "cross-user conflict")
+                    print("PASS actual signed Desktop tree and its helpers alone veto a second launch, "
+                          "other UID unaffected", flush=True)
                     conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     record = conn.recv(6, socket.MSG_WAITALL)
                     require(len(record) == 6 and record[:2] == b"\x16\x03" and record[5] == 1,
