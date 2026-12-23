@@ -6,8 +6,13 @@ synthetic. No external receiver, network service or client is started here.
 """
 import os
 from pathlib import Path
+import signal
 import sys
 from unittest.mock import patch
+
+
+class GuestDeadline(BaseException):
+    """Escape even a service-level retry, then run the guest's PF cleanup."""
 
 
 def main():
@@ -38,8 +43,17 @@ def main():
         require(not pf.anchor_rules().strip() and paths.ANCHOR == "com.apple/zz.NetGuard",
                 "nonempty integration anchor")
         enabled, base = pf.enabled(), pf.main_rules()
+        stage = "installation"
+
+        def deadline(*_):
+            raise GuestDeadline(stage)
+
+        require(signal.getsignal(signal.SIGALRM) == signal.SIG_DFL, "unexpected alarm handler")
+        signal.signal(signal.SIGALRM, deadline)
+        print("OBS release fixture starting from empty anchor", flush=True)
         token = pf.acquire_token(None)
         try:
+            signal.alarm(35)
             svc.write_token(token)
             svc.pf = pf
             with util.StateLock():
@@ -57,6 +71,8 @@ def main():
                     require(set(pf.table_addresses()) == set(probes.fake_ips), "lost isolation table")
 
             verify(True)
+            stage = "denied pairs"
+            print("OBS release fixture checked initial isolation", flush=True)
             apply = svc.apply_rules
             loads = []
 
@@ -76,17 +92,19 @@ def main():
                         svc.release(out=quiet)
                     require(not loads, "early rule replacement")
                     verify(True)
+                stage = "registration change"
+                print("OBS release fixture checked all denied pairs", flush=True)
                 probes.egress_ip = probes.claude_ip = A
                 with case.assertRaises(UserError):
                     svc.release(out=quiet)
                 require(loads == [False, True], "missing compensating reload")
                 verify(True)
+            stage = "fresh pair"
+            print("OBS release fixture checked compensating reload", flush=True)
             svc.release(out=quiet)
             verify(False)
-            print("PASS real PF retained isolation on missing or other allowed exits, restored rules and table "
-                  "after registration changed during release, fresh A/A released without grant. Synthetic exits.",
-                  flush=True)
         finally:
+            signal.alarm(0)
             try:
                 pf.flush()
                 pf.drop_claude_table()
@@ -95,6 +113,9 @@ def main():
             require(not pf.anchor_rules().strip() and pf.enabled() == enabled
                     and pf.main_rules() == base and not pfrules.token_in_references(token, pf.references()),
                     "guest PF restoration incomplete")
+        print("PASS real PF retained isolation on missing or other allowed exits, restored rules and table "
+              "after registration changed during release, fresh A/A released without grant. Synthetic exits.",
+              flush=True)
     finally:
         case.doCleanups()
 
@@ -102,6 +123,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except GuestDeadline as exc:
+        raise SystemExit("FAIL release fixture deadline at " + str(exc)) from None
     except Exception as exc:
         tb = exc.__traceback__
         while tb:

@@ -57,6 +57,13 @@ def _sample_issue(obs, cfg, target, now, strict):
     return None
 
 
+def target_sample_matches(obs, cfg, registered, now):
+    """A diagnostic sample only. The caller also compares both registrations."""
+    stamp, address = registered
+    return bool(stamp and obs.get("enrollment_stamp") == stamp and not obs.get("dns_pending")
+                and _sample_issue(obs, cfg, address, now, {}) is None)
+
+
 def evaluate(state, guard, cfg, *, target, now, phase, authorized, integrity):
     """Describe evidence only. The existing lock always takes priority over a sample."""
     obs = guard.get("observations")

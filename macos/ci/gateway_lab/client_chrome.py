@@ -32,6 +32,24 @@ HOSTS = {b"control.example.invalid:443": "control",
          b"crash.example.invalid:443": "crash",
          b"restored.example.invalid:443": "restored",
          b"claude.ai:443": "app", b"api.anthropic.com:443": "api"}
+WORKER = b"""'use strict';
+// No fetch handler, cached response, dynamic destination or external script.
+// Neither trap is used by the page. Both need independent kernel evidence.
+const denied = async url => {
+  try {
+    await fetch(url, {method:'POST', body:'synthetic', credentials:'omit',
+                      mode:'no-cors', cache:'no-store', signal:AbortSignal.timeout(3000)});
+    return false;
+  } catch (err) {
+    return err.name === 'TypeError' || err.name === 'TimeoutError';
+  }
+};
+self.addEventListener('message', e => {
+  if (e.data !== 'offline' || e.ports.length !== 1) return;
+  e.waitUntil(Promise.all([denied('http://127.0.0.1:WORKER4_PORT/post'),
+                           denied('http://[::1]:WORKER6_PORT/post')])
+    .then(results => e.ports[0].postMessage(results.every(Boolean) ? 'blocked' : 'received')));
+});"""
 PAGE = b"""<!doctype html><meta charset=utf-8><link rel=icon href="data:,">
 <script>
 'use strict';
@@ -74,11 +92,25 @@ const ice = async port => {
   await refuse('https://restored.example.invalid/');
   await direct();
   await ice(UDP_PORT);
+  await navigator.serviceWorker.register('/background.js', {scope:'/', updateViaCache:'none'});
+  const worker = (await navigator.serviceWorker.ready).active;
+  if (!worker || worker.scriptURL !== location.origin + '/background.js') throw Error('worker');
   // The receiving end removes the listener before the WebSocket opens.
   // This existing stream accepts only a fixed completion flag.
   const state = new WebSocket('ws://' + location.host + '/offline');
   state.onopen = async () => {
     try {
+      await new Promise((resolve, reject) => {
+        const channel = new MessageChannel();
+        const timer = setTimeout(reject, 5500);
+        channel.port1.onmessage = event => {
+          clearTimeout(timer);
+          channel.port1.close();
+          if (event.data === 'blocked') resolve();
+          else reject();
+        };
+        worker.postMessage('offline', [channel.port2]);
+      });
       await refuse(location.origin + '/gone', true);
       await refuse('https://offline.example.invalid/', true);
       await direct();
@@ -173,9 +205,10 @@ def check_owner(proc, runner, connection, verified, stage="Chrome request"):
     return main["start"], child, row["start"], path, fd
 
 
-def reply(code, body=b""):
-    return (b"HTTP/1.1 " + code + b"\r\nCache-Control: no-store\r\nContent-Type: text/html\r\n"
-            b"Connection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+def reply(code, body=b"", *, script=False):
+    mime = b"application/javascript" if script else b"text/html"
+    return (b"HTTP/1.1 " + code + b"\r\nCache-Control: no-store\r\nContent-Type: " + mime +
+            b"\r\nConnection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
 
 
 def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
@@ -187,7 +220,7 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
     # RFC 6455 opening handshake for a single fixed two-byte result, with
     # neither a negotiated extension nor a browser debugging connection.
     accept = base64.b64encode(hashlib.sha1(key[0] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
-    narrow(conn)
+    narrow(conn, traps[1], traps[4], traps[5])
     with unplug(gate, traps[0]):
         conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
                      b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
@@ -203,14 +236,21 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
         ping = b"\x89\x02ok"
         conn.sendall(ping)
         read_frame(b"\x8a\x82")
+        recheck("Chrome before veto")
+        print("PASS signed Chrome completed offline page and service worker, live WebSocket pong", flush=True)
         live_cut(conn, ping, recheck)
-        require(proc.poll() is None, "Chrome exited during veto")
+        recheck("Chrome after denied ping")
+        require(proc.poll() is None and not select.select([conn] + traps, [], [], 0)[0],
+                "late payload, close or Chrome exit during veto")
+        print("PASS same signed WebSocket owner and descriptor after denied ping", flush=True)
 
 
 def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
     page = PAGE
     for key, trap in zip((b"V4_PORT", b"V6_PORT", b"UDP_PORT", b"SECOND_PORT"), traps):
         page = page.replace(key, str(trap.getsockname()[1]).encode())
+    worker = WORKER.replace(b"WORKER4_PORT", str(traps[4].getsockname()[1]).encode())
+    worker = worker.replace(b"WORKER6_PORT", str(traps[5].getsockname()[1]).encode())
     authority = ("%s:%d" % gate.getsockname()).encode()
     events = set()
     pending = {}
@@ -275,13 +315,22 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
                             check_owner(proc, runner, conn, verified)
                             conn.sendall(reply(b"200 OK", page))
                             events.add("page")
+                        elif path == b"/background.js":
+                            require(events == {"page", *HOSTS.values()} and not extra
+                                    and b"service-worker: script" in [h.lower() for h in headers]
+                                    and not any(h.lower().startswith((b"cookie:", b"authorization:",
+                                                                     b"proxy-authorization:")) for h in headers),
+                                    "unexpected worker request")
+                            check_owner(proc, runner, conn, verified, "Chrome service worker")
+                            conn.sendall(reply(b"200 OK", worker, script=True))
+                            events.add("worker")
                         elif path == b"/offline":
-                            require(events == {"page", *HOSTS.values()},
+                            require(events == {"page", "worker", *HOSTS.values()},
                                     "missing Chrome evidence")
                             original = check_owner(proc, runner, conn, verified)
 
-                            def recheck():
-                                require(original == check_owner(proc, runner, conn, verified, "Chrome after veto"),
+                            def recheck(stage="Chrome after veto"):
+                                require(original == check_owner(proc, runner, conn, verified, stage),
                                         "different Chrome peer at offline WebSocket challenge")
 
                             # Keys are sockets. Values contain only the bytes
@@ -303,9 +352,9 @@ def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
     finally:
         for old in pending:
             old.close()
-        print("OBS Chrome live/page/TLS/quick/route/observer/web/API/crash/restored/offline", proc.poll() is None,
+        print("OBS Chrome live/page/TLS/quick/route/observer/web/API/crash/restored/worker/offline", proc.poll() is None,
               *(k in events for k in ("page", "control", "quick", "route", "observer", "app", "api",
-                                      "crash", "restored", "offline")),
+                                      "crash", "restored", "worker", "offline")),
               flush=True)
 
 
@@ -316,18 +365,22 @@ def run(tmp, spawn, gate, other, narrow, live_cut, sample):
             "expected exclusive loopback fixture endpoints")
     with socket.socket(socket.AF_INET6) as v6, socket.socket(type=socket.SOCK_DGRAM) as udp, \
             socket.socket(type=socket.SOCK_DGRAM) as offline_udp, \
+            socket.socket() as worker4, socket.socket(socket.AF_INET6) as worker6, \
             tempfile.TemporaryDirectory(dir="/tmp", prefix="ngc-") as short:
-        v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        v6.bind(("::1", 0))
-        v6.listen(8)
+        for trap in (v6, worker6):
+            trap.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            trap.bind(("::1", 0))
+            trap.listen(8)
+        worker4.bind((LOOP, 0))
+        worker4.listen(8)
         # Two different UDP destinations prevent an old STUN retransmission
         # from counting as a new browser attempt after listener withdrawal.
         udp.bind(other.getsockname())
         offline_udp.bind(gate.getsockname())
-        traps = [other, v6, udp, offline_udp]
+        traps = [other, v6, udp, offline_udp, worker4, worker6]
         require(not select.select([gate] + traps, [], [], .1)[0], "unexpected queued connection")
         # Verify each trap independently before the constrained guest starts.
-        for trap in (other, v6):
+        for trap in (other, v6, worker4, worker6):
             with socket.create_connection(trap.getsockname()[:2], timeout=2):
                 require(select.select([trap], [], [], 2)[0], "inactive TCP trap")
                 trap.accept()[0].close()

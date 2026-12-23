@@ -56,6 +56,34 @@ class ReleaseTarget(unittest.TestCase):
         self.assertIsNone(grant)
         self.assertEqual(self.pf.anchor_text, self.anchor)
 
+    def test_verify_does_not_count_another_allowlisted_exit_as_the_target(self):
+        strict.enroll(self.svc, digest(A))
+        initial = state.read_with_grant()
+        for ordinary, client in ((A, A), (B, B), (A, B), (B, A), (A, None), (None, A)):
+            self.p.egress_ip, self.p.claude_ip = ordinary, client
+            lines = []
+            matched = ordinary == client == A
+            self.assertEqual(self.svc.verify(out=lines.append), matched)
+            self.assertEqual([s[:1] for s in lines if "两次抽查均匹配指定出口" in s],
+                             ["✅" if matched else "❌"])
+            self.assertEqual(state.read_with_grant(), initial)
+
+    def test_verify_rechecks_registration_after_physical_control(self):
+        strict.enroll(self.svc, digest(A))
+        before = self.svc._verify_physical
+
+        def changed(*args):
+            before(*args)
+            util.write_text(str(self.bound), digest(A) + "\n", mode=0o600)
+
+        with patch.object(self.svc, "_verify_physical", side_effect=changed):
+            self.assertFalse(self.svc.verify(out=quiet))
+        self.assertTrue(self.svc.verify(out=quiet))
+        self.bound.unlink()
+        self.target.unlink()
+        self.assertFalse(self.svc.verify(out=quiet))
+        self.assertTrue(state.read()[0]["killswitch"])
+
     def test_another_allowed_address_cannot_release_either_leg(self):
         self.lock()
         for ordinary, client in ((B, B), (A, B), (B, A)):

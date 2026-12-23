@@ -102,6 +102,27 @@ def rules(port, forbidden, *, closed=False, pending=None):
     return "\n".join(rows) + "\n"
 
 
+def browser_denials(active, forbidden, traps):
+    """Separate page and Service Worker SYNs from retries and unrelated IPv6."""
+    require(ROLE == "fence-chrome" and len(traps) == 3, "missing browser traps")
+    ports = []
+    for trap, host in zip(traps, (V6, LOOP, V6)):
+        endpoint = trap.getsockname()
+        require(endpoint[0] == host and 1024 <= endpoint[1] <= 65535
+                and trap.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1,
+                "inactive browser trap")
+        ports.append(endpoint[1])
+    page6, worker4, worker6 = ports
+    require(worker4 not in (active, forbidden) and worker6 != page6, "duplicate browser trap")
+    rows = []
+    for host, port, label in ((LOOP, forbidden, "page4"), (V6, page6, "page6"),
+                              (LOOP, worker4, "worker4"), (V6, worker6, "worker6")):
+        family = "inet" if host == LOOP else "inet6"
+        rows.append(f'block return out quick on lo0 {family} proto tcp from {host} to {host} '
+                    f'port = {port} group {GID} flags S/SA label "ng_vm_{label}"')
+    return "\n".join(rows) + "\n"
+
+
 @contextlib.contextmanager
 def isolated(port, forbidden):
     pf = pfrules.PF()
@@ -130,9 +151,10 @@ def isolated(port, forbidden):
                     "changed PF policy or token")
         used, active, pending = set(), None, None
 
-        def replace(next_gate, *, source=None, report=None, receipt=None):
+        def replace(next_gate, *, source=None, report=None, receipt=None, traps=()):
             nonlocal initial, active, pending
             verify()
+            require(not traps or (report is not None and ROLE == "fence-chrome"), "unexpected browser traps")
             next_active, next_pending = active, pending
             if report is not None:
                 # Narrow an existing listener allowance to one established
@@ -148,6 +170,7 @@ def isolated(port, forbidden):
                     f'port = {active} group {GID} flags S/SA label "ng_vm_new"\n'
                     f'block return out quick inet proto udp from any to {LOOP} port = {active} '
                     f'group {GID} label "ng_vm_offline_ice"\n'
+                    + (browser_denials(active, forbidden, traps) if ROLE == "fence-chrome" else "")
                     + rules(active, forbidden, closed=True, pending=pending))
             elif next_gate is None:
                 require(active is not None, "already sealed")
@@ -318,9 +341,12 @@ def applications(user, pf, verify, replace, gate, other, directory):
         require(not changes, "second live transition")
         changes.extend(value - n for value, n in zip(pf.packet_counts(labels), before))
 
-    def narrow(conn):
+    browser_labels = ("ng_vm_page4", "ng_vm_page6", "ng_vm_worker4", "ng_vm_worker6")
+
+    def narrow(conn, page6, worker4, worker6):
         checkpoint()
-        replace(None, report=conn)
+        replace(None, report=conn, traps=(page6, worker4, worker6))
+        require(not any(pf.packet_counts(browser_labels)), "direct attempts before WebSocket opening")
         report_socket.append(conn)
 
     def live_cut(conn, challenge, recheck):
@@ -333,9 +359,8 @@ def applications(user, pf, verify, replace, gate, other, directory):
                 "unexpected live socket")
         require(callable(recheck), "missing live signed client attribution")
         if ROLE == "fence-chrome":
-            hits = pf.packet_counts(("ng_vm_report", "ng_vm_new", "ng_vm_wrong",
-                                     "ng_vm_tcp6", "ng_vm_offline_ice"))
-            print("OBS browser while down: verdict/new SYN/direct IPv4/direct IPv6/new STUN port", hits, flush=True)
+            hits = pf.packet_counts(("ng_vm_report", "ng_vm_new", *browser_labels, "ng_vm_offline_ice"))
+            print("OBS browser while down: verdict/new SYN/page v4/v6/worker v4/v6/new STUN port", hits, flush=True)
             require(report_socket == [conn] and min(hits) > 0, "insufficient offline browser evidence")
         else:
             checkpoint()

@@ -1328,6 +1328,15 @@ class Service:
                 status = self._publish()
                 if self._approval:
                     self._approval.published(status, self.clock())
+                    # The scanner can invalidate the writer during rename.
+                    # Independent readers always check its live kernel lock.
+                    # Also correct the saved view before returning to callers.
+                    if ((status.get("egress_review") or {}).get("matched")
+                            and not self._approval.visible_stamp()):
+                        self._approval.retire(force=True)
+                        status = policy.restrict_enrolled(dict(status, flow_authorized=False,
+                                                              egress_review=policy.expired_review()))
+                        util.write_json(paths.STATUS, status, mode=0o644)
                 return status
         except Exception:
             # Even the first successful rename can precede a later I/O error.
@@ -1343,7 +1352,10 @@ class Service:
                       "phase": "degraded", "guard": {"check_error": str(exc)}, "observations": {}}
             util.write_json(paths.STATUS, status)
             return status
-        error = self._watch_error or self._config_error or (self._process_error if state["claude_block"] else None)
+        enrolled = self._enrolled_clients(state, guard)
+        error = self._watch_error or self._config_error
+        if state["claude_block"] or enrolled:
+            error = error or self._process_error
         if error:
             guard.update(check_error=error, observations={})
         elif guard["observations"].get("policy_key") != policy.config_key(self.cfg):
@@ -1392,6 +1404,10 @@ class Service:
         status["egress_review"] = egress_review.assess_snapshot(
             state, guard, self.cfg, target=registered[1], now=self.clock(), status=status,
             watch_stamp=self._watch_stamp)
+        if enrolled:
+            # This flag describes policy, not observed process termination.
+            status["target_process_policy"] = True
+            status = policy.restrict_enrolled(status)
         status["desktop_continuity"] = bool(self.direct_on(state) and continuity.enabled(self.cfg))
         status["continuity_pending"] = bool(
             status["desktop_continuity"] and status["phase"] == "unverified"
@@ -1404,6 +1420,7 @@ class Service:
             status["egress_review"] = egress_review.assess_snapshot(
                 state, guard, self.cfg, target=registered[1], now=self.clock(), status=status,
                 watch_stamp=None)
+            status = policy.restrict_enrolled(status)
             util.write_json(paths.STATUS, status, mode=0o644)
         return status
 
@@ -2182,6 +2199,7 @@ class Service:
     def verify(self, out=print):
         state = self.read_state()
         self._require_admin_mode(state)
+        registered = strict.registration(self.cfg)
         integ = self.integrity(state) if state["killswitch"] else None
         if integ is not None:
             integ["token_live"] = self.token_live()
@@ -2269,5 +2287,11 @@ class Service:
                 and policy.verified(obs, self.clock()), "自检结束时代理、路由、设置和规则一致，核验未过期")
         row(not guard["lockdown"], "没有自动防护锁定",
             "；".join(guard.get("reasons") or []) if guard["lockdown"] else "")
-        out("界面绿色只表示当前检查通过；真实停代理、睡眠唤醒、切换网络需另行验收（见 macos/ACCEPTANCE.md）。")
+        latest = strict.registration(self.cfg)
+        if (registered[0] is not None or latest[0] is not None or obs.get("enrollment_stamp")
+                or any(s.get("target_enrolled") or s.get("release_requires_target") for s in (state, current))):
+            row(registered == latest and self._config_stamp() == self._cfg_stamp
+                and egress_review.target_sample_matches(obs, self.cfg, registered, self.clock()),
+                "两次抽查均匹配指定出口，登记未变化")
+        out("本次自检不授权启动，无法证明下一条连接的公网出口。停代理、睡眠唤醒和切换网络需另行验收。")
         return all(rows) and not findings

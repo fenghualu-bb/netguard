@@ -29,7 +29,8 @@ def _saved_status(owner=0):
     if status and (status.get("egress_review") or {}).get("code") == "observed":
         stamp = status["observations"].get("watch_stamp")
         if not watch_lease.active(os.path.dirname(paths.STATUS), owner, stamp):
-            return dict(status, egress_review=policy.expired_review(), flow_authorized=False)
+            return policy.restrict_enrolled(dict(status, egress_review=policy.expired_review(),
+                                                 flow_authorized=False))
     return status
 
 
@@ -43,11 +44,16 @@ def print_status(status, out=print):
     phase = status.get("phase")
     label = {"initializing": "等待首次核验", "protected": "核验通过", "unverified": "出口待核验",
              "isolated": "隔离已核验", "degraded": "保护未完整核验", "off": "保护未全部开启"}
+    enrolled = status.get("target_process_policy") is True
+    if enrolled:
+        label["protected"] = "指定出口抽查匹配，末端未验证"
     out("  防护状态  " + label.get(phase, "未知"))
     info = status.get("egress_review") or policy.expired_review()
     out("  固定出口  " + info["headline"])
     out("  " + info["detail"])
     out("  " + info["next_step"])
+    if enrolled:
+        out("  进程策略  指定出口证据中断时，后台会尝试结束 Claude 和相关进程，可能丢失未保存的工作。")
     if guard.get("check_error"):
         out("  " + guard["check_error"])
     obs = status.get("observations") or {}
@@ -123,6 +129,8 @@ def print_status(status, out=print):
     if guard.get("grace_until") and guard["grace_until"] > time.time():
         out("  开机/登录/唤醒宽限期至 %s（期间中危异常不锁定）" % _fmt_time(guard["grace_until"]))
     findings = guard.get("last_findings") or []
+    if enrolled and not info["matched"] and not findings:
+        findings = [guard.get("check_error") or info["headline"]]
     out("  当前异常：" + ("；".join(findings) if findings else "无"))
     out("  白名单：%d 项   上次检查：%s" % (len(status.get("whitelist") or []), _fmt_time(guard.get("last_check"))))
     return 0

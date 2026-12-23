@@ -11,10 +11,11 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from client_fence import GID, ROLE, require, selected
 from desktop import BUNDLE
-from netguard import claude, paths, procs, state, watch_lease
+from netguard import claude, cli, paths, procs, state, watch_lease
 
 
 def _check_guest(user):
@@ -90,12 +91,25 @@ def verify_parent(user, proc, parent):
         svc._killer = None
         sweep()
         require(not sent and exact(), "matched process interrupted")
+        # Use the fixture clock, but the reader must find a real POSIX
+        # writer held by a different process. No synthetic lock result.
+        cached = Path(paths.STATUS).read_bytes()
+        with patch.object(cli.time, "time", now):
+            before = cli._saved_status()
+        require(before["target_process_policy"] and before["flow_authorized"]
+                and before["egress_review"]["matched"], "no initial reader evidence")
         probe.egress_ip = svc.cfg["whitelist"][1]
         require(svc.fast_egress_due() and svc._fast_finding is None and not svc._watch_stamp,
                 "other allowed exit retained permission")
+        with patch.object(cli.time, "time", now):
+            after = cli._saved_status()
+        require(after["phase"] == "unverified" and not after["flow_authorized"]
+                and not after["egress_review"]["matched"] and Path(paths.STATUS).read_bytes() == cached,
+                "reader still reports a stale approval")
         sweep()
         require(sent == [True] and proc.wait(timeout=5) == -signal.SIGKILL and fake.anchor_text == anchor,
                 "parent did not exit under the process-only veto")
+        print("PASS CLI reader rejected unchanged healthy file before signed parent exit", flush=True)
         print("PASS signed Desktop parent killed by independent process scan after another allowed "
               "fixture exit, watch withdrawn and service PF unchanged, simulated exit and inventory scope",
               flush=True)

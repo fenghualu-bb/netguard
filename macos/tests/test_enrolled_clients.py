@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from flow_fixture import fixed_service
-from netguard import config, paths, state, strict, util, watch_lease
+from netguard import cli, config, paths, policy, state, strict, util, watch_lease
 from netguard.service import ENFORCE_ISOLATED
 
 
@@ -51,6 +51,79 @@ class EnrolledClients(unittest.TestCase):
         self.assertFalse(current["claude_block"] or guard["lockdown"])
         self.assertEqual(self.anchor, self.fw.anchor_text)
         self.assertEqual(self.s.cfg["whitelist"], [A, B])
+
+    def test_allowed_b_is_not_a_positive_cli_or_published_flow_verdict(self):
+        self.start()
+        self.p.egress_ip = self.p.claude_ip = B
+        self.clock.advance(2)
+        self.s.tick()
+        result = self.s.write_status()
+        self.assertEqual(result["egress_review"]["code"], "mismatch")
+        self.assertFalse(result["flow_authorized"])
+        self.assertEqual(result["phase"], "unverified")
+        self.assertTrue(result["target_process_policy"])
+        with patch.object(cli.time, "time", self.clock):
+            saved = cli._saved_status()
+            lines = []
+            cli.print_status(saved, out=lines.append)
+        self.assertEqual(saved, result)
+        self.assertNotIn("核验通过", lines[0])
+        self.assertNotIn("当前异常：无", "".join(lines))
+        self.assertIn("尝试结束", "".join(lines))
+        self.sweep(block=True)
+        self.unchanged()
+        self.healthy()
+        fresh = self.s.write_status()
+        self.assertTrue(fresh["flow_authorized"] and fresh["target_process_policy"])
+        self.assertEqual(fresh["phase"], "protected")
+
+    def test_denied_enrolled_status_cannot_reuse_baseline_authorization(self):
+        self.start()
+        good = self.s.write_status()
+        for report in (None, {}, policy.expired_review(),
+                       dict(good["egress_review"], valid_until=self.clock()),
+                       dict(good["egress_review"], code="mismatch", matched=False)):
+            saved = dict(good, egress_review=report)
+            for entry in (saved, {k: v for k, v in saved.items() if k != "egress_review"}):
+                view = policy.status_view(entry, self.clock())
+                self.assertFalse(view["flow_authorized"])
+                self.assertEqual(view["phase"], "unverified")
+        self.assertTrue(good["flow_authorized"])
+        with patch.object(cli.time, "time", self.clock), patch.object(watch_lease, "active", return_value=False):
+            view = cli._saved_status()
+            self.assertFalse(view["flow_authorized"])
+            self.assertEqual(view["phase"], "unverified")
+
+    def test_enrolled_signal_error_is_visible_without_global_lock(self):
+        self.start()
+        self.s._retire_approval()
+        self.s._killer.side_effect = OSError()
+        self.sweep(block=True)
+        report = self.s.write_status()
+        self.assertEqual(report["phase"], "degraded")
+        self.assertIn("进程隔离", report["guard"]["check_error"])
+        self.assertFalse(report["flow_authorized"])
+        self.s._killer.side_effect = None
+        self.sweep(block=True)
+        self.healthy()
+        self.unchanged()
+
+    def test_losing_writer_at_the_end_of_publication_corrects_an_earlier_match(self):
+        self.start()
+        original = self.s._approval.published
+
+        def lost(status, now):
+            self.assertTrue(status["egress_review"]["matched"])
+            original(status, now)
+            self.s._approval.retire(force=True)
+
+        with patch.object(self.s._approval, "published", side_effect=lost):
+            result = self.s.write_status()
+        self.assertFalse(result["flow_authorized"] or result["egress_review"]["matched"])
+        self.assertEqual(result["phase"], "unverified")
+        self.assertEqual(result, util.read_json(paths.STATUS, None))
+        self.sweep(block=True)
+        self.healthy()
 
     def test_quick_missing_and_allowed_wrong_exit_remove_running_permission(self):
         self.start()

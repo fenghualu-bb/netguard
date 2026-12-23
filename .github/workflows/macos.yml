@@ -162,6 +162,27 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Verify enrolled release and PF restoration before install
+        if: >-
+          github.repository == 'fenghualu-bb/netguard' &&
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/codex/single-egress-independent-20261222'
+        timeout-minutes: 3
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(id -un)" = runner
+          test ! -e /Library/NetGuard
+          before=$(shasum -a 256 /etc/pf.conf /etc/hosts)
+          curl -qfsS -o /dev/null --retry 1 -m 15 https://www.apple.com/
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_RUN_ID,RUNNER_ENVIRONMENT,RUNNER_OS \
+            /usr/bin/python3 -IB macos/ci/pf_release_guest.py
+          test "$(shasum -a 256 /etc/pf.conf /etc/hosts)" = "$before"
+          curl -qfsS -o /dev/null --retry 1 -m 15 https://www.apple.com/
+          echo 'PASS release fixture restored ordinary HTTPS and unchanged PF configuration and hosts files'
       - name: Install, probe, rollback, boot re-apply, recover, uninstall
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

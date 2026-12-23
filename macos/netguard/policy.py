@@ -37,6 +37,26 @@ def expired_review():
 
 
 def status_view(status, now):
+    return restrict_enrolled(_review_view(status, now))
+
+
+def restrict_enrolled(status):
+    """The ordinary whitelist verdict cannot override the enrolled client hold.
+
+    Apply only after assessing the narrower review, both before publication
+    and after read-time expiry. Never change an isolation or issue a grant.
+    """
+    if not status or status.get("target_process_policy") is not True:
+        return status
+    info = status.get("egress_review")
+    if (status.get("phase") == "protected" and status.get("flow_authorized") is True
+            and isinstance(info, dict) and info.get("code") == "observed" and info.get("matched") is True):
+        return status
+    phase = status.get("phase")
+    return dict(status, flow_authorized=False, phase="unverified" if phase == "protected" else phase)
+
+
+def _review_view(status, now):
     view = _status_view(status, now)
     if view is None or "egress_review" not in view:
         return view

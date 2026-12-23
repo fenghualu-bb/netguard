@@ -622,8 +622,15 @@ struct NGStatus: Decodable {
 
     var hasObservedReview: Bool { egressReview?.code == .observed }
     var requiresTarget: Bool {
-        strict?.requiresTarget == true || (strict == nil && egressReview != nil)
+        targetProcessPolicy == true || strict?.requiresTarget == true || (strict == nil && egressReview != nil)
             || hasObservedReview || egressReview?.code == .mismatch
+    }
+
+    // A policy warning cannot establish that any process has exited.
+    func runningClientsAtRisk(at now: Double) -> Bool {
+        targetProcessPolicy == true && (phase == "protected" || phase == "unverified")
+            && guardInfo?.lockdown == false && claudeBlock == false
+            && targetUnconfirmed(at: now)
     }
 
     func targetUnconfirmed(at now: Double) -> Bool {
@@ -675,6 +682,7 @@ struct NGStatus: Decodable {
     var exit_check: String?
     var status_version: Int?
     var flow_authorized: Bool?
+    var targetProcessPolicy: Bool?
     var phase: String?
     var verification_ttl: Double?
 
@@ -840,6 +848,7 @@ struct NGStatus: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case status_version, flow_authorized, strict, exit_check
+        case targetProcessPolicy = "target_process_policy"
         case egressReview = "egress_review"
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
@@ -1106,7 +1115,12 @@ final class Model: ObservableObject {
     var strictConfigured: Bool { status?.strictConfigured == true }
     var egressReview: EgressReview { status?.review(at: Date().timeIntervalSince1970) ?? .missing }
 
+    var runningClientsAtRisk: Bool {
+        status?.runningClientsAtRisk(at: Date().timeIntervalSince1970) == true
+    }
+
     var targetHold: Bool {
+        if runningClientsAtRisk { return true }
         guard let s = status, s.phase == "protected", s.guardInfo?.lockdown == false,
               s.claudeBlock == false else { return false }
         return s.targetUnconfirmed(at: Date().timeIntervalSince1970)
@@ -1123,6 +1137,7 @@ final class Model: ObservableObject {
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
         if strictState == .blocked { return "已请求阻断" }
         if timeoutProgress != nil { return "隔离复核中" }
+        if runningClientsAtRisk { return egressReview.code == .mismatch ? "出口不符" : "可能退出" }
         if reviewingDNS { return "主站解析待复核" }
         if checkingContinuity { return "出口未确认" }
         if reviewingTimeout { return "出口复核中" }
@@ -1161,6 +1176,9 @@ final class Model: ObservableObject {
     var resolution: String {
         guard let s = status, let g = s.guardInfo else { return "等待后台返回状态。" }
         if strictState == .blocked || strictState == .unknown { return strictState.message }
+        if runningClientsAtRisk {
+            return "后台会尝试结束 Claude 和相关进程。请等指定出口重新核验通过后再打开。"
+        }
         if reviewingDNS {
             let session = sample.mainRunning == true ? "当前会话未隔离。" : ""
             let note = s.exitsVerified && s.freshObservation(at: Date().timeIntervalSince1970)
@@ -1237,6 +1255,7 @@ final class Model: ObservableObject {
         if s.realip == true { return "真实 IP 模式：Claude 已隔离" }
         if s.claudeBlock == true { return "Claude 已隔离" }
         if s.guardInfo?.enabled == false { return "自动防护已关闭" }
+        if runningClientsAtRisk { return resolution }
         if checkingContinuity || reviewingTimeout { return resolution }
         if s.phase == "unverified" { return s.guardInfo?.last_findings?.first ?? "当前出口尚未通过核验" }
         let f = s.guardInfo?.last_findings ?? []
@@ -1260,6 +1279,7 @@ final class Model: ObservableObject {
         if strictState == .blocked { return "已请求阻断整机公网" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
+        if runningClientsAtRisk { return egressReview.headline + " · Claude 可能退出" }
         if reviewingDNS { return (reviewDetail ?? "出口未确认") + " · 暂停启动" }
         if checkingContinuity {
             let session = sample.mainRunning == true ? "保留桌面会话" : "暂停启动 Claude"
@@ -2074,7 +2094,7 @@ struct ProtectionCard: View {
                 Text(model.summaryTitle).font(.callout).foregroundStyle(Color.primary.opacity(0.8))
                     .lineLimit(2).help(model.summaryTitle)
             }
-            if model.overall == .stale || model.reviewingTimeout || model.checkingContinuity {
+            if model.overall == .stale || model.runningClientsAtRisk || model.reviewingTimeout || model.checkingContinuity {
                 Text(model.headline).font(.callout).foregroundStyle(quietText)
                     .lineLimit(3).help(model.headline)
             } else {
@@ -2175,6 +2195,8 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
         claude = ("主站地址异常", .bad)
     } else if !proxyOK {
         claude = ("代理待核实", .warn)
+    } else if s?.runningClientsAtRisk(at: now) == true {
+        claude = ("可能退出", .warn)
     } else if reviewing || retrying || s?.targetUnconfirmed(at: now) == true {
         claude = ("暂停启动", .warn)
     } else if s?.phase == "protected" && s?.flow_authorized != true {
@@ -2629,7 +2651,10 @@ struct EgressReviewCard: View {
             Text(review.detail).font(.callout).fixedSize(horizontal: false, vertical: true)
             Text(review.nextStep).font(.callout).foregroundStyle(quietText)
                 .fixedSize(horizontal: false, vertical: true)
-            if model.targetHold || (model.status?.phase == "protected" && review.code != .observed) {
+            if model.status?.targetProcessPolicy == true {
+                Text("指定出口证据中断时，后台会尝试结束 Claude、助手和更新程序。请及时保存工作。普通浏览器不在此进程策略范围内。")
+                    .font(.callout).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true)
+            } else if model.targetHold || (model.status?.phase == "protected" && review.code != .observed) {
                 Text("NetGuard 已暂停启动 Claude，等待普通和 Claude 出口同时匹配登记地址。")
                     .font(.callout).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true)
             }
@@ -3715,7 +3740,8 @@ struct MenuHeader: View {
         if model.strictState == .blocked || model.strictState == .unknown {
             Text(model.strictState == .blocked ? "请查看监控台的旧版出口限制。恢复网络可能改变出口，现有 Claude 锁定保留。" : model.strictState.message)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-        } else if model.overall == .stale || model.lockCause != nil || model.reviewingTimeout || model.checkingContinuity {
+        } else if model.overall == .stale || model.lockCause != nil || model.runningClientsAtRisk
+                    || model.reviewingTimeout || model.checkingContinuity {
             Text(model.overall == .stale ? model.headline : model.resolution)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         } else {

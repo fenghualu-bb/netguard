@@ -192,6 +192,26 @@ struct StatusTests {
         let registered = strict(["mode": "off", "enrolled": true, "enrollment_stamp": "1-2-3-4"])
         let preview: [String: Any] = ["strict": registered, "observations": pair, "exit_check": "both",
                                       "whitelist": ["203.0.113.0/24", "203.0.113.8"], "egress_review": observed]
+        let supervised = preview.merging(["target_process_policy": true]) { _, v in v }
+        try expect(.ok, supervised, launchable: true)
+        precondition(!model.runningClientsAtRisk && !model.targetHold)
+        model.status?.checkWriter { _ in false }
+        precondition(model.runningClientsAtRisk && !model.canLaunchClaude)
+        precondition(model.headline.contains("尝试结束") && model.summaryTitle.contains("可能退出"))
+        for reason in ["unavailable", "mismatch"] {
+            let lost = observed.merging(["matched": false, "code": reason, "headline": "等待出口"]) { _, v in v }
+            let change: [String: Any] = ["egress_review": lost, "phase": "unverified",
+                                         "flow_authorized": false, "claude": ["main_running": true]]
+            try expect(.warn, supervised.merging(change) { _, v in v })
+            precondition(model.runningClientsAtRisk && model.targetHold && !model.canLaunchClaude)
+            precondition(model.summaryTitle.contains("可能退出") && model.resolution.contains("尝试结束"))
+            precondition(model.badge == (reason == "mismatch" ? "出口不符" : "可能退出"))
+            precondition(chainNodes(model.status, overall: .warn).last?.detail == "可能退出")
+            try expect(.bad, supervised.merging(["phase": "isolated", "claude_block": true,
+                                                 "flow_authorized": false]) { _, v in v },
+                       guardChanges: ["lockdown": true])
+            precondition(!model.runningClientsAtRisk && !model.targetHold)
+        }
         try expect(.ok, preview, launchable: true)
         precondition(model.status?.launchReady(at: now + 14) == true)
         precondition(model.status?.launchReady(at: now + 15) == false)
@@ -382,6 +402,9 @@ struct StatusTests {
         }
         let review: [String: Any] = ["phase": "unverified", "flow_authorized": false,
                                      "timeout_review_until": now + 20, "quick_checks": reviewHistory]
+        try expect(.warn, supervised.merging(review) { _, v in v })
+        precondition(model.reviewingTimeout && model.runningClientsAtRisk)
+        precondition(!model.summaryTitle.contains("保留") && model.headline.contains("尝试结束"))
         try expect(.warn, review)
         precondition(model.reviewingTimeout && model.badge == "出口复核中")
         precondition(model.summaryTitle.contains("暂停启动") && !model.summaryTitle.contains("保留"))
