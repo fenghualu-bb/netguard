@@ -54,11 +54,16 @@ class Inspector:
     def because(why):
         return "（%s）" % why if why else ""
 
-    def observe(self, state, integ=None, require=False, *, review=None, continuity=False, strict_pair=None):
+    def observe(self, state, integ=None, require=False, *, review=None, continuity=False, strict_pair=None,
+                on_mismatch=None):
         f = []
         obs = {"checked_at": int(self.clock())}
         cfg = self.cfg
         wl = cfg["whitelist"]
+        if on_mismatch is not None and (require or review is not None or strict_pair is not None
+                                        or state["claude_block"] or state.get("pending") or "strict" in state
+                                        or (state["killswitch"] and not isinstance(integ, dict))):
+            raise ValueError("early mismatch reporting requires a routine, non-isolated inspection")
         if continuity and (require or review or state["claude_block"] or policy.check_ordinary(cfg)
                            or cfg["require_claudeguard"] or not cfg["require_global_mode"]):
             raise ValueError("continuity is limited to routine desktop checks")
@@ -113,6 +118,10 @@ class Inspector:
                 f.append(events.finding("unverified", "普通出口未取得%s，保持锁定" % self.because(why)))
             if ordinary and ip and wl and not obs["egress_ok"]:
                 f.append(events.finding("egress", "普通出口 %s 不在白名单" % ip))
+                if on_mismatch is not None:
+                    # The service can isolate synchronously. Re-read the isolation bit
+                    # before any further network probe, then finish the local checks.
+                    on_mismatch(f[-1], obs)
             isolated = bool(state.get("claude_block"))
             if isolated and not state.get("killswitch"):
                 cip, cwhy = None, "锁定期间断网保护未开启，暂停 Claude 出口核验"
@@ -151,6 +160,8 @@ class Inspector:
                 f.append(events.finding("unverified", "claude.ai 出口未取得%s，保持锁定" % self.because(cwhy)))
             if cip and wl and not obs["claude_egress_ok"]:
                 f.append(events.finding("egress_claude", "claude.ai 出口 %s 不在白名单" % cip))
+                if on_mismatch is not None and not isolated:
+                    on_mismatch(f[-1], obs)
         cores = self.probes.find_core()
         fl = self.probes.proxy_config(cores)
         identity = self.identity(cores, fl)

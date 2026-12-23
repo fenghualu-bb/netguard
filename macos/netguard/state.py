@@ -4,6 +4,7 @@ Writers hold StateLock. Older releases and the shell recovery tool have two
 files. Read the old guard only for a legacy snapshot; from then on guard.json
 is a compatibility export and never a second vote on whether to allow traffic.
 """
+import contextlib
 import copy
 import ipaddress
 import json
@@ -129,7 +130,7 @@ def decode(data):
     return state, view
 
 
-def commit(state, guard, *, flow_grant=None, resampling=False):
+def _publish(state, guard, flow_grant, resampling):
     if flow_grant is not None and (guard.get("observations") or {}).get("continuity_pending"):
         raise SnapshotError("出口未确认期间不能授权新连接")
     if "timeout_review_until" in state and flow_grant is not None:
@@ -140,7 +141,32 @@ def commit(state, guard, *, flow_grant=None, resampling=False):
     if resampling and flow_grant is None:
         snapshot["resampling"] = True
     util.write_json(paths.STATE, snapshot)
+
+
+def _export(guard):
     try:
         util.write_json(paths.GUARD, guard)
     except OSError as exc:
         util.log("兼容状态副本更新失败：%s" % exc, "state")
+
+
+def commit(state, guard, *, flow_grant=None, resampling=False):
+    _publish(state, guard, flow_grant, resampling)
+    _export(guard)
+
+
+@contextlib.contextmanager
+def committed_restriction(state, guard):
+    """Allow only immediate enforcement between a restrictive commit and its copy.
+
+    The caller retains StateLock throughout. A crash inside this block
+    leaves the authoritative snapshot blocked with no grant and a pending
+    rule repair. Never use this path for release or ordinary publication.
+    """
+    if state.get("claude_block") is not True or state.get("rules_fp") is not None:
+        raise SnapshotError("进程隔离前必须先提交限制并标记规则待核对")
+    _publish(state, guard, None, False)
+    try:
+        yield
+    finally:
+        _export(guard)

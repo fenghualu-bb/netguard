@@ -33,6 +33,13 @@ class ProtocolTests(unittest.TestCase):
         result,calls,_=self.exchange(b'{"version":1,"action":"release"}\n')
         self.assertTrue(result['ok']);self.assertEqual(calls,['release'])
 
+    def test_duplicate_fields_do_not_qualify_as_an_exact_request(self):
+        for payload in (b'{"version":0,"version":1,"action":"release"}\n',
+                        b'{"version":1,"action":"other","action":"release"}\n'):
+            result, calls, _ = self.exchange(payload)
+            self.assertFalse(result['ok'])
+            self.assertFalse(calls)
+
     def test_other_actions_extra_args_and_malformed_requests_are_rejected(self):
         requests=[b'not json\n',b'[]\n',b'{"version":true,"action":"release"}\n',
                   b'{"version":2,"action":"release"}\n',b'{"version":1,"action":"release","uid":0}\n',
@@ -159,6 +166,69 @@ class SocketTests(unittest.TestCase):
             self.assertFalse(result['ok']);self.assertIn(control.CALLER_REFUSED,result['output'])
         finally:worker.join(4);server.close()
         self.assertEqual(calls,[])
+
+    def test_refusal_finished_before_write_retains_reason_without_retry(self):
+        closed = threading.Event()
+        execute = mock.Mock()
+        server = control.Server(path=self.path, uid_reader=os.getuid, directory_check=lambda p: None,
+                                executor=execute)
+        server.start()
+
+        def serve_one():
+            connection, _ = server.listener.accept()
+            server.handle(connection)
+            closed.set()
+
+        def after_close(_):
+            self.assertTrue(closed.wait(12))
+            return 0
+
+        worker = threading.Thread(target=serve_one)
+        worker.start()
+        try:
+            result = control.request_release(path=self.path, directory_check=lambda p: None,
+                                             credentials=after_close)
+            self.assertIs(result['ok'], False)
+            self.assertIn(control.CALLER_REFUSED, result['output'])
+            self.assertEqual(result['code'], 2)
+            execute.assert_not_called()
+            self.assertIsNone(server.last_request)
+        finally:
+            worker.join(4)
+            server.close()
+        self.assertFalse(worker.is_alive())
+
+    def request(self, payload, write_error=None):
+        flags = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=os.getuid())
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.sendall.side_effect = write_error
+        conn.recv.side_effect = [payload, b'']
+        with mock.patch.object(pathlib.Path, 'lstat', return_value=flags), \
+                mock.patch.object(control.socket, 'socket', return_value=conn) as create:
+            try:
+                return control.request_release(path=self.path, credentials=lambda _: 0,
+                                               directory_check=lambda _: None)
+            finally:
+                create.assert_called_once()
+                conn.connect.assert_called_once()
+                conn.sendall.assert_called_once_with(b'{"version":1,"action":"release"}\n')
+
+    def test_failed_write_can_only_return_a_complete_negative_reply(self):
+        result = self.request(b'{"ok":false,"code":2,"output":"denied"}\n', BrokenPipeError())
+        self.assertEqual(result, dict(ok=False, code=2, output="denied"))
+        for payload in (b'', b'{"ok":false', b'{"ok":true,"code":0,"output":"accepted"}\n',
+                        b'{"ok":false,"code":0,"output":"accepted"}\n'):
+            with self.assertRaises(control.ControlError):
+                self.request(payload, BrokenPipeError())
+
+    def test_unconfirmed_reply_cannot_indicate_success_even_after_write(self):
+        for payload in (b'{"ok":true}\n', b'{"ok":true,"code":1,"output":"denied"}\n',
+                        b'{"ok":false,"ok":true,"code":0,"output":"ambiguous"}\n',
+                        b'{"ok":true,"code":false,"output":"invalid"}\n',
+                        b'{"ok":true,"code":0,"output":null}\n'):
+            with self.assertRaises(control.ControlError):
+                self.request(payload)
 
 
 class CallerTests(unittest.TestCase):

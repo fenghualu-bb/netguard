@@ -536,12 +536,12 @@ class Service:
     def inspector(self):
         return Inspector(self.cfg, self.probes, self.pf, self.clock)
 
-    def observe(self, state, integ=None, require=False):
-        return self.inspector().observe(state, integ, require)
+    def observe(self, state, integ=None, require=False, on_mismatch=None):
+        return self.inspector().observe(state, integ, require, on_mismatch=on_mismatch)
 
-    def _confirm_outage(self, state, obs, findings):
+    def _confirm_outage(self, state, obs, findings, just_restricted=False):
         """A tunnel can disappear during HTTPS, after the initial route read."""
-        if (not self.direct_on(state) or state["claude_block"]
+        if (not self.direct_on(state) or (state["claude_block"] and not just_restricted)
                 or not obs.get("path_changed") or not obs.get("proxy_up")
                 or not any(f["key"] == "tun" for f in findings)):
             return False
@@ -708,13 +708,27 @@ class Service:
             integ = self.ensure_rules(state) if state["killswitch"] else None
             prefer_session = (continuity.eligible(state, guard, self.cfg)
                               and not self._config_error and not self._timeout_recovery)
+
+            # A later probe or helper inventory can block or throw. A definite
+            # veto must already be durable, even during an otherwise fresh grant.
+            # Only this routine check holds StateLock and can supply the hook.
+            def veto(finding, sample):
+                guard.update(last_check=int(self.clock()), last_findings=[finding["text"]],
+                             observations=dict(sample), duration=round(self.clock() - started, 1))
+                self._lock(state, guard, [finding])
+
+            report = (veto if guard["enabled"] and not guard["lockdown"] and not state["claude_block"]
+                      and not state["pending"] and "strict" not in state and not self._timeout_recovery else None)
             if self._timeout_recovery:
                 findings, obs = self.observe(state, integ, require=True)
             elif prefer_session:
-                findings, obs = self.inspector().observe(state, integ, continuity=True)
+                findings, obs = self.inspector().observe(state, integ, continuity=True, on_mismatch=report)
             else:
-                findings, obs = self.observe(state, integ)
-            self._confirm_outage(state, obs, findings)
+                findings, obs = self.observe(state, integ, False, report)
+            restricted = report is not None and state["claude_block"]
+            # Preserve evidence of a simultaneous tunnel outage even if the
+            # first finding already isolated the client during this sample.
+            self._confirm_outage(state, obs, findings, restricted)
             self._watch_error = None
             guard["check_error"] = self._config_error
             # Do not wait for background DNS or extra I/O to act on a bad exit.
@@ -745,6 +759,16 @@ class Service:
             if (prefer_session and self._direct.pending
                     and (was_waiting or guard.get("watchdog_verified"))):
                 obs["dns_pending"] = True
+            if restricted:
+                # Keep all additional findings. Do not issue a second trigger,
+                # reuse the pre-isolation integrity result or reach a grant path.
+                if state["killswitch"]:
+                    obs["integrity"] = dict(self.integrity(state), token_live=self.token_live())
+                obs.pop("watch_stamp", None)
+                self._lock_reasons(guard, findings)
+                guard.update(observations=obs, last_findings=guard["reasons"])
+                snapshots.commit(state, guard)
+                return guard
             if prefer_session and continuity.missing(state, obs) and not findings:
                 # Re-read local enforcement after blocking I/O. A missed exit
                 # never excuses a missing tunnel, changed identity or broken pf.
@@ -992,8 +1016,9 @@ class Service:
         # for DNS. A failed/crashed load leaves a repairable, invalid fingerprint.
         before = dict(state) if check_base else None
         state.update(claude_block=True, rules_fp=None)
-        snapshots.commit(state, guard)
-        killed = self.kill_claude()
+        # A second fsync for the legacy guard copy must not delay signals.
+        with snapshots.committed_restriction(state, guard):
+            killed = self.kill_claude()
         if before:
             # Never let the isolation reload hide a broken baseline. A failed
             # read cancels recovery only, it must not interrupt enforcement.
@@ -1010,17 +1035,20 @@ class Service:
             complete = False
         return killed, bool(complete)
 
+    @staticmethod
+    def _lock_reasons(guard, findings):
+        if any(f["key"] in policy.MANUAL for f in findings):
+            guard["manual_required"] = True
+        guard.update(reasons=[f["text"] for f in findings], reason_codes=sorted({f["key"] for f in findings}))
+
     def _lock(self, state, guard, findings, *, check_base=False):
         self._timeout_recovery = None
         if self.direct_on(state) and any(f["key"] == "proxy_down" for f in findings):
             # The fast veto can arrive before the resolver has seen the outage.
             self._direct.paused = True
             domains.invalidate(state)
-        if any(f["key"] in policy.MANUAL for f in findings):
-            guard["manual_required"] = True
-        guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1,
-                     reasons=[f["text"] for f in findings], reason_codes=sorted({f["key"] for f in findings}),
-                     last_verified=0)
+        self._lock_reasons(guard, findings)
+        guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1, last_verified=0)
         killed, complete = self._restrict(state, guard, check_base=check_base)
         result = "隔离规则已核对" if complete else "网络隔离未完整核验，保留进程限制"
         if self._process_error:

@@ -89,7 +89,7 @@ jobs:
     name: Native Claude Code and process sandbox (no system extension)
     # Exercise Apple Silicon on the independent CLI job without adding a matrix
     # or putting the PF job behind an additional ARM runner.
-    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-independent-20261222' && 'macos-15' || 'macos-15-intel' }}
+    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-compatible-20261223' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -105,7 +105,7 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
-       github.ref == 'refs/heads/codex/single-egress-independent-20261222')
+       github.ref == 'refs/heads/codex/single-egress-compatible-20261223')
     runs-on: macos-15-intel
     timeout-minutes: 14
     steps:
@@ -122,7 +122,7 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
-       github.ref == 'refs/heads/codex/single-egress-independent-20261222')
+       github.ref == 'refs/heads/codex/single-egress-compatible-20261223')
     runs-on: macos-15-intel
     timeout-minutes: 12
     steps:
@@ -153,7 +153,7 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: sudo -E bash macos/ci/integration.sh
       - name: NetGuard logs on failure
-        if: failure() && github.ref != 'refs/heads/codex/single-egress-independent-20261222'
+        if: failure() && github.ref != 'refs/heads/codex/single-egress-compatible-20261223'
         run: |
           sudo cat /Library/NetGuard/netguard.log /Library/NetGuard/daemon.err.log 2>/dev/null | tail -n 200 || true
           sudo /sbin/pfctl -a 'com.apple/zz.NetGuard' -sr 2>/dev/null || true

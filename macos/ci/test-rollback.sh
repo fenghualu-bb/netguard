@@ -5,7 +5,7 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
    [ "${RUNNER_OS:-}" != macOS ] || [ -z "${GITHUB_RUN_ID:-}" ] ||
    [ "${GITHUB_EVENT_NAME:-}" != push ] || [ "$EUID" -eq 0 ] ||
    { [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] &&
-     [ "${GITHUB_REF:-}" != refs/heads/codex/single-egress-independent-20261222 ]; } ||
+     [ "${GITHUB_REF:-}" != refs/heads/codex/single-egress-compatible-20261223 ]; } ||
    [ "$(id -un)" != runner ] || [ -e /Library/NetGuard ] || [ -e /Applications/NetGuard.app ]; then
     echo 'Requires an empty hosted Mac.' >&2
     exit 2
