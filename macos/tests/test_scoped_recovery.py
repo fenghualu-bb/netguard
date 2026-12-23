@@ -16,7 +16,7 @@ RESET = quick.Sample(interrupted=True, reason="连接中断")
 
 class SharedWindow(unittest.TestCase):
     def run_round(self, case, valid=True):
-        return case.run(whitelist=[A], shared_window=True, stagger=.65, rescue=True, valid=valid)
+        return case.run(whitelist=[A], shared_window=True, rescue=True, valid=valid)
 
     def test_response_body_is_not_cut_off_at_first_midpoint(self):
         class SlowBody(Schedule):
@@ -33,8 +33,17 @@ class SharedWindow(unittest.TestCase):
         self.assertAlmostEqual(old.now, 1.8)
         new = SlowBody()
         self.assertEqual(self.run_round(new), MATCH)
-        self.assertEqual(new.requests, [(0, 3.5), (.65, 4)])
+        self.assertEqual(new.requests, [(0, 3.5), (.15, 4)])
         self.assertLess(new.now, 4)
+
+    def test_early_reset_does_not_trim_the_other_connection(self):
+        case = Schedule((.4, RESET), (2.16, MATCH))
+        self.assertEqual(self.run_round(case), MATCH)
+        self.assertEqual(case.requests, [(0, 3.5), (.15, 4)])
+        self.assertNotIn("transfer", case.stats)
+        case = Schedule((3.4, quick.Sample(timed_out=True)), (3.45, MATCH))
+        self.assertEqual(self.run_round(case), MATCH)
+        self.assertLess(case.now, 4)
 
     def test_stall_never_borrows_time_from_next_round(self):
         case = Schedule((8, MATCH), (9, MATCH))
@@ -46,7 +55,7 @@ class SharedWindow(unittest.TestCase):
         self.assertEqual(case.now, 2)
 
     def test_fast_paths_and_negative_evidence(self):
-        one = Schedule((.35, MATCH))
+        one = Schedule((.12, MATCH))
         self.assertEqual(self.run_round(one), MATCH)
         self.assertEqual(len(one.requests), 1)
         for risk in (CUT, quick.Sample(ip=OUT), quick.Sample(ip=B), quick.Sample(changed=True)):

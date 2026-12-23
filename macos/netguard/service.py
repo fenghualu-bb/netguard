@@ -1342,7 +1342,7 @@ class Service:
             # Keep the short legacy schedule for direct/continuity policies.
             shared = (not self.direct_on(state) and self.cfg["proxy_down"] == "block")
             result = quick.check(attempt, allowed, still_valid=still_valid, stats=stats, rescue=True,
-                                 shared_window=shared, stagger=.65 if shared else .15)
+                                 shared_window=shared)
             if not result.interrupted or result.ip or initializing:
                 stats.pop("transfer", None)
             # A wrong IP is decisive even when the next observation is fine.
