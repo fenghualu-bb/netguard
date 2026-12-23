@@ -1,4 +1,8 @@
-# 本地变更记录
+# Windows 变更记录
+
+[跨平台更新日志](../CHANGELOG.md) · [Windows 部署](WINDOWS.md) · [验证记录](VALIDATION.md)
+
+以下记录仅适用于 Windows 版。macOS 使用独立的版本编号。
 
 ## 1.3.5 — 2026-11-11
 

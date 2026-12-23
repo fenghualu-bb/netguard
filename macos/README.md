@@ -1,25 +1,32 @@
 # NetGuard for macOS
 
-> **2.0 开发版**。[一次性 macOS 虚拟机](https://github.com/fenghualu-bb/netguard/actions/runs/50004283068)已通过真实 pf 集成。另有[应用级保护测试版](extension/README.md)，单独构建，未启用，尚未完成签名和真实流量验收。见[重构记录](REFACTOR.md)。
+[项目主页](../README.md) · [安装准备](#前提) · [日常命令](#日常命令) · [验收清单](ACCEPTANCE.md) · [更新日志](../CHANGELOG.md)
 
-Windows 版 NetGuard 的 macOS 适配版：给 Claude 用的**断网保护（kill switch）+ 出口守护 + 锁定**，配菜单栏图标和工作台窗口。
+**[2.0.0-dev-mac](https://github.com/fenghualu-bb/netguard/releases/tag/v2.0.0-dev-mac) · 源码预发行**　适用于 macOS 13 及以上的 Apple 芯片与 Intel 设备。
 
-默认安装用 macOS 自带的 **pf 防火墙**实现，**不需要** Apple 开发者账号、签名、系统扩展、VPN 描述文件，也不需要关闭 SIP。
+NetGuard 通过菜单栏和工作台显示代理、出口与隔离状态。默认安装使用 macOS 自带的 pf 防火墙和后台服务。无需 Apple 开发者账号或关闭 SIP，也不会安装 VPN 描述文件。[实验性系统扩展](extension/README.md)单独构建，默认不加载。
 
-> **断网急救（不需要网络，也不需要 Codex）**
-> 1. 双击“应用程序”文件夹里的 **NetGuard 紧急恢复**，输入登录密码；或
-> 2. 打开“终端”，运行 `sudo /Library/NetGuard/bin/netguard-recover`；或
-> 3. NetGuard 文件都没了也能用：`sudo pfctl -a com.apple/zz.NetGuard -F rules`
->
-> 这三种方式都只移除 NetGuard 自己的规则。重启电脑**不会**解决“断网保护拦住了网络”的问题，因为后台开机后会重新加载规则。断网时请用上面的方法，**不要恢复出厂**。
+> [!WARNING]
+> 开启断网保护、切网和使用紧急恢复都可能中断网络或改变流量路径。先保存工作，关闭 Claude、浏览器和其他联网应用。核对代理出口后再使用敏感应用。
 
----
+## 已安装的用户
 
-## 固定出口预检（测试分支）
+普通用户可以用以下命令查看版本和当前状态。输出可能包含 IP 和本机路径，公开前请脱敏。
 
-本分支提供 [只读预检和旧策略恢复](STRICT.md)。安装后可用普通用户执行 `netguard preflight`。
-首次启用旧整机策略的路径已经移除。只读检查不接管网络，不改变已有白名单、隔离、例外或授权。
-即使两个检测页都返回指定地址，也不能证明代理最后一跳只会从这个地址转发。下文描述已有防护的范围。
+```bash
+/Library/NetGuard/bin/netguard version
+/Library/NetGuard/bin/netguard status
+```
+
+**仅 Claude 被锁定。** 先看保护记录，区分最初锁定原因与当前检测结果。确认登记地址、代理和规则恢复后，按提示选择“核验并解锁”。升级不会自动清除旧锁。
+
+**整机无法访问公网。** 先确认代理内核和 TUN 已运行。只有在确实需要移除 NetGuard 限制时，才使用“应用程序”里的“NetGuard 紧急恢复”。终端备用入口为 `sudo /Library/NetGuard/bin/netguard-recover`。恢复工具无需联网，会移除 NetGuard 保护并可能暴露真实 IP。请先阅读[恢复边界](STRICT.md)。
+
+## 固定出口预检
+
+可以用普通用户执行 `/Library/NetGuard/bin/netguard preflight` 查看已有证据。它不发起新的联网探测，也不会更改网络、白名单或授权。旧整机强制模式不再提供首次开启入口。参见[预检与旧策略恢复](STRICT.md)。
+
+两个检测页都返回指定地址，也不能保证服务商将所有连接从该地址转发。
 
 ## 它做什么
 
@@ -32,7 +39,7 @@ Windows 版 NetGuard 的 macOS 适配版：给 Claude 用的**断网保护（kil
 | 宽限期 | 开机、登录、睡眠唤醒后 180 秒内，中危异常（内核/TUN/ClaudeGuard 还没起来）只记录一条，不锁定；高危异常照常锁定。与 Windows 1.3.5 相同。 |
 | 关机锁定自动解除 | 关机或重启时，macOS 会先退出 FlClash 和 ClaudeGuard，再停止 NetGuard 后台，后台因此会在关机过程中触发一次锁定。如果这次锁定**只由中危异常引起**，并且发生在本次开机前 10 分钟内，开机后后台会反复做与“解除锁定”完全相同的检查（两个出口都在白名单、断网规则完整、内核和 TUN 正常、ClaudeGuard 在运行），全部通过才自动解除，并留下记录。高危锁定（出口不在白名单、规则不完整）仍然必须手动解除。 |
 | 真实 IP 模式 | 工作台里有三步向导（与 Windows 相同）：隔离 Claude → 处理你的事情 → 核对出口回到白名单后退出。 |
-| 局域网 DNS | 默认 `auto`：开启断网保护时先**拦截**发往路由器的 DNS（与 Windows 相同）；如果这台 Mac 的系统 DNS 就是路由器、拦了就无法解析，则自动放行并记录。之后换了 Wi‑Fi、DNS 变得不可用时，后台也会自动放行，**绝不让你失去 DNS**。 |
+| 局域网 DNS | 默认 `auto`：开启断网保护时先**拦截**发往路由器的 DNS（与 Windows 相同）；如果这台 Mac 的系统 DNS 就是路由器、拦了就无法解析，则自动放行并记录。之后换了 Wi‑Fi、DNS 变得不可用时，后台也会自动放行，避免持续阻断局域网解析。 |
 | 代理断开时（可选） | 默认“整机断网”。可改为“允许直连”：代理一断，浏览器等程序用真实 IP 正常上网；Claude 在第一次发现时就被隔离（开机宽限期内也一样，后台每 3 秒看一次 TUN），代理恢复且全部检查通过后自动解除。Anthropic 官方网段和 Claude 其他已知地址（静态资源、CDN、用户内容、统计上报，表 `ng_direct`，代理正常时每 10 分钟经代理用 DoH 解析，断开后保留缓存并暂停更新）不走代理一律拒绝；同时核对 claude.ai 等主站仍解析在 Anthropic 网段内，不在就加入拦截表并锁定。见下方“代理断开时允许直连”。 |
 | 退出后清理（来自 ClaudeExitGuard） | Claude 桌面版退出后，结束它留下的辅助进程、内置 Claude Code 和它们启动的子进程；默认也结束单独运行的 Claude Code（`claude_cleanup`：`full` / `desktop` / `off`）。先 SIGTERM，1 秒后仍在再 SIGKILL，每次发信号前核对 PID、启动时间和程序路径，防止误杀复用了 PID 的其他程序；桌面版运行时一律放行；更新程序 ShipIt 不打断；只处理当前桌面用户自己的进程。菜单栏会弹出约 12 秒的提醒并播放提示音，保护记录里有一条“清理 Claude 残留”。 |
 | 识别 Claude | 按内核报告的程序真实路径识别（不看命令行文字，参数里写什么都骗不过），再沿真实进程树跟踪子孙进程。进程表直接从内核读取（libproc），读一次约 3 毫秒，比启动一次 `ps`（约 25 毫秒）省得多。 |
@@ -43,33 +50,35 @@ Windows 版 NetGuard 的 macOS 适配版：给 Claude 用的**断网保护（kil
 
 ## 如何降低网络中断风险
 
-本项目最初就是因为一次失败的尝试：某个断网方案让 Mac “连得上 Wi‑Fi 但什么都打不开、重启也没用”，最后只能恢复出厂。这种情况通常是下面几种原因之一。针对每一种的防护如下：
+Wi-Fi 已连接但网页打不开时，先检查下列原因。规则是否仍然生效，要以当前后台状态和复核结果为准。
 
 | 可能的原因 | 本项目的防护 |
 |---|---|
 | 断网规则把代理内核自己也拦了，形成死循环 | 开启前检查 FlClash 内核**确实以 root 运行**（TUN 已授权），才生成放行它的规则；内核没授权时拒绝开启。CI 在真实 macOS 上验证过：这条放行规则只放行 root + 用户组，不放行普通程序和 root 后台程序。 |
 | 改了 `/etc/pf.conf` 或重载了主规则集，开机后反复生效 | **从不**写 `/etc/pf.conf`，**从不**重载主规则集，**从不**执行 `pfctl -d` / `-F all`。规则只放在独立锚点 `com.apple/zz.NetGuard` 里。CI 会对比安装前后的 pf.conf、hosts 和主规则集。 |
 | DNS 被拦（系统 DNS 是路由器，没走 TUN） | `block_lan_dns=auto`：只有确认拦截后 DNS 仍能解析（不经缓存直接查询）才拦截，否则自动放行；运行中 DNS 失效也会自动放行并通知。 |
-| 装了系统扩展、网络过滤器或 VPN 描述文件，卸不干净 | 一样都不装。只有一个 LaunchDaemon 和一个菜单栏程序，卸载脚本会全部删除。 |
+| 装了系统扩展、网络过滤器或 VPN 描述文件，卸不干净 | 一样都不装。默认部署包含后台服务和菜单栏程序。卸载步骤见下文。 |
 | 开启后网络异常 | 加载前后核对代理和出口，加载后检查 DNS、规则及活动物理网卡的拦截效果。自检失败时尝试回滚，进程中断后由后台取得状态锁再恢复。 |
 | 没网时 Codex 也帮不上忙 | 紧急恢复是纯 shell 脚本，不需要网络，也不需要 Python；“应用程序”里有一个可以双击的入口。 |
 
 ## 前提
 
-- macOS 13 及以上，Apple Silicon 或 Intel（目标机器：M2，macOS 15.x）
+- macOS 13 及以上，Apple Silicon 或 Intel
 - Xcode Command Line Tools：`xcode-select --install`。它提供 Python 3.9+ 和编译菜单栏程序用的 swiftc，不需要完整的 Xcode
 - **FlClash** 或使用服务模式的 **Clash Verge Rev**，开启 **TUN**，使用全局模式，并设为**登录时启动**。一次只运行一个代理内核。NetGuard 通过 Clash Verge 服务启动的内核和其本地控制连接核对实时模式，再核实探测端口归属。自动断线演练仍只支持 FlClash。
 - **ClaudeGuard**：上游 macOS 版（[ivblz/ClaudeGuard](https://github.com/ivblz/ClaudeGuard)；v1 为 MIT 许可，v2 起为 GPL-3.0），已加入白名单 IP
 
-## 安装（每条 `sudo` 命令都由你本人在“终端”里运行）
+## 安装
 
-> 下面的第 5 步会加载断网规则。动手前请**关闭浏览器、Claude 等联网程序**。加载过程中若有问题会自动回滚，但这一步前后有几秒钟属于风险窗口。
+以下流程适用于首次安装。每条 `sudo` 命令均由使用者本人在终端确认。已有部署请先核对当前版本、配置与备份。
+
+> 第 5 步会加载断网规则。开始前请**关闭浏览器、Claude 等联网程序**。失败时程序会尝试回滚，加载前后存在短暂的风险窗口。
 
 **1. FlClash**
 
 1. 安装 FlClash（[chen08209/FlClash](https://github.com/chen08209/FlClash) Releases 里的 macos-arm64.dmg），导入订阅。
 2. 打开 **TUN**，按提示输入密码授权内核；模式选全局（与 Windows 一致）；打开“开机自启”。
-3. 在终端确认出口是节点 IP，并确认内核以 root 运行：
+3. 确认代理已连接后，再从终端核对出口与内核身份。第一条命令会连接外部检测服务，输出含 IP，请勿公开。
    ```bash
    curl -s https://www.cloudflare.com/cdn-cgi/trace | grep ^ip=
    ps -axo uid,rgid,comm | grep FlClashCore      # 第一列必须是 0
@@ -78,27 +87,33 @@ Windows 版 NetGuard 的 macOS 适配版：给 Claude 用的**断网保护（kil
 
 **2. ClaudeGuard（上游 macOS 版）**
 
-先看 [ClaudeGuard 版本记录](upstream/claudeguard.json)。本分支保留了 2.2 安装包的历史记录，其中缺少上游提交号、源码摘要和发布者身份。新版更新器会在下载前暂缓该版本，保留现有安装。请勿仅凭历史记录里的下载链接或哈希手动安装。
+先看 [ClaudeGuard 版本记录](upstream/claudeguard.json)。[ClaudeGuard 2.2 镜像](https://github.com/fenghualu-bb/netguard/releases/tag/claudeguard-2.2)只用于追溯历史依赖，其中缺少上游提交号、源码摘要和发布者身份。新版更新器会在下载前暂缓该版本，保留现有安装。请勿仅凭历史记录里的下载链接或哈希手动安装。
 
 新安装包须通过[上游核验和人工审核](#自动更新与上游跟随)。沿用 v1 源码安装时，以下命令仅适用于已审核的固定提交 `61b61e1`。如果无法取得该提交，请停止安装。
 
 ```bash
-git clone https://github.com/ivblz/ClaudeGuard.git ~/ClaudeGuard
-cd ~/ClaudeGuard && git fetch origin 61b61e11a4e05d86a75213abecceb13d80e8acbf && git checkout FETCH_HEAD
-./install.sh
+git clone https://github.com/ivblz/ClaudeGuard.git ~/ClaudeGuard &&
+  cd ~/ClaudeGuard &&
+  git fetch origin 61b61e11a4e05d86a75213abecceb13d80e8acbf &&
+  git checkout --detach 61b61e11a4e05d86a75213abecceb13d80e8acbf &&
+  ./install.sh
 ```
-安装时它会问是否把当前 IP 加入白名单：**只有在代理已连上时**才回答“是”。
+只有在确认当前 IP 确实属于可信代理出口后，才同意加入白名单。无法确认时请停止安装。
 
 > ClaudeGuard 61b61e1 找不到新版官方原生 Claude Code（每个版本是 `~/.local/share/claude/versions/<版本号>` 这样的单个文件），`claudeguard doctor` 会显示 `Hands off to: NOT FOUND`，`claude` 命令无法启动。NetGuard 的 `install.sh` 会自动打一个**只加一行搜索路径**的兼容补丁：打补丁前后都校验文件哈希，文件不是这个版本就拒绝修改，并保留备份；也可以用 `--revert` 还原。重装 ClaudeGuard 后，在工作台维护页点“修复 ClaudeGuard”即可重新打上。
 
-**3. 获取本仓库**（公开仓库，不需要登录）
+**3. 获取预发行源码**
+
+以下命令将指定版本克隆到新目录。已有工作副本时请选择空目录，避免覆盖本地文件。
 
 ```bash
-git clone https://github.com/fenghualu-bb/netguard.git ~/netguard
-cd ~/netguard
+git clone --branch v2.0.0-dev-mac https://github.com/fenghualu-bb/netguard.git ~/netguard &&
+  cd ~/netguard && git describe --tags --exact-match
 ```
 
-**4. 安装 NetGuard**（不会开启断网保护，也不会改网络）
+**4. 安装 NetGuard**
+
+请先确认上一步输出 `v2.0.0-dev-mac`。安装器编译菜单程序并注册后台服务。首次安装不会自动开启断网保护。已有兼容的 ClaudeGuard 安装可能会应用上文所述的补丁。
 
 ```bash
 sudo bash macos/install.sh
@@ -108,7 +123,11 @@ sudo bash macos/install.sh
 
 ```bash
 sudo /Library/NetGuard/bin/netguard whitelist list
-sudo /Library/NetGuard/bin/netguard whitelist import-claudeguard   # 为空时从 ClaudeGuard 导入
+```
+
+只有白名单为空且 ClaudeGuard 中的地址均已核实时，才执行 `sudo /Library/NetGuard/bin/netguard whitelist import-claudeguard`，随后重新检查列表。出现陌生地址时先停下核对。确认已关闭联网应用并记下恢复入口后，单独执行以下命令。
+
+```bash
 sudo /Library/NetGuard/bin/netguard enable
 ```
 
@@ -121,7 +140,7 @@ sudo /Library/NetGuard/bin/netguard verify
 
 ## 核验并启动 Claude（开发版，可选）
 
-需要本分支的后台和界面一起工作。现有安装不会因测试分支更新而自动获得新功能。两个入口都要求当前桌面用户身份、全局代理模式、已开启防护以及最近 30 秒内有效的后台核验。两者都不修改网络设置、不解除锁定、不自动切换代理或清理策略。
+请使用同一版本的后台和菜单栏程序。两个入口都要求当前桌面用户身份、全局代理模式、已开启防护以及最近 30 秒内有效的后台核验。两者都不修改网络设置、不解除锁定、不自动切换代理或清理策略。
 
 | 入口 | 额外保护 | 使用限制 |
 | --- | --- | --- |
@@ -147,7 +166,7 @@ sudo /Library/NetGuard/bin/netguard verify
 - “出口未确认”表示未能确认本轮出口。超时或 TLS 握手失败本身无法证明出口改变。若确认出口不匹配或主站地址异常，仍按原策略隔离。
 
 
-开发分支的普通 Claude 出口检查要求 TUN 提供唯一的 IPv4 fake-ip。查询绑定 TUN 源地址，HTTPS 保留原域名与证书校验。隔离时仍通过已核验的本机 SOCKS 端口检查。桌面版启动需要已确认的混合端口，只有 SOCKS 端口时会拒绝。启动参数无法提供系统扩展级别的强制拦截。
+本版本的普通 Claude 出口检查要求 TUN 提供唯一的 IPv4 fake-ip。查询绑定 TUN 源地址，HTTPS 保留原域名与证书校验。隔离时仍通过已核验的本机 SOCKS 端口检查。桌面版启动需要已确认的混合端口，只有 SOCKS 端口时会拒绝。启动参数无法提供系统扩展级别的强制拦截。
 
 ### 桌面会话优先（可选）
 
@@ -202,20 +221,32 @@ sudo /Library/NetGuard/bin/netguard verify
 
 ## 日常命令
 
+以下命令只读，可单独运行。保护记录可能包含真实 IP 或代理地址，分享前请先脱敏。
+
 ```bash
-/Library/NetGuard/bin/netguard status            # 状态（不需要 sudo）
-/Library/NetGuard/bin/netguard events -n 50      # 保护记录
-sudo /Library/NetGuard/bin/netguard release      # 解除锁定（先完整检查）
-sudo /Library/NetGuard/bin/netguard disable      # 关闭断网保护（同时解除锁定）
-sudo /Library/NetGuard/bin/netguard isolate      # 真实 IP 模式：隔离 Claude
-sudo /Library/NetGuard/bin/netguard unisolate    # 退出（出口需回到白名单）
-sudo /Library/NetGuard/bin/netguard guard-off    # 关闭自动防护（规则不变）
-sudo /Library/NetGuard/bin/netguard proxy-down direct   # 代理断开时允许直连（block = 整机断网，默认）
-sudo /Library/NetGuard/bin/netguard cleanup desktop     # 退出后清理：full / desktop / off
+/Library/NetGuard/bin/netguard status
+/Library/NetGuard/bin/netguard events -n 50
+/Library/NetGuard/bin/netguard preflight
 ```
+
+<details>
+<summary>管理员操作与影响</summary>
+
+以下是独立的管理选项。修改保护会影响现有连接，请先确认操作范围。命令使用 `sudo /Library/NetGuard/bin/netguard` 加对应参数，日常查询无需执行。
+
+| 参数 | 影响 |
+| --- | --- |
+| `release` | 完整核验通过后解除锁定。 |
+| `isolate` / `unisolate` | 进入或退出手动隔离，退出前需要重新检查。 |
+| `cleanup desktop` | 调整退出清理范围，仅处理桌面版相关进程。 |
+| `proxy-down direct` | 允许其他应用在代理断开时直连，可能暴露真实 IP。默认值为 `block`。 |
+| `guard-off` | 停止自动防护，保留基础规则。 |
+| `disable` | 关闭断网保护，同时解除锁定与隔离，可能暴露真实 IP。 |
+
+</details>
+
 工作台里的“刷新状态”只读取后台已写出的最新状态，不需要密码；后台仍每 10 秒检查一次。
-“解除锁定”通过一次管理员授权安装的受限本地服务，请求原有 `netguard release`：双出口、白名单、TUN、
-ClaudeGuard 和规则完整性检查保持不变，有一项不通过就保持锁定。该接口仅接受当前桌面登录用户的解除请求，
+“核验并解锁”通过一次管理员授权安装的受限本地服务，请求原有 `netguard release`：按本机策略核验出口、白名单、TUN、所需的 ClaudeGuard 状态与规则完整性。任何必需检查未通过都会保持锁定。该接口仅接受当前桌面登录用户的解除请求，
 使用内核身份核验，不接受其他命令或任意参数。它还核对**发起请求的程序**：必须是已安装的
 `/Applications/NetGuard.app`（root 所有、以 hardened runtime 签名，无法用 `DYLD_INSERT_LIBRARIES` 注入）。
 同一账户下的其他程序（脚本、终端、Codex / Claude Code 等代理）直接运行 `netguard-control release` 会被拒绝，
@@ -283,7 +314,7 @@ ClaudeGuard 和规则完整性检查保持不变，有一项不通过就保持�
 
 **ClaudeGuard 的兼容性检查与发布**
 
-1. [上游工作流](../.github/workflows/upstream.yml) 在测试分支推送时只运行合成数据和更新器的只读测试。仅原仓库 `main` 分支的定时或手动任务可生成镜像和草稿 PR。合并前，默认分支上仍运行其原有工作流。
+1. [上游工作流](../.github/workflows/upstream.yml) 在测试分支推送时只运行合成数据和更新器的只读测试。仅原仓库 `main` 分支的定时或手动任务可生成镜像和草稿 PR。
 2. 维护者需通过独立可信渠道核实 **ClaudeGuard 发布者** 的 Developer ID Installer 团队标识，再设置仓库变量 `CLAUDEGUARD_INSTALLER_TEAM_ID`。不要从待核验安装包中直接采信该值。未设置时仍运行兼容性测试，暂停生成新镜像和 PR。普通用户无需填写自己的 Apple 开发者信息。
 3. 只读任务从固定上游解析发布标签对应的完整提交号，记录源码和安装包摘要。兼容性测试与安装包签名检查各自在独立虚拟机中运行。签名检查要求包内版本匹配、GitHub 提供的 SHA-256 一致、发布者匹配并通过 Gatekeeper。
 4. 全新的发布任务重新取得发布信息，核对提交号、版本、两份摘要和发布者标识。它不执行上游代码，也不接收兼容性测试产出的文件或缓存。检查通过后才镜像原包和 GPL-3.0 源码，核对镜像摘要并提交[版本记录](upstream/claudeguard.json)的草稿 PR。签名与摘要无法证明安装包可由这份源码复现，合并前仍需审查发布者、来源及变更内容。
@@ -314,23 +345,23 @@ sudo bash /Library/NetGuard/uninstall.sh          # 会保留一份配置和保�
 sudo bash /Library/NetGuard/uninstall.sh --purge  # 全部删除
 ```
 
-## 与 Windows 版逐项对比（目标：只多不少）
+## 平台实现对照
 
-| 能力 | Windows 1.3.5 | macOS | 结论 |
-|---|---|---|---|
-| 断网保护（只放行 TUN / 代理内核 / 局域网 / 回环，IPv4+IPv6） | WFP 持久规则 | pf 独立锚点，开机由纯 shell 在 Python 之前加载 | 等价（CI 真机逐项验证） |
-| 发往 Anthropic 网段的 DIRECT 流量 | 不拦 | 非 TUN 一律拒绝；隔离时连 TUN 也拒绝（fake-ip 下按 Claude 域名的代理地址拒绝） | **Mac 更强** |
-| 局域网 DNS | 拦截 | 能拦就拦（auto），拦了会断网时才放行 | 等价；只在“拦了就上不了网”的网络上放行 |
-| 代理模式 | 只显示 | 显示，非全局模式记为异常并锁定 | **Mac 更强** |
-| 流量是否真的经过 TUN | 严格路由运行时证据（WFP） | 路由核对：公网路由必须指向 TUN | 等价 |
-| ClaudeGuard 守护 / 保护开关 / 网络助手 | 有 | 有 | 等价 |
-| Claude 路径与钩子（claude_path，高危） | Store 版本与清单核对 | `claude` 命令钩子 + ClaudeGuard 记录的路径核对（等 ClaudeGuard 60 秒自愈后才计数） | 等价 |
-| 隔离 Claude | WFP 按程序断网并结束进程 | 独立线程结束已识别的进程，结合 pf 地址表和按配置启用的 ClaudeGuard | 仍有进程启动到拦截之间的窗口 |
-| 识别代理内核 | 按程序路径 | 按 root + 用户组，**另加**每分钟监测有无其他程序共用该身份 | 等价（多一层监测） |
-| 关机过程中产生的误锁 | 需手动解除 | 开机后检查全部通过自动解除 | **Mac 更强** |
-| 开启失败 / 中途被杀 | 自动回滚 | 自动回滚 + 后台 10 秒内回滚中途被杀的操作 | **Mac 更强** |
-| 断网急救 | 无专门入口 | 双击“NetGuard 紧急恢复”（无需网络和 Python） | **Mac 更强** |
-| 工作台 | 概览 / 记录 / 维护、真实 IP 向导、修复 ClaudeGuard、更新/重装 | 同上，另有菜单栏图标与系统通知 | 等价或更多 |
+| 能力 | Windows 1.3.5 | macOS |
+|---|---|---|
+| 断网保护（只放行 TUN / 代理内核 / 局域网 / 回环，IPv4+IPv6） | WFP 持久规则 | pf 独立锚点，开机由纯 shell 在 Python 之前加载 |
+| 发往 Anthropic 网段的 DIRECT 流量 | 不拦 | 非 TUN 一律拒绝；隔离时连 TUN 也拒绝（fake-ip 下按 Claude 域名的代理地址拒绝） |
+| 局域网 DNS | 拦截 | 能拦就拦（auto），拦了会断网时才放行 |
+| 代理模式 | 只显示 | 显示，非全局模式记为异常并锁定 |
+| 流量是否真的经过 TUN | 严格路由运行时证据（WFP） | 路由核对：公网路由必须指向 TUN |
+| ClaudeGuard 守护 / 保护开关 / 网络助手 | 有 | 有 |
+| Claude 路径与钩子（claude_path，高危） | Store 版本与清单核对 | `claude` 命令钩子 + ClaudeGuard 记录的路径核对（等 ClaudeGuard 60 秒自愈后才计数） |
+| 隔离 Claude | WFP 按程序断网并结束进程 | 独立线程结束已识别的进程，结合 pf 地址表和按配置启用的 ClaudeGuard。启动与拦截之间仍有时间窗口 |
+| 识别代理内核 | 按程序路径 | 按 root + 用户组，**另加**每分钟监测有无其他程序共用该身份 |
+| 关机过程中产生的误锁 | 需手动解除 | 仅符合关机锁定条件并通过全部检查时自动解除 |
+| 开启失败 / 中途被杀 | 自动回滚 | 自动回滚 + 后台 10 秒内回滚中途被杀的操作 |
+| 断网急救 | 无专门入口 | 双击“NetGuard 紧急恢复”（无需网络和 Python） |
+| 工作台 | 概览 / 记录 / 维护、真实 IP 向导、修复 ClaudeGuard、更新/重装 | 同上，另有菜单栏图标与系统通知 |
 
 ## 已知限制（如实说明）
 
@@ -345,7 +376,11 @@ sudo bash /Library/NetGuard/uninstall.sh --purge  # 全部删除
 - 开启 macOS **互联网共享**会替换 `com.apple/*` 锚点，断网规则因此失效；NetGuard 会把它报为高危异常并锁定，但不会去改主规则集。
 - FlClash 内核自己的 DIRECT 流量（例如国内直连规则）仍走真实 IP，这一点与 Windows 相同；不过发往 Anthropic 官方网段的流量已被拦截，规则模式也会被当作异常处理。
 
-## CI 实测结果（2026-12-17，提交 d5b792c，GitHub Actions macos-15-arm64，macOS 15.8.3）
+## 测试记录
+
+[2.0.0-dev-mac 程序核验](../CHANGELOG.md#验证范围)包括 146 项防火墙集成检查、命令行与桌面测试、升级和回退演练。完整历史见[重构记录](REFACTOR.md)。
+
+### 早期基线 · 2026-12-17 · d5b792c · macOS 15.8.3 arm64
 
 首轮真实 pf 集成测试 118 项通过，0 失败，0 警告。测试使用模拟进程和 TUN 源地址。后续提交的结果以 Actions 页面为准。集成测试覆盖以下场景。
 - 普通用户直连、root 后台程序直连：都被拦截；代理内核（setuid root + 用户组）的 TCP、已连接和未连接 UDP：都被放行；

@@ -1,107 +1,75 @@
-# NetGuard
+<h1 align="center"><img src="docs/assets/netguard.svg" alt="NetGuard" width="100%"></h1>
 
-**给 Claude 用的断网保护（kill switch）与出口守护。** 代理一断，整机不会退回用真实 IP 直连；出口一旦不在你的白名单里，几秒内就隔离 Claude 桌面版和 Claude Code。支持 **Windows 11**（WFP）和 **macOS 13+**（pf）。
+<p align="center"><strong>为 Claude 桌面版和 Claude Code 检查代理出口，在发现异常时隔离应用。</strong></p>
 
-[![macOS NetGuard](https://github.com/fenghualu-bb/netguard/actions/workflows/macos.yml/badge.svg)](https://github.com/fenghualu-bb/netguard/actions/workflows/macos.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/fenghualu-bb/netguard/releases/tag/v2.0.0-dev-mac"><img src="docs/assets/macos.svg" alt="macOS 2.0.0-dev-mac"></a>
+  <a href="docs/WINDOWS.md"><img src="docs/assets/windows.svg" alt="Windows 1.3.5"></a>
+</p>
 
-> 非官方项目，与 Anthropic、FlClash、ClaudeGuard 均无关联。请遵守你所用服务的条款和当地法律。
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="docs/ARCHITECTURE.md">架构</a> ·
+  <a href="README.en.md">English</a>
+</p>
 
-## 它做什么
+## 快速开始
 
-| 能力 | 说明 |
-|---|---|
-| 断网保护 | 只放行进入代理 TUN 的流量、代理内核自身、局域网和回环；代理或 TUN 一掉，只剩局域网可用，不会用真实 IP 直连。IPv4 和 IPv6 都覆盖。 |
-| 出口守护 | 持续核对普通出口和 claude.ai 出口是否在白名单。出口不在白名单时第一次发现就锁定（macOS 两次检查之间每 3 秒快速复查）。 |
-| 隔离 Claude | 锁定或进入“真实 IP 模式”时，立即结束 Claude 桌面版和 Claude Code，重新打开也会被结束；直到检查全部通过、你本人解除。 |
-| 防绕过 | 发往 Anthropic 官方网段的非 TUN 流量一律拒绝；macOS 版还会发现其他程序能越过断网保护的 pf 放行规则。 |
-| 可恢复 | 开启失败自动回滚；有不需要网络的紧急恢复入口。从不修改系统主防火墙配置（macOS 不改 `/etc/pf.conf`）。 |
+NetGuard 在本机检查代理隧道、出口 IP 和防火墙规则。使用前请准备好代理，确认哪些出口地址可信。节点和出口 IP 由你的代理服务商提供。
 
-依赖另行安装的 [FlClash](https://github.com/chen08209/FlClash)（TUN 模式）和 [ClaudeGuard](https://github.com/ivblz/ClaudeGuard)。NetGuard 不是代理，也不提供节点。
+**[macOS 安装](macos/README.md)** · [`2.0.0-dev-mac`](https://github.com/fenghualu-bb/netguard/releases/tag/v2.0.0-dev-mac) · [验收](macos/ACCEPTANCE.md)
 
-## 选择平台
+源码预发行，适用于 macOS 13 及以上的 Apple 芯片和 Intel 设备。安装时用 Xcode 命令行工具在本机编译。
 
-| 平台 | 入口 | 实现 |
-|---|---|---|
-| **macOS 13+**（Apple Silicon / Intel） | [macos/README.md](macos/README.md) | pf 独立锚点 + LaunchDaemon + 菜单栏工作台；CI 在一次性 macOS 虚拟机上做真实内核测试 |
-| **Windows 11** | 本页下方“Windows 版” | WFP 双栈规则 + SYSTEM 看门狗 + Tk 工作台 |
+**[Windows 部署](docs/WINDOWS.md)** · [`1.3.5`](docs/CHANGELOG.md) · [运维](docs/OPERATIONS.md)
 
-让 Codex 或 Claude Code 帮你安装前，先让它读对应的 `AGENTS.md`（[macOS](macos/AGENTS.md)）。
+Windows 11 源码快照，适用于已有 FlClash 和 ClaudeGuard 的环境。部署前先核对程序路径和网络助手清单。
 
-## 局限（如实说明）
+> [!IMPORTANT]
+> 开启保护前，先保存工作、关闭联网应用并阅读恢复步骤。默认策略下，代理断开可能导致整机无法访问公网，即使 Wi-Fi 显示已连接。
+>
+> [ClaudeGuard 2.2](https://github.com/fenghualu-bb/netguard/releases/tag/claudeguard-2.2) 是历史依赖镜像。请勿用其中的 `ClaudeGuard.pkg` 安装 NetGuard。
 
-- 绿色状态只表示“当前检查通过”，不能证明不会泄露；停代理、睡眠唤醒、切换网络要按 [macOS 验收清单](macos/ACCEPTANCE.md) 在真机上验证。
-- 代理内核自己的 DIRECT 流量仍走真实 IP（与 FlClash 规则有关），所以要求全局模式。
-- 未列入的 Claude 子域名靠 ClaudeGuard 的 hosts 拦截兜底。
+## 代理掉线与出口变化
 
-更多见各平台 README 的“已知限制”。
+- **代理掉线**时，基础防火墙规则限制绕过隧道的直连。
+- **代理在线但出口变化**时，后台根据本机白名单核验地址。触发隔离后，NetGuard 会限制 Claude 连接，并可能结束 Claude 和相关子进程。
 
-## 反馈与安全
+### 看懂 macOS 菜单
 
-提交 issue 前请**删掉你的出口 IP、真实 IP、用户名和路径**——issue 是公开的。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
+出口检测恢复后，旧锁仍可能保留。菜单会单独显示核验和授权状态。
 
-## 许可
+| 菜单提示 | 应该怎么做 |
+| --- | --- |
+| **Claude 已核验** | Claude 专用出口策略下，本轮匹配登记地址且后台已授权。普通流量可能使用其他出口。 |
+| **出口不符** | 暂停使用，核对代理线路和登记 IP。白名单里其他地址仍可能符合原授权策略。 |
+| **隔离复核中** | 保持当前网络，等待后台核对原出口。只有符合条件的临时故障才会自动恢复。 |
+| **预防性锁定** | 查看保护记录。确认线路与地址已恢复后，再选“核验并解锁”。一次正常采样不会清除旧锁。 |
 
-NetGuard 自有代码使用 [MIT 许可](LICENSE)。`patches/claudeguard/` 下的 ClaudeGuard 补丁基于上游 v1，保留其 MIT 许可（上游 v2 起改为 GPL-3.0），第三方说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+已安装的 Mac 可以用普通用户查看当前状态。这两条命令只读，不会切换代理或解除隔离。
 
----
-
-## Windows 版
-
-Windows 11 上的本地工作台与 WFP 断网保护，当前源码版本 **1.3.5**。这是一套已有本机部署的源码快照，不是一键安装包。
-
-### 组成
-
-- `workbench.pyw`：普通权限 Tk 工作台，显示出口、守护、规则完整性、严格路由运行时证据与保护记录；管理操作通过本人确认 UAC 执行。
-- `admin/netguard.ps1`：管理员/SYSTEM 后台，常驻检查、隔离、人工解除及状态输出。
-- `admin/netguard_wfp.cs`：WFP 双栈规则和事务操作。基础断网保护允许代理、TUN 与本地通信，阻断其他直连和绕过 TUN 的 DNS。
-- `install.ps1`：安装受保护脚本与 SYSTEM 看门狗任务，保留已有配置/状态并备份；初次安装不会自动开启保护。
-- `patches/claudeguard/runtime.py`：ClaudeGuard 本地守护补丁快照，记录分级保护动作；保留上游 MIT 许可，应用前必须核对版本。
-- `tests/`：离线回归和布局检查，不对真实 WFP 或 Claude 进程执行管理操作。
-
-### 前提与启动
-
-已有部署使用以下位置：
-
-```text
-%LOCALAPPDATA%\Programs\ClaudeGuard\
-%LOCALAPPDATA%\Programs\FlClash\
-%LOCALAPPDATA%\Programs\NetGuard\
-%ProgramData%\NetGuard\
+```bash
+/Library/NetGuard/bin/netguard version
+/Library/NetGuard/bin/netguard status
 ```
 
-工作台使用 ClaudeGuard 的 Python 环境（需要 `psutil`、Tk）；此快照在 Python 3.13.12 / psutil 7.2.2 上验证。不要在已有电脑上仅为查看源码运行管理员安装器。正式安装与更新流程见 [运维说明](docs/OPERATIONS.md)。
+## 各入口的保护范围
 
-启动已有部署：
+- **桌面版**　macOS 菜单里的“核验并启动 Claude”会额外检查应用签名、隧道和代理出口。从 Dock 启动会跳过这一步。
+- **Claude Code**　macOS 的 `netguard launch code` 为它启动的原生 CLI 增加连接限制。编辑器内置会话和直接执行 `claude` 的会话不自动继承这些限制。
+- **网页版**　macOS 隔离规则覆盖已识别的服务地址。其他域名、浏览器已有连接和独立代理路径仍有覆盖空隙。普通浏览器没有逐标签页的隔离保证。
+- **Windows**　工作台和 SYSTEM 后台按受保护程序清单核验桌面版及 CLI，使用 WFP 规则拦截连接。安装路径变化后要重新确认程序身份。
 
-```powershell
-& "$env:LOCALAPPDATA\Programs\ClaudeGuard\venv\Scripts\pythonw.exe" "$env:LOCALAPPDATA\Programs\NetGuard\workbench.pyw"
-```
+[保护机制与局限](docs/ARCHITECTURE.md) · [macOS 实验性系统扩展](macos/extension/README.md) · [Windows 验证记录](docs/VALIDATION.md)
 
-### 验证
+## 测试与贡献
 
-以下命令在仓库根目录运行，要求 Windows PowerShell 5.1、已有 ClaudeGuard Python 环境及其源模块：
+[![macOS CI](https://github.com/fenghualu-bb/netguard/actions/workflows/macos.yml/badge.svg?branch=main)](https://github.com/fenghualu-bb/netguard/actions/workflows/macos.yml?query=branch%3Amain) [![License: MIT](docs/assets/license.svg)](LICENSE)
 
-```powershell
-$python = "$env:LOCALAPPDATA\Programs\ClaudeGuard\venv\Scripts\python.exe"
-& $python -X utf8 -m unittest discover -s tests -p 'test_*.py'
-if ($LASTEXITCODE -ne 0) { throw 'Python tests failed' }
-foreach ($test in @('test_admin.ps1', 'test_isolation_sync.ps1', 'test_release_requirements.ps1', 'test_store_lifecycle.ps1', 'test_state_mutex.ps1')) {
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path tests $test)
-    if ($LASTEXITCODE -ne 0) { throw "Failed: $test" }
-}
-& $python -X utf8 tests/check_layout.py 96
-if ($LASTEXITCODE -ne 0) { throw '96ppi layout check failed' }
-& $python -X utf8 tests/check_layout.py 192
-if ($LASTEXITCODE -ne 0) { throw '192ppi layout check failed' }
-```
+[macOS 预发行代码的防火墙测试](https://github.com/fenghualu-bb/netguard/actions/runs/51369637252/job/158751302276)在一次性虚拟机中通过 146 项检查。[同一提交的桌面版与回退测试](https://github.com/fenghualu-bb/netguard/actions/runs/51268904580)也已通过。桌面测试使用同一公网出口，实际换线、睡眠唤醒和长期稳定性仍需单独验证。
 
-ClaudeGuard 补丁测试加载本仓库的 runtime 快照，并使用已安装 ClaudeGuard 的其余依赖；不会自动覆盖已安装文件。测试数据中的 `203.0.113.10` 是文档示例地址，与实际白名单无关。布局检查会短暂创建离线 Tk 测试窗口。
+- [参与开发](CONTRIBUTING.md) · [报告普通问题](https://github.com/fenghualu-bb/netguard/issues/new?template=bug_report.md)。提交前请删掉 IP、用户名、本机路径、节点、订阅和凭据。
+- 涉及出口泄露、绕过或权限问题，请按[安全策略](SECURITY.md)进行[私密报告](https://github.com/fenghualu-bb/netguard/security/advisories/new)。
 
-源码测试不能代替实际出口、规则新鲜度、直连/DNS/LAN 和应用使用验证。界面绿色只表示“当前检查通过（未做断线测试）”。真实停代理、启动阶段、WSL/VM 等边界不能据此宣称没有泄露。
-
-### 同步范围
-
-本仓库只收录源码、测试和脱敏运维资料。没有运行配置、节点/订阅、代理地址、凭证、状态/日志、helper manifest、备份、截图或个人记忆。运行中的白名单由本机配置决定；本次 Git 同步不改变已部署程序或网络。
-
-历史修复见 [变更记录](docs/CHANGELOG.md)，来源哈希见 [源码快照](docs/SOURCE_SNAPSHOT.md)，第三方许可见 [说明](THIRD_PARTY_NOTICES.md)。
+NetGuard 是独立的非官方项目，与 Anthropic、FlClash 和 ClaudeGuard 无隶属关系。项目自有代码使用 [MIT 许可](LICENSE)，第三方组件及历史补丁见[许可说明](THIRD_PARTY_NOTICES.md)。
