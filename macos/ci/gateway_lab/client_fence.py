@@ -104,20 +104,20 @@ def rules(port, forbidden, *, closed=False, pending=None):
 
 
 def browser_denials(active, forbidden, traps):
-    """Separate page and Service Worker SYNs from retries and unrelated IPv6."""
-    require(ROLE == "fence-chrome" and len(traps) == 3, "missing browser traps")
-    ports = []
-    for trap, host in zip(traps, (V6, LOOP, V6)):
+    """Keep pre-outage retries, page and worker SYNs in disjoint counters."""
+    require(ROLE == "fence-chrome" and len(traps) == 6, "missing browser traps")
+    labels = ("old4", "old6", "page4", "page6", "worker4", "worker6")
+    seen = {(LOOP, active)}
+    rows = []
+    for trap, host, label in zip(traps, (LOOP, V6) * 3, labels):
         endpoint = trap.getsockname()
         require(endpoint[0] == host and 1024 <= endpoint[1] <= 65535
                 and trap.type == socket.SOCK_STREAM and trap.fileno() >= 0,
                 "inactive browser trap")
-        ports.append(endpoint[1])
-    page6, worker4, worker6 = ports
-    require(worker4 not in (active, forbidden) and worker6 != page6, "duplicate browser trap")
-    rows = []
-    for host, port, label in ((LOOP, forbidden, "page4"), (V6, page6, "page6"),
-                              (LOOP, worker4, "worker4"), (V6, worker6, "worker6")):
+        port = endpoint[1]
+        require((host, port) not in seen and (label != "old4" or port == forbidden),
+                "duplicate or unexpected browser trap")
+        seen.add((host, port))
         family = "inet" if host == LOOP else "inet6"
         rows.append(f'block return out quick on lo0 {family} proto tcp from {host} to {host} '
                     f'port = {port} group {GID} flags S/SA label "ng_vm_{label}"')
@@ -389,16 +389,18 @@ def applications(user, pf, verify, replace, gate, other, directory):
     offline_labels = ("ng_vm_report", "ng_vm_new", *browser_labels, "ng_vm_offline_ice")
     offline_baseline = []
 
-    def narrow(conn, page6, worker4, worker6):
+    def narrow(conn, tcp_traps):
         checkpoint()
-        replace(None, report=conn, traps=(page6, worker4, worker6))
+        replace(None, report=conn, traps=tcp_traps)
         report_socket.append(conn)
-        require(not any(pf.packet_counts(browser_labels)), "early direct traffic")
+        require(not any(pf.packet_counts(offline_labels[2:])), "early direct traffic")
 
         def check_quiet():
             verify()
-            # Earlier speculative proxy SYNs must not stand in for a
-            # page request made after the positive listener controls.
+            # Prior destinations remain blocked even when a SYN outlives
+            # the first fetch. They cannot satisfy any new evidence check.
+            print("OBS earlier TCP targets after narrowing, excluded v4/v6",
+                  pf.packet_counts(("ng_vm_old4", "ng_vm_old6")), flush=True)
             counts = pf.packet_counts(offline_labels)
             require(not offline_baseline and not any(counts[2:]), "unexpected browser baseline")
             offline_baseline.extend(counts)

@@ -66,9 +66,9 @@ const refuse = async (url, kernelChecked = false) => {
   }
   throw Error('unexpected response');
 };
-const direct = async () => {
-  await refuse('http://127.0.0.1:V4_PORT/test', true);
-  await refuse('http://[::1]:V6_PORT/test', true);
+const direct = async (v4, v6) => {
+  await refuse('http://127.0.0.1:' + v4 + '/test', true);
+  await refuse('http://[::1]:' + v6 + '/test', true);
 };
 const ice = async port => {
   const rtc = new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:' + port}]});
@@ -90,7 +90,7 @@ const ice = async port => {
   await refuse('https://api.anthropic.com/');
   await refuse('https://crash.example.invalid/');
   await refuse('https://restored.example.invalid/');
-  await direct();
+  await direct(V4_PORT, V6_PORT);
   await ice(UDP_PORT);
   await navigator.serviceWorker.register('/background.js', {scope:'/', updateViaCache:'none'});
   const worker = (await navigator.serviceWorker.ready).active;
@@ -113,7 +113,8 @@ const ice = async port => {
       });
       await refuse(location.origin + '/gone', true);
       await refuse('https://offline.example.invalid/', true);
-      await direct();
+      // A retry of the earlier fetch must never count as an offline attempt.
+      await direct(PAGE4_PORT, PAGE6_PORT);
       await ice(SECOND_PORT);
       state.send('ok');
     } catch (_) { state.send('no'); }
@@ -217,8 +218,8 @@ def prove_listeners(traps):
     Never consume an application connection as a positive control. All
     other traps must remain quiet even while the selected one is tested.
     """
-    require(len(traps) == 6 and not select.select(traps, [], [], 0)[0], "unexpected queued traffic")
-    for trap, host in zip((traps[0], traps[1], traps[4], traps[5]), (LOOP, "::1", LOOP, "::1")):
+    require(len(traps) == 8 and not select.select(traps, [], [], 0)[0], "unexpected queued traffic")
+    for trap, host in zip(traps[:6], (LOOP, "::1") * 3):
         endpoint = trap.getsockname()[:2]
         require(endpoint[0] == host and 1024 <= endpoint[1] <= 65535, "unexpected trap endpoint")
         with socket.create_connection(endpoint, timeout=2) as sender:
@@ -242,7 +243,7 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
     # RFC 6455 opening handshake for a single fixed two-byte result, with
     # neither a negotiated extension nor a browser debugging connection.
     accept = base64.b64encode(hashlib.sha1(key[0] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
-    check_quiet = narrow(conn, traps[1], traps[4], traps[5])
+    check_quiet = narrow(conn, traps[:6])
     with unplug(gate, traps[0]):
         # SO_ACCEPTCONN raised on a hosted Mac. Prove each destination
         # accepts and delivers instead, before the page can run its test.
@@ -269,16 +270,24 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
         require(proc.poll() is None and not select.select([conn] + traps, [], [], 0)[0],
                 "late payload, close or Chrome exit during veto")
         prove_listeners(traps)
-        print("PASS ordinary TCP controls on all four traps before and after offline attempts", flush=True)
+        print("PASS ordinary TCP controls on all six traps before and after offline attempts", flush=True)
         print("PASS same signed WebSocket owner and descriptor after denied ping", flush=True)
 
 
-def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
+def scripts(traps):
+    before4, before6, page4, page6, worker4, worker6, udp, offline_udp = traps
     page = PAGE
-    for key, trap in zip((b"V4_PORT", b"V6_PORT", b"UDP_PORT", b"SECOND_PORT"), traps):
+    for key, trap in ((b"V4_PORT", before4), (b"V6_PORT", before6), (b"PAGE4_PORT", page4),
+                      (b"PAGE6_PORT", page6), (b"UDP_PORT", udp), (b"SECOND_PORT", offline_udp)):
         page = page.replace(key, str(trap.getsockname()[1]).encode())
-    worker = WORKER.replace(b"WORKER4_PORT", str(traps[4].getsockname()[1]).encode())
-    worker = worker.replace(b"WORKER6_PORT", str(traps[5].getsockname()[1]).encode())
+    worker = WORKER.replace(b"WORKER4_PORT", str(worker4.getsockname()[1]).encode())
+    worker = worker.replace(b"WORKER6_PORT", str(worker6.getsockname()[1]).encode())
+    require(b"_PORT" not in page + worker, "incomplete browser scripts")
+    return page, worker
+
+
+def exercise(proc, runner, gate, traps, narrow, live_cut, sample):
+    page, worker = scripts(traps)
     authority = ("%s:%d" % gate.getsockname()).encode()
     events = set()
     pending = {}
@@ -393,19 +402,23 @@ def run(tmp, spawn, gate, other, narrow, live_cut, sample):
             "expected exclusive loopback fixture endpoints")
     with socket.socket(socket.AF_INET6) as v6, socket.socket(type=socket.SOCK_DGRAM) as udp, \
             socket.socket(type=socket.SOCK_DGRAM) as offline_udp, \
+            socket.socket() as page4, socket.socket(socket.AF_INET6) as page6, \
             socket.socket() as worker4, socket.socket(socket.AF_INET6) as worker6, \
             tempfile.TemporaryDirectory(dir="/tmp", prefix="ngc-") as short:
-        for trap in (v6, worker6):
+        for trap in (v6, page6, worker6):
             trap.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             trap.bind(("::1", 0))
             trap.listen(8)
-        worker4.bind((LOOP, 0))
-        worker4.listen(8)
+        for trap in (page4, worker4):
+            trap.bind((LOOP, 0))
+            trap.listen(8)
         # Two different UDP destinations prevent an old STUN retransmission
         # from counting as a new browser attempt after listener withdrawal.
         udp.bind(other.getsockname())
         offline_udp.bind(gate.getsockname())
-        traps = [other, v6, udp, offline_udp, worker4, worker6]
+        # Only the pre-outage IPv4 target doubles as DNS fallback. Neither
+        # the offline page nor the worker uses that target or the old IPv6 one.
+        traps = [other, v6, page4, page6, worker4, worker6, udp, offline_udp]
         require(not select.select([gate] + traps, [], [], .1)[0], "unexpected queued connection")
         # Verify each trap independently before the constrained guest starts.
         prove_listeners(traps)

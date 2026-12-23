@@ -43,21 +43,25 @@ def hosted(observer=False):
 def ordinary_observer(index):
     # Test whether an ordinary launcher can independently notice a change
     # even if the daemon has not yet returned from a blocking probe.
+    os.write(1, b"S")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
     from flow_fixture import fixed_service
     from netguard import paths
     from netguard.launch_gate import Gate, Refused
     from netguard.route_events import RouteEvents, Session
+    os.write(1, b"I")
 
     case = unittest.TestCase()
     with contextlib.ExitStack() as stack:
         stack.callback(case.doCleanups)
         svc, _, probes, now, *_ = fixed_service(case)
+        os.write(1, b"F")
         probes.boot = int(now()) - 200_000_000
         probes.flclash_ports = lambda *_: [7890]
         root = Path(paths.STATE).parent
         svc.tick()
         require(svc.write_status()["egress_review"]["code"] == "observed", "no initial grant")
+        os.write(1, b"A")
 
         def launch(code, routes):
             return Gate(code, root=root, owner=os.getuid(), clock=now, factory=lambda _: probes, routes=routes)
@@ -86,6 +90,25 @@ def ordinary_observer(index):
         os.write(1, b"Y")
 
 
+def wait_for_observer(proc):
+    # Cold Python imports and the separate fixture writer precede the
+    # network test. Never add their budget to a live relay or retry a veto.
+    def expect(marker, stage, deadline):
+        left = deadline - time.monotonic()
+        require(left > 0 and select.select([proc.stdout], [], [], left)[0],
+                "observer timeout during " + stage)
+        actual = proc.stdout.read(1)
+        require(actual == marker and proc.poll() is None, "observer failed during " + stage)
+        require(time.monotonic() < deadline, "late observer during " + stage)
+
+    start = time.monotonic()
+    for marker, stage in ((b"S", "startup"), (b"I", "imports"), (b"F", "fixture"), (b"A", "initial pair")):
+        expect(marker, stage, start + 10)
+    ready = time.monotonic()
+    expect(b"R", "route listener and TCP control", ready + 5)
+    print("OBS ordinary observer setup ms", int(1000 * (ready - start)), flush=True)
+
+
 @contextlib.contextmanager
 def witness(index):
     user = pwd.getpwnam("runner")
@@ -97,8 +120,7 @@ def witness(index):
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             close_fds=True, bufsize=0)
     try:
-        require(select.select([proc.stdout], [], [], 5)[0] and proc.stdout.read(1) == b"R",
-                "ordinary observer did not start")
+        wait_for_observer(proc)
         yield
         require(proc.wait(timeout=4) == 0 and proc.stdout.read(2) == b"Y", "ordinary witness not confirmed")
         print("PASS ordinary Desktop and CLI gates vetoed the same private address event, TCP closed "

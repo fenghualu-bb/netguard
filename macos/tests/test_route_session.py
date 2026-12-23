@@ -14,6 +14,49 @@ def packet(kind, flags=0):
     return struct.pack("=HBB4xI", 12, 5, kind, flags)
 
 
+class ObserverHandshake(unittest.TestCase):
+    """Exercise the guest's pipe reader with no observer, service or interface."""
+
+    def run_script(self, markers=b"SIFAR", times=(1, 2, 3, 4, 1), exited=None):
+        from ci import route_approval
+        proc = Mock()
+        elapsed = 0
+        waits = []
+
+        def ready(read, write, error, left):
+            nonlocal elapsed
+            self.assertEqual((read, write, error), ([proc.stdout], [], []))
+            waits.append(left)
+            delay = times[len(waits) - 1]
+            if delay is None:
+                return [], [], []
+            elapsed += delay
+            return read, [], []
+
+        proc.stdout.read.side_effect = [markers[i:i+1] for i in range(5)]
+        proc.poll.return_value = exited
+        with patch.object(route_approval, "select") as selector, patch.object(route_approval, "time") as timer, \
+                patch("builtins.print"):
+            selector.select.side_effect = ready
+            timer.monotonic.side_effect = lambda: elapsed
+            route_approval.wait_for_observer(proc)
+        return waits
+
+    def test_cold_start_does_not_extend_tcp_deadline(self):
+        self.assertEqual(self.run_script(times=(1, 2, 3, 3, 4)), [10, 9, 7, 4, 5])
+        for delays, stage in [((2, 3, 4, 1, 1), "initial pair"), ((1, 1, 1, 1, 5), "TCP control"),
+                              ((1, None), "imports"), ((1, 1, 1, 1, None), "TCP control")]:
+            with self.assertRaisesRegex(RuntimeError, stage):
+                self.run_script(times=delays)
+
+    def test_no_early_readiness_or_dead_observer(self):
+        for frames in (b"", b"R", b"SI", b"SIAR", b"SIFRA", b"SIFAY"):
+            with self.assertRaises(RuntimeError):
+                self.run_script(markers=frames)
+        with self.assertRaises(RuntimeError):
+            self.run_script(exited=0)
+
+
 class RouteSession(unittest.TestCase):
     def setUp(self):
         self.queue = []
