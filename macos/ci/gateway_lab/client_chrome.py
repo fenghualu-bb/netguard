@@ -211,6 +211,28 @@ def reply(code, body=b"", *, script=False):
             b"\r\nConnection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
 
 
+def prove_listeners(traps):
+    """A real accept on every TCP trap by the unselected fixture.
+
+    Never consume an application connection as a positive control. All
+    other traps must remain quiet even while the selected one is tested.
+    """
+    require(len(traps) == 6 and not select.select(traps, [], [], 0)[0], "unexpected queued traffic")
+    for trap, host in zip((traps[0], traps[1], traps[4], traps[5]), (LOOP, "::1", LOOP, "::1")):
+        endpoint = trap.getsockname()[:2]
+        require(endpoint[0] == host and 1024 <= endpoint[1] <= 65535, "unexpected trap endpoint")
+        with socket.create_connection(endpoint, timeout=2) as sender:
+            require(select.select(traps, [], [], 2)[0] == [trap], "inactive or unexpected TCP trap")
+            with trap.accept()[0] as accepted:
+                require(accepted.getpeername()[:2] == sender.getsockname()[:2]
+                        and sender.getpeername()[:2] == accepted.getsockname()[:2] == endpoint,
+                        "non-control trap receipt")
+                accepted.settimeout(2)
+                sender.sendall(b"control")
+                require(accepted.recv(7, socket.MSG_WAITALL) == b"control", "incomplete trap control")
+    require(not select.select(traps, [], [], 0)[0], "late non-control receipt")
+
+
 def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
     from client_offline import unplug
 
@@ -220,8 +242,12 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
     # RFC 6455 opening handshake for a single fixed two-byte result, with
     # neither a negotiated extension nor a browser debugging connection.
     accept = base64.b64encode(hashlib.sha1(key[0] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
-    narrow(conn, traps[1], traps[4], traps[5])
+    check_quiet = narrow(conn, traps[1], traps[4], traps[5])
     with unplug(gate, traps[0]):
+        # SO_ACCEPTCONN raised on a hosted Mac. Prove each destination
+        # accepts and delivers instead, before the page can run its test.
+        prove_listeners(traps)
+        check_quiet()
         conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
                      b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         require(select.select([conn] + traps, [], [], 25)[0] == [conn], "bypass or no completion signal")
@@ -242,6 +268,8 @@ def verify_offline(proc, gate, conn, headers, traps, narrow, live_cut, recheck):
         recheck("Chrome after denied ping")
         require(proc.poll() is None and not select.select([conn] + traps, [], [], 0)[0],
                 "late payload, close or Chrome exit during veto")
+        prove_listeners(traps)
+        print("PASS ordinary TCP controls on all four traps before and after offline attempts", flush=True)
         print("PASS same signed WebSocket owner and descriptor after denied ping", flush=True)
 
 
@@ -380,10 +408,7 @@ def run(tmp, spawn, gate, other, narrow, live_cut, sample):
         traps = [other, v6, udp, offline_udp, worker4, worker6]
         require(not select.select([gate] + traps, [], [], .1)[0], "unexpected queued connection")
         # Verify each trap independently before the constrained guest starts.
-        for trap in (other, v6, worker4, worker6):
-            with socket.create_connection(trap.getsockname()[:2], timeout=2):
-                require(select.select([trap], [], [], 2)[0], "inactive TCP trap")
-                trap.accept()[0].close()
+        prove_listeners(traps)
         with socket.socket(type=socket.SOCK_DGRAM) as sender:
             for dest in (udp, offline_udp):
                 sender.sendto(b"control", dest.getsockname())

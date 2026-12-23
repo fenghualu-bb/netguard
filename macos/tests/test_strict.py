@@ -52,6 +52,29 @@ class StrictTests(unittest.TestCase):
         self.assertIn("ng_strict_closed", self.pf.anchor_text)
         self.assertNotIn("ng_strict_peer", self.pf.anchor_text)
 
+    def test_enrollment_invalidates_even_the_legacy_fixture_until_a_new_tick(self):
+        previous = state.read_with_grant()[2]
+        strict.enroll(self.svc, hashlib.sha256(EXIT.encode("ascii")).hexdigest())
+        saved = state.read_with_grant(), self.pf.anchor_text
+        self.assertIsNone(saved[0][2])
+        self.assertFalse(self.svc.write_status()["egress_review"]["can_activate"])
+        with self.assertRaisesRegex(strict.Refused, "完整的基础核验"):
+            activate_fixture(self.svc)
+        self.measure.assert_not_called()
+        self.assertEqual(saved, (state.read_with_grant(), self.pf.anchor_text))
+        self.assertFalse(strict.required())
+        self.clock.advance(1)
+        self.svc.tick()
+        _, guard, renewed = state.read_with_grant()
+        self.assertGreater(renewed["verified"], previous["verified"])
+        self.assertEqual(guard["observations"]["enrollment_stamp"], strict.current_stamp())
+        ready = state.read_with_grant(), self.pf.anchor_text
+        with self.assertRaises(strict.Refused):
+            strict.change(self.svc, "on")
+        self.assertEqual(ready, (state.read_with_grant(), self.pf.anchor_text))
+        self.assertFalse(strict.required())
+        self.start()
+
     def test_activate_and_renew(self):
         first = self.start()
         self.assertNotIn("ng_strict_peer", Path(paths.ANCHOR_FILE).read_text())

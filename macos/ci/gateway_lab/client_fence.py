@@ -10,6 +10,7 @@ import grp
 import os
 from pathlib import Path
 import pwd
+import re
 import select
 import signal
 import socket
@@ -109,7 +110,7 @@ def browser_denials(active, forbidden, traps):
     for trap, host in zip(traps, (V6, LOOP, V6)):
         endpoint = trap.getsockname()
         require(endpoint[0] == host and 1024 <= endpoint[1] <= 65535
-                and trap.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1,
+                and trap.type == socket.SOCK_STREAM and trap.fileno() >= 0,
                 "inactive browser trap")
         ports.append(endpoint[1])
     page6, worker4, worker6 = ports
@@ -213,12 +214,22 @@ def isolated(port, forbidden):
         print("PASS disposable guest restored its empty NetGuard anchor and initial PF status", flush=True)
 
 
-EXEC = """
+CHECK_IDS = """
 import os, sys
 uid, gid = map(int, sys.argv[1:3])
 if (os.getuid(),os.geteuid(),os.getgid(),os.getegid()) != (uid,uid,gid,gid) or uid == 0:
     sys.exit(91)
+"""
+
+EXEC = CHECK_IDS + """
 os.execve(sys.argv[3], sys.argv[3:], os.environ)
+"""
+
+SENDER_PREFIX = """
+os.write(1, b'I')
+del sys.argv[1:3]
+import socket
+os.write(1, b'S')
 """
 
 CONTROL = """
@@ -249,15 +260,48 @@ def command(user, gid, args):
     return ["/usr/bin/python3", "-IB", "-c", EXEC, str(user.pw_uid), str(gid)] + list(args)
 
 
+def send_control(user, gid, args, *, link=False):
+    """One isolated interpreter for a fixed control, never a client binary.
+
+    The same identity check still precedes importing socket. Mark the two
+    milestones without emitting arguments, endpoints or child process output.
+    A timeout is fatal, even when the kernel recorded a hit.
+    """
+    from client_link import PEER, SENDER, SOURCE
+    require(user.pw_uid > 0 and gid in (GID, user.pw_gid), "unexpected sender identity")
+    if link:
+        require(len(args) == 5 and re.fullmatch("utun[0-9]+", args[0]) and args[1:3] == [SOURCE, PEER]
+                and args[3] in {str(n) for n in range(52000, 52009)}
+                and args[4] in ("tcp", "udp", "sendto"), "unexpected link control")
+        script, timeout = SENDER, 6
+    else:
+        require(len(args) == 4 and args[0] in (LOOP, V6) and re.fullmatch("[0-9]{4,5}", args[1])
+                and 1024 <= int(args[1]) <= 65535 and args[2] in ("tcp", "udp")
+                and (args[3] == "connect" or args[2:] == ["udp", "sendto"]), "expected loopback control")
+        script, timeout = CONTROL, 8
+    cmd = ["/usr/bin/python3", "-ISB", "-c", CHECK_IDS + SENDER_PREFIX + script,
+           str(user.pw_uid), str(gid), *args]
+    options = identity(user, gid)
+    options["stdout"] = subprocess.PIPE
+    try:
+        result = subprocess.run(cmd, env=dict(PATH="/usr/bin:/bin"), cwd="/tmp",
+                                timeout=timeout, **options)
+    except subprocess.TimeoutExpired as exc:
+        stage = {b"": "startup", b"I": "imports", b"IS": "socket or exit"}.get(exc.stdout or b"", "unknown")
+        print("OBS control timeout", "link" if link else "loopback",
+              "selected" if gid == GID else "ordinary", stage, flush=True)
+        require(False, "control exceeded its deadline")
+    require(result.stdout == b"IS", "unverified sender startup")
+    return result.returncode
+
+
 def control(user, pf, sock, allowed, label, *, ordinary=False, sendto=False):
     gid = user.pw_gid if ordinary else GID
     tcp = sock.type == socket.SOCK_STREAM
     addr, port = sock.getsockname()[:2]
     before = pf.packet_count(label)
-    args = ["/usr/bin/python3", "-IB", "-c", CONTROL, addr, str(port), "tcp" if tcp else "udp",
-            "sendto" if sendto else "connect"]
-    rc = subprocess.run(command(user, gid, args), env=dict(PATH="/usr/bin:/bin"), cwd="/tmp",
-                        timeout=8, **identity(user, gid)).returncode
+    args = [addr, str(port), "tcp" if tcp else "udp", "sendto" if sendto else "connect"]
+    rc = send_control(user, gid, args)
     hit = pf.packet_count(label) - before
     received = bool(select.select([sock], [], [], .4)[0])
     print("OBS control", label, "ordinary" if ordinary else "selected", args[-1],
@@ -342,12 +386,24 @@ def applications(user, pf, verify, replace, gate, other, directory):
         changes.extend(value - n for value, n in zip(pf.packet_counts(labels), before))
 
     browser_labels = ("ng_vm_page4", "ng_vm_page6", "ng_vm_worker4", "ng_vm_worker6")
+    offline_labels = ("ng_vm_report", "ng_vm_new", *browser_labels, "ng_vm_offline_ice")
+    offline_baseline = []
 
     def narrow(conn, page6, worker4, worker6):
         checkpoint()
         replace(None, report=conn, traps=(page6, worker4, worker6))
-        require(not any(pf.packet_counts(browser_labels)), "direct attempts before WebSocket opening")
         report_socket.append(conn)
+        require(not any(pf.packet_counts(browser_labels)), "early direct traffic")
+
+        def check_quiet():
+            verify()
+            # Earlier speculative proxy SYNs must not stand in for a
+            # page request made after the positive listener controls.
+            counts = pf.packet_counts(offline_labels)
+            require(not offline_baseline and not any(counts[2:]), "unexpected browser baseline")
+            offline_baseline.extend(counts)
+
+        return check_quiet
 
     def live_cut(conn, challenge, recheck):
         # Desktop creates its own empty support directory after exec.
@@ -359,7 +415,8 @@ def applications(user, pf, verify, replace, gate, other, directory):
                 "unexpected live socket")
         require(callable(recheck), "missing live signed client attribution")
         if ROLE == "fence-chrome":
-            hits = pf.packet_counts(("ng_vm_report", "ng_vm_new", *browser_labels, "ng_vm_offline_ice"))
+            require(len(offline_baseline) == len(offline_labels), "missing offline browser baseline")
+            hits = [n - old for n, old in zip(pf.packet_counts(offline_labels), offline_baseline)]
             print("OBS browser while down: verdict/new SYN/page v4/v6/worker v4/v6/new STUN port", hits, flush=True)
             require(report_socket == [conn] and min(hits) > 0, "insufficient offline browser evidence")
         else:
@@ -428,7 +485,7 @@ def experiment(user):
             controls(user, pf, gate, other)
             verify()
             from client_link import verify_link
-            verify_link(user, pf, identity, command, GID)
+            verify_link(user, pf, send_control, GID)
             verify()
             from client_rollover import rotate
             with listener() as checked, listener() as fresh:

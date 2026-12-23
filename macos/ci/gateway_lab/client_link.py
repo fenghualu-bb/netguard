@@ -87,7 +87,7 @@ def _observe(tun, receipts, duration):
         receipts[port] = mode, seen + 1
 
 
-def verify_link(user, pf, identity, command, gid):
+def verify_link(user, pf, send_control, gid):
     # Repeat all job, empty-home and identity guards before creating a device.
     from client_fence import GID, guest, require
     require(os.getuid() == os.geteuid() == 0 and sys.argv[1:] == ["--fixture"]
@@ -115,9 +115,7 @@ def verify_link(user, pf, identity, command, gid):
                 if restricted:
                     denied.add(port)
                 before = pf.packet_count(label)
-                args = ["/usr/bin/python3", "-IB", "-c", SENDER, name, SOURCE, PEER, str(port), mode]
-                rc = subprocess.run(command(user, group, args), env=dict(PATH="/usr/bin:/bin"),
-                                    cwd="/tmp", timeout=6, **identity(user, group)).returncode
+                rc = send_control(user, group, [name, SOURCE, PEER, str(port), mode], link=True)
                 _observe(tun, receipts, .25)
                 hits = pf.packet_count(label) - before
                 count = receipts[port][1]

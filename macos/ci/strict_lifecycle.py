@@ -60,7 +60,10 @@ def main():
             svc.reload_config()
             svc.enable(out=lambda *_: None)
             svc.tick()
+            prior_grant = state.read_with_grant()[2]
+            assert prior_grant
             strict.enroll(svc, hashlib.sha256(target.encode("ascii")).hexdigest())
+            assert state.read_with_grant()[2] is None
             snapshot = Path(paths.STATE)
             assert snapshot.parent != Path("/Library/NetGuard") and not strict.required()
             assert strict.target(svc.cfg) == target and os.path.isfile(strict.path("bound"))
@@ -85,6 +88,21 @@ def main():
                 assert not strict.required() and before == (state.read_with_grant(), pf.anchor_rules())
                 assert svc.write_status()["egress_review"]["can_activate"] is False
                 print("PASS fixed exit: unsupported gateway refusal leaves actual rules and snapshot unchanged")
+                # Enrollment deliberately invalidates the previous base
+                # grant. Neither restoration nor repaint can renew it.
+                with case.assertRaisesRegex(strict.Refused, "完整的基础核验"):
+                    activate_fixture(svc)
+                assert not strict.required() and before == (state.read_with_grant(), pf.anchor_rules())
+                clock.advance(1)
+                svc.tick()
+                _, checked, renewed = state.read_with_grant()
+                assert renewed and renewed["verified"] > prior_grant["verified"]
+                assert checked["observations"]["enrollment_stamp"] == strict.current_stamp()
+                ready = state.read_with_grant(), pf.anchor_rules()
+                with case.assertRaises(strict.Refused):
+                    strict.change(svc, "on")
+                assert not strict.required() and ready == (state.read_with_grant(), pf.anchor_rules())
+                print("PASS enrollment withdrew prior grant, fresh sampler required, production activation still refused")
                 activate_fixture(svc)
                 assert "ng_strict_peer" in pf.anchor_rules()
                 clock.advance(3)
