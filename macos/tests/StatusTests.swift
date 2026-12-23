@@ -97,13 +97,13 @@ struct StatusTests {
             "whitelist": ["203.0.113.0/24", "2001:db8::1"], "observations": proxy
         ]
         func expect(_ overall: Overall, _ changes: [String: Any] = [:], guardChanges: [String: Any] = [:],
-                    launchable: Bool? = nil) throws {
+                    launchable: Bool? = nil, verifiedTarget: Bool = false) throws {
             var fields = valid.merging(changes) { _, new in new }
             fields["guard"] = check.merging(guardChanges) { _, new in new }
             let data = try JSONSerialization.data(withJSONObject: fields)
             model.status = try JSONDecoder().decode(NGStatus.self, from: data)
             precondition(model.overall == overall, "expected \(overall), saw \(model.overall)")
-            precondition(model.indicator != .ok && model.egressReview.tone != .ok)
+            precondition((model.indicator == .ok) == verifiedTarget && model.egressReview.tone != .ok)
             precondition(model.canLaunchClaude == (launchable ?? (overall == .ok && model.status?.claude?.main_running != true)))
             if overall != .ok {
                 precondition(chainNodes(model.status, overall: overall).last?.tone != .ok)
@@ -188,7 +188,7 @@ struct StatusTests {
         try expect(.ok, preview)
         precondition(model.egressReview.code == .observed && model.summaryTitle == "出口抽查匹配，末端未验证")
         precondition(model.egressReview.nextStep == "核对上游出口。" && model.indicator == .warn)
-        precondition(model.status?.strictActions == [] && model.badge == "出口待验证")
+        precondition(model.status?.strictActions == [] && model.badge == "出口抽查匹配")
         precondition(model.status?.review(at: now + 14).code == .observed)
         precondition(model.status?.review(at: now + 15).code == .unavailable)
         precondition(model.status?.review(at: now - 1).code == .unavailable)
@@ -224,6 +224,32 @@ struct StatusTests {
             precondition(model.status?.strictActions == [] && model.egressReview.code.rawValue == code)
             precondition(model.summaryTitle == "核验未完成")
             precondition(model.indicator == (code == "mismatch" ? .bad : .warn))
+        }
+
+        let scoped = observed.merging(["code": "unavailable", "headline": "普通出口仅供参考",
+                                      "claude_target_match": true]) { _, new in new }
+        let scopedStatus: [String: Any] = ["exit_check": "claude", "proxy_down": "block", "egress_review": scoped,
+                                    "strict": strict(["mode": "off", "available": false]),
+                                    "whitelist": ["203.0.113.8", "203.0.113.0/24"]]
+        try expect(.ok, scopedStatus, verifiedTarget: true)
+        precondition(model.badge == "Claude 已核验" && model.headline.contains("未强制整机"))
+        precondition(model.status?.claudeTargetMatch(at: now + 15) == nil)
+        precondition(model.status?.claudeTargetMatch(at: now - 1) == nil)
+        precondition(model.summaryTitle.contains("登记 IP") && model.egressReview.tone == .warn)
+        let different = scoped.merging(["code": "mismatch", "claude_target_match": false]) { _, v in v }
+        try expect(.ok, scopedStatus.merging(["egress_review": different]) { _, v in v })
+        precondition(model.indicator == .bad && model.badge == "出口不符")
+        let other = scoped.merging(["code": "mismatch", "headline": "普通出口不同"]) { _, v in v }
+        try expect(.ok, scopedStatus.merging(["egress_review": other]) { _, v in v }, verifiedTarget: true)
+        precondition(model.egressReview.tone == .bad && model.badge == "Claude 已核验")
+        try expect(.bad, scopedStatus.merging(["phase": "isolated", "claude_block": true]) { _, v in v },
+                   guardChanges: ["lockdown": true])
+        try expect(.warn, scopedStatus.merging(["flow_authorized": false]) { _, v in v })
+        try expect(.stale, scopedStatus.merging(["updated_at": now - 61]) { _, v in v })
+        for edit in [["valid_until": now - 1], ["valid_until": now + 90], ["can_activate": true],
+                     ["claude_target_match": "true"]] as [[String:Any]] {
+            let invalid = scoped.merging(edit) { _, v in v }
+            try expect(.ok, scopedStatus.merging(["egress_review": invalid]) { _, v in v })
         }
 
         let dual: [String: Any] = ["egress_checked": true, "egress_ok": true, "egress": "2001:db8:0:0:0:0:0:1",
@@ -459,6 +485,10 @@ struct StatusTests {
             precondition(model.timeoutProgress == i && model.summaryTitle.contains("\(i)/2"))
             precondition(!model.canLaunchClaude && model.resolution.contains("仍在隔离"))
             precondition(model.status?.quick_checks?.first?.label == "三次超时")
+            try expect(.bad, automatic, guardChanges: ["lockdown": true, "reason_codes": ["unverified"],
+                                                      "reasons": ["检测页响应不完整"]])
+            precondition(model.timeoutProgress == i && model.summaryTitle.contains("检测中断"))
+            precondition(!model.canLaunchClaude && !model.summaryTitle.contains("超时"))
         }
         try expect(.bad, automatic, guardChanges: timeout.merging(["manual_required": true]) { _, v in v })
         precondition(model.timeoutProgress == nil && !model.resolution.contains("自动解锁"))

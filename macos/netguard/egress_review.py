@@ -114,7 +114,22 @@ def assess_snapshot(state, guard, cfg, *, target, now, status):
                           authorized=status["flow_authorized"], integrity=status["integrity"])
         ttl = status["verification_ttl"]
         origins = [status["updated_at"]]
-        if result["matched"]:
+        # Separate the live Claude-only decision from the two-endpoint
+        # observation. Never infer a target from an allowlist or a partial IP.
+        obs = status.get("observations") or {}
+        scoped = (cfg.get("exit_check") == "claude" and status["phase"] == "protected"
+                  and status["flow_authorized"] is True and status["strict"]["mode"] == "off"
+                  and state.get("direct") is False and cfg.get("proxy_down") == "block"
+                  and result["code"] in ("unavailable", "mismatch")
+                  and isinstance(_address(target), ipaddress.IPv4Address)
+                  and target in cfg["whitelist"] and cfg.get("claude_check_url") == config.DEFAULTS["claude_check_url"]
+                  and guard["observations"].get("claude_egress") == obs.get("claude_egress")
+                  and obs.get("egress_checked") is False and not obs.get("claude_egress_why")
+                  and policy.verified(obs, now) and obs["checked_at"] == guard["last_verified"]
+                  and obs.get("policy_key") == policy.config_key(cfg))
+        if scoped:
+            result["claude_target_match"] = obs["claude_egress"] == target
+        if result["matched"] or scoped:
             origins.extend((status["observations"]["checked_at"], guard["last_verified"], guard["last_check"]))
             if status["strict"]["mode"] == "active":
                 origins.append(status["strict"]["verified_at"])

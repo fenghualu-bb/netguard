@@ -184,6 +184,25 @@ class Transport(unittest.TestCase):
         self.assertTrue(moved.changed)
         self.assertFalse(moved.timed_out)
 
+    def test_interruption_requires_a_trusted_curl_trailer_and_empty_body(self):
+        headers = "\n200 0.001000 1.450000 1.774000"
+        empty = "\n000 0.001000 0.000000 0.000000"
+        for rc in (18, 28, 56, 92):
+            cut = self.trace(rc, headers)
+            self.assertTrue(cut.changed and cut.interrupted)
+            self.assertFalse(cut.ip or cut.timed_out)
+            self.assertFalse(self.trace(rc, headers, final_route="en0").interrupted)
+        for rc in (7, 52, 56):
+            self.assertTrue(self.trace(rc, empty).interrupted)
+            self.assertFalse(self.trace(rc, empty, final_route="en0").interrupted)
+        for rc in (35, 60, 124):
+            for data in (headers, empty):
+                self.assertFalse(self.trace(rc, data).interrupted)
+        for data in ("", "\n000", "\n200", "ip=" + GOOD + headers, "ip=" + BAD + headers,
+                     b"ip=192.", "\n" + headers, headers.replace("200", "403"),
+                     headers.replace("1.450000", "0.000000"), headers + " unrelated"):
+            self.assertFalse(self.trace(28, data).interrupted)
+
     def test_partial_curl_responses_veto_other_results(self):
         for data in ("\n000", "\n000 0.005000 0.250000 0.300000",
                      "\n000 0.005000 0.250000 bad", "\n200 0.005000 0.250000 0.000000",

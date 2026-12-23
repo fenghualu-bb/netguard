@@ -546,7 +546,16 @@ class Probes:
             empty = (data.startswith("\n") and not body and code == "000"
                      and summary.endswith(" 0.000000"))
             if result.stdout and not empty:
-                return quick.Sample(stages=stages, reason="检测页响应不完整", changed=True)
+                # A structured HTTP 200 with no body may be a transfer cut
+                # immediately after headers. Still veto this round. Only a
+                # later, isolated recheck may recover from this case. Never
+                # classify a partial body, certificate error or killed curl.
+                headers_only = (result.returncode in (18, 28, 56, 92)
+                                and data == "\n" + summary and code == "200"
+                                and "tls_ms" in stages and "first_byte_ms" in stages
+                                and probe.route_interface(addr) == tun)
+                return quick.Sample(stages=stages, reason="检测页响应不完整", changed=True,
+                                    interrupted=headers_only)
             if result.returncode in (28, 124):
                 # A subprocess deadline (124) may have truncated curl's
                 # output. Only curl itself can confirm a transport timeout
@@ -556,7 +565,10 @@ class Probes:
                 if probe.route_interface(addr) != tun:
                     return quick.Sample(stages=stages, reason="目标路由变化", changed=True)
                 return quick.Sample(stages=stages, reason="超时", timed_out=True)
-            return quick.Sample(stages=stages, reason=curl_reason(result), changed=result.returncode not in (7, 35, 52, 56))
+            # 35 can also mean certificate or TLS configuration trouble.
+            reset = (empty and result.returncode in (7, 52, 56) and probe.route_interface(addr) == tun)
+            return quick.Sample(stages=stages, reason=curl_reason(result),
+                                changed=result.returncode not in (7, 35, 52, 56), interrupted=reset)
         ip = parse_trace(body)
         if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
             return quick.Sample(stages=stages, ip=ip)

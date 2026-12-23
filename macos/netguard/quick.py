@@ -1,4 +1,4 @@
-"""Fresh TUN traces share the old 2 + 2 second budget. Never issue a grant."""
+"""Fresh TUN traces share a hard four-second budget. Never issue a grant."""
 import queue
 import threading
 import time
@@ -45,14 +45,50 @@ class Sample(NamedTuple):
     timed_out: bool = False     # Transport evidence from one completed curl.
     pure_timeout: bool = False  # All issued requests returned that evidence.
     inconclusive: bool = False  # Transport failure with no contradictory exit evidence.
+    interrupted: bool = False  # Empty, classified transfer failure. Never a positive observation.
+
+
+class Transfer:
+    """Keep negative evidence from outstanding workers after an immediate veto.
+
+    This object lives only in the current daemon. Do not wait for an outstanding
+    worker before isolating, or let that worker release a lock. Once isolated,
+    the sampler can discard a recovery attempt if any response was ambiguous.
+    """
+    def __init__(self):
+        self._lock = Lock()
+        self._replies = {}
+
+    def start(self, number):
+        with self._lock:
+            self._replies[number] = None
+
+    def finish(self, number, sample, on_time):
+        with self._lock:
+            if on_time:
+                self._replies[number] = sample
+
+    def consistent(self, original):
+        with self._lock:
+            rows = list(self._replies.values())
+        if not original or not all(rows) or not any(r.interrupted for r in rows):
+            return False
+        for row in rows:
+            if row.ip:
+                if row.changed or row.ip != original or row.interrupted or row.timed_out:
+                    return False
+            elif not (row.interrupted or (row.timed_out and not row.changed)):
+                return False
+        return True
 
 
 def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
-          clock=time.monotonic, interval=2.0, stagger=0.15):
+          clock=time.monotonic, interval=2.0, stagger=0.15, shared_window=False):
     """Overlap slow connections. A fresh result cannot overrule a veto.
 
-    A 150 ms head start keeps a single request on the fast path. The optional
-    third connection has to finish *within* the second one's remaining time.
+    With shared_window the midpoint checks the route, not the end of the
+    first transfer. A slow TLS handshake must leave time to read the body.
+    The optional third connection must fit within the original window.
     Only the caller consumes results, never a late worker.
     """
     replies = queue.Queue()
@@ -60,6 +96,8 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
     start = clock()
     midpoint = start + interval
     end = start + 2 * interval
+    first_deadline = end - interval / 4 if shared_window else midpoint
+    transfer = Transfer() if shared_window else None
     deadlines = {}
     results = {}
     rechecked = False
@@ -74,10 +112,15 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
         pure = (rechecked and len(deadlines) >= 2 and len(results) == len(deadlines)
                 and clock() <= end + .05 and all(s.timed_out and not s.ip and not s.changed
                                                 for s in results.values()))
-        return Sample(reason="、".join(reasons), pure_timeout=pure)
+        interrupted = bool(transfer and not expired and any(s.interrupted for s in results.values()))
+        if interrupted and stats is not None:
+            stats["transfer"] = transfer
+        return Sample(reason="、".join(reasons), pure_timeout=pure, interrupted=interrupted)
 
     def launch(number, deadline):
         deadlines[number] = deadline
+        if transfer:
+            transfer.start(number)
         if stats is not None:
             stats["attempts"] = number
 
@@ -86,11 +129,13 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 sample = attempt(deadline, stop)
             except Exception:
                 sample = Sample(reason="核验出错", changed=True)
+            if transfer:
+                transfer.finish(number, sample, clock() < deadline)
             replies.put((number, sample))
         threading.Thread(target=run, name="netguard-trace", daemon=True).start()
 
     try:
-        launch(1, midpoint)
+        launch(1, first_deadline)
         while True:
             now = clock()
             if now >= end:
@@ -125,7 +170,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                     return failure()
                 if try_rescue:
                     eligible = False
-                    if clock() < end - .45:
+                    if clock() < end - (1.4 if shared_window else .45):
                         # The second curl has a larger local dispatch reserve
                         # than the third. Leave a safe gap between their ends.
                         launch(3, end - .400)
@@ -139,7 +184,9 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
             if sample.ip and not config.ip_in_whitelist(sample.ip, whitelist):
                 return sample
             if sample.changed:
-                return Sample(reason=sample.reason, changed=True)
+                if transfer and sample.interrupted and stats is not None:
+                    stats["transfer"] = transfer
+                return Sample(reason=sample.reason, changed=True, interrupted=sample.interrupted)
             if sample.ip and any(s.ip and s.ip != sample.ip for s in results.values()):
                 return Sample(reason="两次出口不一致", changed=True)
             now = clock()
@@ -154,7 +201,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 results[number] = sample
                 return failure(expired=True)
             if number == 1:
-                if sample.ip and now > midpoint:
+                if sample.ip and now > first_deadline:
                     sample = Sample(reason="首轮核验超时")
                 if not sample.ip:
                     # A staggered second request already has a fixed deadline.

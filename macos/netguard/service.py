@@ -662,6 +662,7 @@ class Service:
                     snapshots.commit(state, guard)
             retry = self._timeout_recovery
             if retry and (not self._recheck_current(retry) or not retry.isolated(state, guard)
+                          or (retry.transfer and not retry.transfer.consistent(retry.exit_ip))
                           or issued or not self.integrity(state)["complete"] or not self.token_live()):
                 self._timeout_recovery = None
             candidate = (self._fast_finding or {}).get("timeout")
@@ -682,7 +683,8 @@ class Service:
             if urgent and guard["enabled"] and not state["claude_block"]:
                 if len(urgent) != 1 or urgent[0]["key"] != "unverified":
                     candidate = None
-                if candidate and self.cfg["require_global_mode"] and not self.cfg["require_claudeguard"]:
+                if (candidate and candidate.transfer is None
+                        and self.cfg["require_global_mode"] and not self.cfg["require_claudeguard"]):
                     action = self._review_timeout(state, guard, candidate, urgent)
                     if action == "verified":
                         self._fast_finding = None
@@ -1108,6 +1110,7 @@ class Service:
     def _recheck_current(self, retry):
         return (not self._path_changed and not self._config_error and not self._watch_error
                 and retry.failures == self._isolation_failures
+                and (retry.transfer is None or strict.target(self.cfg) == retry.exit_ip)
                 and not self._process_error and self._cfg_stamp == self._config_stamp()
                 and retry.current(self._cfg_stamp, self.clock()))
 
@@ -1123,10 +1126,10 @@ class Service:
             return False
         self._timeout_recovery = None  # one attempt only, even on a failed final check
         try:
-            self._release_checked(state, guard, "auto", "超时后原出口连续两次匹配，完整核验通过，自动解除隔离",
+            self._release_checked(state, guard, "auto", "原出口连续两次匹配，完整核验通过，自动解除临时隔离",
                                   retry=retry)
         except UserError:
-            events.add("release_refused", "超时后最终核验未通过，保持隔离，请手动复核")
+            events.add("release_refused", "最终核验未通过，保持隔离，请手动复核")
             return False
         self.notify("NetGuard：已解除临时隔离", "原出口已恢复并通过完整核验。Claude 不会自动启动。")
         return True
@@ -1255,10 +1258,10 @@ class Service:
             details["timeout_review_until"] = state["timeout_review_until"]
         retry = self._timeout_recovery
         if retry and not (error or issued) and retry.isolated(state, guard) and self._recheck_current(retry):
-            if integ.get("complete") and integ.get("token_live"):
-                details["timeout_recovery"] = int(retry.first is not None)
-            else:
+            if not (integ.get("complete") and integ.get("token_live")):
                 self._timeout_recovery = None
+            elif retry.transfer is None or retry.transfer.consistent(retry.exit_ip):
+                details["timeout_recovery"] = int(retry.first is not None)
         stamp = self._cfg_stamp if self._config_stamp() == self._cfg_stamp else None
         status = reporting.project(state, guard, issued, self.cfg, stamp, integ, self.clock(), details)
         status["strict"] = strict.status(self, state, guard, self.clock())
@@ -1336,7 +1339,12 @@ class Service:
             # Don't wait for a slow peer before returning that veto.
             previous = obs.get("claude_egress")
             allowed = [previous] if config.ip_in_whitelist(previous, whitelist) else whitelist
-            result = quick.check(attempt, allowed, still_valid=still_valid, stats=stats, rescue=True)
+            # Keep the short legacy schedule for direct/continuity policies.
+            shared = (not self.direct_on(state) and self.cfg["proxy_down"] == "block")
+            result = quick.check(attempt, allowed, still_valid=still_valid, stats=stats, rescue=True,
+                                 shared_window=shared, stagger=.65 if shared else .15)
+            if not result.interrupted or result.ip or initializing:
+                stats.pop("transfer", None)
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
                 return events.finding("egress_claude", "快速核验发现 Claude 出口不在白名单")
@@ -1359,6 +1367,7 @@ class Service:
                 stats["pure_timeout"] = True
                 reason = "请求全部超时"
         except Exception:
+            stats.pop("transfer", None)
             reason = "核验出错"
         return events.finding("unverified", "快速核验未能确认 Claude 出口（%s），保持隔离" % reason)
 
@@ -1397,10 +1406,24 @@ class Service:
             self._fast_finding = self._quick_claude(state, guard, tun, stats)
             if self._fast_finding:
                 outcome = self._fast_finding["key"]
-                if stats.get("pure_timeout") and outcome == "unverified" and not self._direct.pending:
-                    self._fast_finding["timeout"] = recheck.TimeoutRecovery.capture(
+                transfer = stats.get("transfer")
+                if ((stats.get("pure_timeout") or transfer) and outcome == "unverified"
+                        and not self._direct.pending):
+                    candidate = recheck.TimeoutRecovery.capture(
                         state, guard, self.cfg, self._cfg_stamp, version, issued, self.clock(),
                         self._isolation_failures)
+                    if transfer and candidate:
+                        # A partial reply is never eligible for in-session
+                        # review. Recovery starts behind the closed gate only,
+                        # on a previously authorized, explicitly enrolled IP.
+                        if (not self.cfg["require_global_mode"] or self.cfg["require_claudeguard"]
+                                or candidate.exit_ip != strict.target(self.cfg)
+                                or (guard["observations"].get("flclash") or {}).get("mode") != "global"):
+                            candidate = None
+                        else:
+                            candidate.transfer = transfer
+                    if candidate:
+                        self._fast_finding["timeout"] = candidate
             elif not guard["observations"].get("claude_egress"):
                 outcome = "full_check"
             elif stats.get("missing"):

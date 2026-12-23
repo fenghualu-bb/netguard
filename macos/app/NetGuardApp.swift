@@ -449,11 +449,13 @@ struct EgressReview: Decodable {
     let detail: String
     let nextStep: String
     let validUntil: Double?
+    let claudeTargetMatch: Bool?
 
     var tone: Tone { code == .mismatch ? .bad : .warn }
 
     private enum CodingKeys: String, CodingKey {
         case code, headline, detail, nextStep = "next_step", validUntil = "valid_until", canActivate = "can_activate"
+        case claudeTargetMatch = "claude_target_match"
     }
 
     // A damaged or unfamiliar report must not hide existing isolation or local recovery controls.
@@ -472,6 +474,7 @@ struct EgressReview: Decodable {
         self.detail = detail
         self.nextStep = next
         self.validUntil = try? fields.decode(Double.self, forKey: .validUntil)
+        self.claudeTargetMatch = try? fields.decode(Bool.self, forKey: .claudeTargetMatch)
     }
 
     private init(_ headline: String, _ detail: String) {
@@ -480,6 +483,7 @@ struct EgressReview: Decodable {
         self.detail = detail
         nextStep = "请等待后台返回新的预检结果。"
         validUntil = nil
+        claudeTargetMatch = nil
     }
 
     static let missing = EgressReview("单一出口未验证", "后台未提供可用的单一出口预检结果。")
@@ -552,6 +556,21 @@ enum StrictAction: String {
 struct NGStatus: Decodable {
     var strict: NGStrict?
     private var egressReview: EgressReview?
+    var exitCheck: String?
+
+    /// Presentation only. This never participates in a launch or a release.
+    func claudeTargetMatch(at now: Double) -> Bool? {
+        let evidence = review(at: now)
+        guard exitCheck == "claude", direct == false, proxyDown == "block",
+              strictState(at: now) == .off, strict?.target?.isEmpty == false,
+              evidence.code == .unavailable || evidence.code == .mismatch,
+              let until = evidence.validUntil, until.isFinite, now < until, until <= now + 30,
+              ready(at: now), freshObservation(at: now),
+              let o = observations, o.egress_checked == false,
+              let address = o.claude_egress, whitelist?.contains(address) == true,
+              o.claude_egress_why == nil else { return nil }
+        return evidence.claudeTargetMatch
+    }
 
     func review(at now: Double) -> EgressReview {
         guard let review = egressReview else { return .missing }
@@ -765,6 +784,7 @@ struct NGStatus: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case status_version, flow_authorized, strict
+        case exitCheck = "exit_check"
         case egressReview = "egress_review"
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
@@ -996,7 +1016,7 @@ final class Model: ObservableObject {
     // Only the live daemon can signal a pending recheck. Old timeout records
     // and historical probe counts are never instructions to wait for release.
     var timeoutProgress: Int? {
-        guard let s = status, s.phase == "isolated", lockCause == .timeout,
+        guard let s = status, s.phase == "isolated", lockCause == .timeout || lockCause == .missing,
               s.claudeBlock == true, s.flow_authorized == false, s.rulesVerified,
               s.directCheck?.anomaly != true, s.guardInfo?.check_error == nil,
               s.guardInfo?.manual_required != true, let step = s.timeoutRecovery,
@@ -1033,10 +1053,14 @@ final class Model: ObservableObject {
     var strictConfigured: Bool { status?.strictConfigured == true }
     var egressReview: EgressReview { status?.review(at: Date().timeIntervalSince1970) ?? .missing }
 
-    // The daemon's Claude authorization remains independent of whole-device evidence.
-    // A successful local check alone never earns a green shield.
+    private var claudeMatch: Bool? {
+        guard overall == .ok else { return nil }
+        return status?.claudeTargetMatch(at: Date().timeIntervalSince1970)
+    }
+
     var indicator: Overall {
         guard overall == .ok else { return overall }
+        if let match = claudeMatch { return match ? .ok : .bad }
         return egressReview.code == .mismatch ? .bad : .warn
     }
 
@@ -1054,7 +1078,11 @@ final class Model: ObservableObject {
         if overall == .bad { return "需要检查" }
         if case .paused = strictState { return "旧版限制暂停" }
         if partialCoverage != nil { return "Claude 已授权" }
-        if overall == .ok { return egressReview.code == .mismatch ? "出口不符" : "出口待验证" }
+        if let match = claudeMatch { return match ? "Claude 已核验" : "出口不符" }
+        if overall == .ok {
+            if egressReview.code == .mismatch { return "出口不符" }
+            return egressReview.code == .observed ? "出口抽查匹配" : "白名单已匹配"
+        }
         return overall.word
     }
 
@@ -1109,7 +1137,7 @@ final class Model: ObservableObject {
             return "请先恢复已加入白名单的代理出口。"
         }
         if s.exitsVerified && g.last_findings?.isEmpty == true {
-            return "最近检测的 Claude 出口已匹配。仍在隔离，点击“核验并解锁”完成全部检查。"
+            return "最近检测的 Claude 出口在白名单内。仍在隔离，请确认登记 IP 后点击“核验并解锁”。"
         }
         return "保持隔离，等异常消失后点击“核验并解锁”。"
     }
@@ -1168,6 +1196,10 @@ final class Model: ObservableObject {
         let guardStatus = claudeGuardStatus(s)
         if guardStatus.tone != .ok && guardStatus.tone != .neutral { return "ClaudeGuard · " + guardStatus.text }
         if overall != .ok { return "缺少完整的保护核验结果" }
+        if let match = claudeMatch {
+            return match ? "Claude 本轮出口与登记 IP 一致。普通流量仅供参考，未强制整机使用该 IP。"
+                         : "Claude 出口在白名单内，但与登记 IP 不同。请先核对代理线路。"
+        }
         return egressReview.headline
     }
 
@@ -1187,7 +1219,9 @@ final class Model: ObservableObject {
         if reviewingTimeout {
             return sample.mainRunning == true ? "出口超时 · 保留当前会话" : "出口超时 · 暂停启动 Claude"
         }
-        if let step = timeoutProgress { return "出口超时 · 自动复核 \(step)/2" }
+        if let step = timeoutProgress {
+            return (lockCause == .timeout ? "出口超时" : "检测中断") + " · 自动复核 \(step)/2"
+        }
         if let cause = lockCause { return cause.title }
         if case .paused = strictState { return "旧版限制" + strictState.label }
         if overall == .warn {
@@ -1201,6 +1235,9 @@ final class Model: ObservableObject {
         }
         switch overall {
         case .ok:
+            if let match = claudeMatch {
+                return match ? "Claude 出口匹配登记 IP" : "Claude 出口与登记 IP 不同"
+            }
             let review = egressReview
             if status?.desktopContinuity == true && review.code == .unavailable {
                 return review.headline + " · 桌面会话优先"
@@ -2537,7 +2574,7 @@ struct EgressReviewCard: View {
         let actions = model.status?.strictActions ?? []
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                SectionHeading(title: "单一出口预检", icon: "globe")
+                SectionHeading(title: "整机出口预检", icon: "globe")
                 Spacer(minLength: 0)
                 Text("仅供查看").font(.caption).foregroundStyle(quietText)
             }

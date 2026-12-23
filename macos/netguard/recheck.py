@@ -29,6 +29,7 @@ class TimeoutRecovery:
     timer: float
     failures: int
     first: float = None
+    transfer: object = None  # Non-timeout failure. Isolation must precede any new check.
 
     @classmethod
     def capture(cls, state, guard, cfg, stamp, version, issued, now, failures):
@@ -61,6 +62,7 @@ class TimeoutRecovery:
 
     def clean(self, state, obs, now):
         return (self.within(now) and self.same_path(obs) and policy.verified(obs, now)
+                and (self.transfer is None or self.transfer.consistent(self.exit_ip))
                 and obs.get("egress") and obs.get("claude_egress") == self.exit_ip
                 and obs["checked_at"] >= int(self.started)
                 and (not policy.direct_on(state) or direct.recovered(state["direct_check"], obs)))
