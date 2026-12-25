@@ -351,7 +351,8 @@ struct StatusTests {
         precondition(model.status?.reviewingTimeout(at: now + 19.9) == true)
         precondition(model.status?.reviewingTimeout(at: now + 20) == false)
         precondition(model.lockCause == nil && model.timeoutProgress == nil)
-        precondition(model.status?.quick_checks?.map(\.label) == ["复核通过", "超时转复核"])
+        precondition(model.status?.quick_checks?.map(\.label) == ["复核通过", "转入出口复核"])
+        precondition(model.status?.quick_checks?.last?.detail.contains("3 次超时") == true)
         precondition(model.status?.displayedExits == nil && model.exitVerdict.tone != .ok)
         let reviewNodes = chainNodes(model.status, overall: model.overall)
         precondition(reviewNodes.last?.detail == "暂停启动")
@@ -360,7 +361,17 @@ struct StatusTests {
         let desktop: [String: Any] = ["main_running": true, "checked_at": now, "count": 1]
         try expect(.warn, review.merging(["claude": desktop]) { _, v in v })
         precondition(model.summaryTitle.contains("保留当前会话") && model.headline.contains("尚未隔离"))
-        precondition(model.resolution.contains("自动恢复") && model.resolution.contains("持续异常会隔离"))
+        precondition(model.resolution.contains("自动恢复") && model.headline.contains("持续异常会隔离"))
+        // A review can follow an interrupted response without a single timeout.
+        let interrupted = history[0].merging(["outcome": "reviewing"]) { _, v in v }
+        for process in [desktop, ["main_running": false, "checked_at": now, "count": 0]] {
+            try expect(.warn, review.merging(["claude": process, "quick_checks": [interrupted]]) { _, v in v })
+            precondition(model.reviewingTimeout && !model.canLaunchClaude && model.lockCause == nil)
+            precondition(model.summaryTitle.contains("出口复核中") && !model.summaryTitle.contains("超时"))
+            precondition(model.resolution.contains("已有连接仍可能通信") && model.resolution.contains("NetGuard 启动入口已暂停"))
+            precondition(model.status?.quick_checks?.first?.detail.contains("超时") == false)
+            precondition(model.exitVerdict.tone == .neutral && model.status?.displayedExits == nil)
+        }
         try expect(.warn, review.merging(["timeout_review_until": now - 1]) { _, v in v })
         precondition(!model.reviewingTimeout && model.status?.displayedExits == nil)
         precondition(model.summaryTitle == "等待重新核验" && !model.headline.contains("自动恢复"))
@@ -505,6 +516,7 @@ struct StatusTests {
         precondition(model.lockCause == .missing && !model.summaryTitle.contains("超时"))
         try expect(.bad, isolated, guardChanges: ["lockdown": true, "reason_codes": ["unverified","egress_claude"]])
         precondition(model.lockCause == .wrongExit && !model.canLaunchClaude)
+        precondition(model.summaryTitle == "出口不在白名单" && model.badge == "已锁定")
         try expect(.bad, ["phase": "degraded", "quick_checks": history], guardChanges: timeout)
         precondition(model.exitVerdict.tone == .neutral && !model.resolution.contains("已匹配"))
         try expect(.stale, ["phase": "isolated", "updated_at": now - 31, "quick_checks": history], guardChanges: timeout)

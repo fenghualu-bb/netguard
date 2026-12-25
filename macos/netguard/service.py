@@ -683,7 +683,9 @@ class Service:
             if urgent and guard["enabled"] and not state["claude_block"]:
                 if len(urgent) != 1 or urgent[0]["key"] != "unverified":
                     candidate = None
-                if (candidate and candidate.transfer is None
+                if (candidate and (candidate.transfer is None or (
+                        "strict" not in state and not state.get("direct") and self.cfg["proxy_down"] == "block"
+                        and candidate.transfer.consistent(candidate.exit_ip, session=True)))
                         and self.cfg["require_global_mode"] and not self.cfg["require_claudeguard"]):
                     action = self._review_timeout(state, guard, candidate, urgent)
                     if action == "verified":
@@ -698,7 +700,8 @@ class Service:
                              observations={}, last_verified=0)
                 complete = self._lock(state, guard, urgent, check_base=bool(candidate))
                 self._fast_finding = None
-                if complete and candidate and candidate.isolated(state, guard):
+                if (complete and candidate and candidate.isolated(state, guard)
+                        and (not candidate.transfer or candidate.transfer.consistent(candidate.exit_ip))):
                     candidate.version = recheck.revision()
                     bound = dict(identity=state.get("iso_identity"), tun=state.get("iso_tun"),
                                  route=state.get("iso_tun"), tun_binding=state.get("iso_binding"),
@@ -796,6 +799,16 @@ class Service:
                 self._lock(state, guard, findings)
                 return guard
             policy.record_sample(state, guard, self.cfg, obs, findings, started, self.clock())
+            # A routine full inspection can miss its response while the old
+            # deadline is still live. Do not send a veto-only probe against
+            # a missing baseline. Spend the next slot on a full inspection.
+            if (issued and not findings and not obs.get("claude_egress")
+                    and state["killswitch"] and guard["enabled"] and not state["claude_block"]
+                    and "strict" not in state and not self.direct_on(state)
+                    and self.cfg["proxy_down"] == "block" and not self.checks_ordinary_exit()
+                    and not self.cfg["require_claudeguard"] and self.cfg["require_global_mode"]
+                    and policy.fresh(guard["last_verified"], self.clock())):
+                self._resample = True
             # Never let settling, grace or a later good probe hide a new risk.
             retry = self._timeout_recovery
             if retry:
@@ -982,8 +995,12 @@ class Service:
             if not valid() or review.remaining() <= 0:
                 return "invalid"
             if not sample.ip and sample.timed_out:
-                urgent[:] = [events.finding("unverified", "快检和复核均超时，未能确认 Claude 出口")]
+                message = ("快检中断，复核超时，未能确认 Claude 出口" if candidate.transfer else
+                           "快检和复核均超时，未能确认 Claude 出口")
+                urgent[:] = [events.finding("unverified", message)]
                 return "timeout"
+            if not sample.ip and sample.reviewable:
+                return reject("复核时检测连接仍中断，未能确认 Claude 出口")
             if (findings or not policy.verified(obs, self.clock()) or obs.get("claude_egress") != candidate.exit_ip
                     or obs["checked_at"] < int(candidate.started) or self._direct.pending
                     or (self.direct_on(state) and not domains.recovered(state["direct_check"], obs))):
@@ -1003,7 +1020,8 @@ class Service:
             guard.update(proposed)
             outcome = "reverified"
             self._last_fast = self.clock()
-            events.add("recovered", "出口快检超时，原出口和防护复核通过，未触发隔离")
+            cause = "检测连接中断" if candidate.transfer else "出口快检超时"
+            events.add("recovered", cause + "，原出口和防护复核通过，未触发隔离")
             return "verified"
         except Exception as exc:
             util.log("出口复核失败（%s）" % type(exc).__name__, "watch")
@@ -1401,6 +1419,11 @@ class Service:
         if self.checks_ordinary_exit():
             ip, label = self.probes.egress(self.cfg["check_url"], max_time=2), "出口"
         elif state["killswitch"]:
+            if (not issued and guard["last_check"] and not guard["observations"].get("claude_egress")
+                    and not self.direct_on(state) and self.cfg["proxy_down"] == "block"
+                    and "strict" not in state and not self.cfg["require_claudeguard"]
+                    and self.cfg["require_global_mode"] and policy.fresh(guard["last_verified"], self.clock())):
+                return True
             stats = {}
             start = time.monotonic()
             self._fast_finding = self._quick_claude(state, guard, tun, stats)
@@ -1413,9 +1436,8 @@ class Service:
                         state, guard, self.cfg, self._cfg_stamp, version, issued, self.clock(),
                         self._isolation_failures)
                     if transfer and candidate:
-                        # A partial reply is never eligible for in-session
-                        # review. Recovery starts behind the closed gate only,
-                        # on a previously authorized, explicitly enrolled IP.
+                        # Only a previously authorized, explicitly enrolled
+                        # IP may qualify. A partial body is never eligible.
                         if (not self.cfg["require_global_mode"] or self.cfg["require_claudeguard"]
                                 or candidate.exit_ip != strict.target(self.cfg)
                                 or (guard["observations"].get("flclash") or {}).get("mode") != "global"):

@@ -93,7 +93,10 @@ class Inspector:
                 if review or continuity or state["claude_block"] or not require or not proxy_up:
                     raise ValueError("invalid strict snapshot")
                 ip = strict_pair  # exact HTTPS pair already measured on this path
-            elif continuity:
+            elif continuity or (not require and review is None and not state.get("claude_block")
+                                and state.get("killswitch") and not state.get("pending") and "strict" not in state
+                                and not policy.check_ordinary(cfg) and not cfg["require_claudeguard"]
+                                and cfg["proxy_down"] == "block" and not state.get("direct")):
                 # Ordinary egress is informational in this policy. Bound it
                 # so a broken third-party site cannot stall the watchdog.
                 ip = self.probes.egress(cfg["check_url"], max_time=2)

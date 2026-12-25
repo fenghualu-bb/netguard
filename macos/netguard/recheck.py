@@ -29,7 +29,7 @@ class TimeoutRecovery:
     timer: float
     failures: int
     first: float = None
-    transfer: object = None  # Non-timeout failure. Isolation must precede any new check.
+    transfer: object = None  # Only the live sampler may evaluate the original transfer evidence.
 
     @classmethod
     def capture(cls, state, guard, cfg, stamp, version, issued, now, failures):
@@ -167,16 +167,27 @@ class SessionReview:
                 if kind == "ordinary":
                     ip = result
                     continue
+                # A repeated handshake failure or empty reset has no positive
+                # value. Allow the independent TLS attempt within the same
+                # deadline, but never overrule a veto or a partial response.
+                empty = (self.candidate.transfer is not None and result.reviewable and not result.changed
+                         and not result.ip and not result.timed_out)
                 if result.changed or (result.ip and result.ip != self.candidate.exit_ip):
                     self.sample = result
                     break
-                if (not result.ip and not result.timed_out) or completed >= deadline:
+                if (not result.ip and not result.timed_out and not empty) or completed >= deadline:
                     self.sample = result
                     self.interrupted = True
                     break
                 answers.append(result)
+                if empty and len(rounds) == 1 and time.monotonic() < deadline - 1:
+                    if not self.valid():
+                        self.interrupted = True
+                        break
+                    launch(False)
                 if len(answers) == len(rounds):
-                    self.sample = next((a for a in answers if a.ip), answers[0])
+                    self.sample = next((a for a in answers if a.ip),
+                                       next((a for a in answers if not a.timed_out), answers[0]))
                     break
         finally:
             for stop in rounds:

@@ -137,7 +137,18 @@ def record_sample(state, guard, cfg, obs, findings, started, now):
           and (not findings or obs.get("path_changed") or not obs.get("claude_egress")
                or (check_ordinary(cfg) and not obs.get("egress")))
           and not any(f["key"] in IMMEDIATE for f in findings)):
-        findings.append(events.finding("unverified", "出口没有有效核验结果，暂停 Claude"))
+        if obs.get("path_changed") or path_replaced(previous, obs):
+            why = "代理或隧道发生变化，原出口核验已失效"
+        elif obs.get("mode_unknown"):
+            why = "无法确认代理模式，缺少有效的出口核验"
+        elif not obs.get("claude_egress"):
+            why = ("Claude 出口未取得，上次核验已过期" if guard["last_verified"]
+                   else "当前路径尚未取得有效的 Claude 出口")
+        elif check_ordinary(cfg) and not obs.get("egress"):
+            why = "双出口核验缺少普通出口"
+        else:
+            why = "出口没有有效核验结果"
+        findings.append(events.finding("unverified", why + "，暂停 Claude"))
     guard.update(last_check=int(now), last_findings=[x["text"] for x in findings],
                  observations=obs, duration=round(now - started, 1))
 

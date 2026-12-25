@@ -505,7 +505,8 @@ class Probes:
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", "%.3f" % left,
                 "--resolve", name + ":443:" + addr, "--max-filesize", "8192",
                 "--interface", "if!" + tun,
-                "--write-out", "\\n%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}", url]
+                "--write-out", "\\n%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}"
+                "|%{ssl_verify_result}", url]
         if getattr(stop, "http1", False):
             args.insert(-1, "--http1.1")
         # Do not race curl's own timer while collecting its final status.
@@ -513,8 +514,14 @@ class Probes:
         # hard decision deadline and rejects late or incomplete responses.
         result = self.runner(args, timeout=left + 0.500)
         data = result.stdout if isinstance(result.stdout, str) else ""
-        body, _, summary = data.rpartition("\n")
+        body, separator, trailer = data.rpartition("\n")
+        summary, _, verify = trailer.partition("|")
         code, stages = trace_stages(summary, resolved)
+        # Nonzero TLS verification diagnostics veto even a matching peer.
+        # Zero may also mean that verification did not run. It is never
+        # evidence of a valid certificate or of a particular exit IP.
+        if "|" in trailer and verify != "0":
+            return quick.Sample(stages=stages, changed=True, reason="TLS 证书核验异常")
         if continuity:
             # A failed request can still contain an explicit off-list IP.
             # Never let that result masquerade as "no response". A partial
@@ -547,15 +554,14 @@ class Probes:
                      and summary.endswith(" 0.000000"))
             if result.stdout and not empty:
                 # A structured HTTP 200 with no body may be a transfer cut
-                # immediately after headers. Still veto this round. Only a
-                # later, isolated recheck may recover from this case. Never
+                # immediately after headers. Still veto this round. Never
                 # classify a partial body, certificate error or killed curl.
                 headers_only = (result.returncode in (18, 28, 56, 92)
-                                and data == "\n" + summary and code == "200"
+                                and separator and not body and code == "200"
                                 and "tls_ms" in stages and "first_byte_ms" in stages
                                 and probe.route_interface(addr) == tun)
                 return quick.Sample(stages=stages, reason="检测页响应不完整", changed=True,
-                                    interrupted=headers_only)
+                                    interrupted=bool(headers_only), reviewable=bool(headers_only and verify == "0"))
             if result.returncode in (28, 124):
                 # A subprocess deadline (124) may have truncated curl's
                 # output. Only curl itself can confirm a transport timeout
@@ -565,10 +571,18 @@ class Probes:
                 if probe.route_interface(addr) != tun:
                     return quick.Sample(stages=stages, reason="目标路由变化", changed=True)
                 return quick.Sample(stages=stages, reason="超时", timed_out=True)
-            # 35 can also mean certificate or TLS configuration trouble.
+            # A failed negotiation (35) is not a timeout or a reset. Only a
+            # TCP connection with zero TLS/HTTP progress may prompt a fresh
+            # independent HTTPS inspection. Never use it to unlock a client.
+            if result.returncode == 35:
+                handshake = (empty and verify == "0" and "connect_ms" in stages
+                             and summary.endswith(" 0.000000 0.000000")
+                             and probe.route_interface(addr) == tun)
+                return quick.Sample(stages=stages, reason=curl_reason(result),
+                                    changed=not handshake, reviewable=handshake)
             reset = (empty and result.returncode in (7, 52, 56) and probe.route_interface(addr) == tun)
             return quick.Sample(stages=stages, reason=curl_reason(result),
-                                changed=result.returncode not in (7, 35, 52, 56), interrupted=reset)
+                                changed=not reset, interrupted=reset, reviewable=reset and verify == "0")
         ip = parse_trace(body)
         if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
             return quick.Sample(stages=stages, ip=ip)

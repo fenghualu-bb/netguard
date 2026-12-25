@@ -1,0 +1,177 @@
+"""Disposable Darwin guest: real pf, process identities and signals, simulated exits.
+
+Use only our own sleeping children. No account, actual proxy or remote probe.
+An independent fixture snapshot keeps the installed daemon's state untouched.
+"""
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+def stop_child(child):
+    if child.poll() is None:
+        child.kill()
+    child.wait(timeout=5)
+
+
+def start_children(stack, root, runner, procs):
+    # Use canonical paths, as libproc returns /private/tmp rather than /tmp.
+    app = root / "Claude.app"
+    for directory in (root, app, app / "Contents", app / "Contents/MacOS"):
+        if directory != root:
+            directory.mkdir()
+        directory.chmod(0o755)
+    children = {}
+    identities = {}
+    for name, executable in (("main", root / "Claude.app/Contents/MacOS/Claude"),
+                             ("cli", root / "claude"), ("control", root / "unrelated")):
+        shutil.copyfile("/bin/sleep", executable)
+        executable.chmod(0o755)
+        child = subprocess.Popen([str(executable), "120"], user=runner.pw_uid,
+                                 group=runner.pw_gid, extra_groups=())
+        stack.callback(stop_child, child)
+        row = procs.current(child.pid)
+        assert row and row["pid"] == child.pid and row["ppid"] == os.getpid()
+        assert row["uid"] == row["ruid"] == runner.pw_uid
+        assert row["start"] and row["path"] == str(executable)
+        children[name] = child
+        identities[child.pid] = row
+
+    def snapshot():
+        # Never enumerate arbitrary processes in the guest. signal_if_same
+        # checks kernel identity again immediately before sending a signal.
+        live = []
+        for child in children.values():
+            if child.poll() is None:
+                row = procs.current(child.pid)
+                assert row == identities[child.pid]
+                live.append(row)
+        return live
+
+    return children, snapshot
+
+
+def main():
+    if not (__debug__ and sys.platform == "darwin" and os.geteuid() == 0
+            and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("RUNNER_OS") == "macOS" and os.environ.get("GITHUB_RUN_ID")
+            and os.path.isfile("/tmp/ngci/prober-core")
+            and not os.path.lexists("/Library/NetGuard/strict.target")):
+        raise SystemExit("Only for a disposable macOS integration guest")
+    runner = pwd.getpwnam(os.environ["SUDO_USER"])
+    assert runner.pw_uid != 0
+    sys.path.insert(0, "/Library/NetGuard/lib")
+    from netguard import claude, config, paths, pfrules, procs, quick, service, state, strict
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    import fakes
+
+    pf = pfrules.PF()
+    assert service.__file__.startswith("/Library/NetGuard/lib/") and not pf.anchor_rules().strip()
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
+        children, snapshot = start_children(stack, root, runner, procs)
+        case = unittest.TestCase()
+        stack.callback(case.doCleanups)
+        # Enrollment requires a global literal. As in strict_lifecycle.py this
+        # is a configuration fixture only. All measurements use FakeProbes.
+        target = config.DEFAULTS["bypass_probe_targets"][0]
+        svc, _, pr, clock, _, _ = fakes.make_service(
+            case, whitelist=[target], proxy_down="block", exit_check="claude",
+            require_claudeguard=False, require_global_mode=True,
+            claude_app_paths=[str(root / "Claude.app")])
+        svc.pf = pf
+        svc.engine = claude.Engine(svc.cfg, snapshot=snapshot)
+        svc._killer = None
+        pr.egress_ip = pr.claude_ip = pr.cg["ip"] = target
+        stack.enter_context(patch.object(svc, "update_summary", return_value=None))
+
+        def check_alive():
+            assert all(p.poll() is None for p in children.values())
+            matches = svc.engine.classify()["entries"]
+            assert {(e["role"], e["row"]["pid"]) for e in matches} == {
+                (role, children[role].pid) for role in ("main", "cli")}
+
+        def release_token():
+            token = svc.read_token()
+            if token:
+                pf.release_token(token)
+
+        def deadline(*_):
+            raise TimeoutError("session continuity fixture deadline")
+
+        check_alive()
+        stack.callback(release_token)
+        stack.callback(pf.flush)
+        signal.signal(signal.SIGALRM, deadline)
+        signal.alarm(60)
+        stack.callback(signal.alarm, 0)
+        config.save(svc.cfg)
+        svc.reload_config()
+        svc.enable(out=lambda *_: None)
+        svc.tick()
+        strict.enroll(svc, hashlib.sha256(target.encode("ascii")).hexdigest())
+        base = pf.anchor_rules()
+        assert "ng_block_all" in base and "ng_claude" not in base
+        check_alive()
+
+        for name, failure in (
+                ("timeout", quick.Sample(timed_out=True, reason="超时")),
+                ("tls_no_response", quick.Sample(reviewable=True, reason="TLS 握手失败")),
+                ("headers_only", quick.Sample(changed=True, interrupted=True, reviewable=True,
+                                              reason="检测页响应不完整"))):
+            before = state.read_with_grant()[2]
+            assert before and before["verified"]
+            clock.advance(5)
+            with patch.object(pr, "quick_trace", return_value=failure):
+                assert svc.fast_egress_due()
+            seen = []
+
+            def retry(*_):
+                # Capture the on-disk denial inside the in-flight review.
+                # Check it outside the worker, where failures can't be swallowed.
+                seen.append((state.read_with_grant(), json.loads(Path(paths.STATUS).read_bytes()),
+                             pf.anchor_rules()))
+                return quick.Sample(ip=target)
+
+            with patch.object(pr, "quick_trace", side_effect=retry):
+                svc.tick()
+            assert seen, name
+            for (snap, guard, grant), status, rules in seen:
+                assert grant is None and not status["flow_authorized"] and status["phase"] == "unverified"
+                assert snap["killswitch"] and not snap["claude_block"] and not guard["lockdown"]
+                assert guard["last_verified"] == before["verified"] and rules == base
+            check_alive()
+            snap, guard, grant = state.read_with_grant()
+            assert grant and grant["verified"] > before["verified"] and guard["triggers"] == 0
+            assert not snap["claude_block"] and not guard["lockdown"] and svc.write_status()["flow_authorized"]
+            assert pf.anchor_rules() == base and svc.integrity(snap)["complete"]
+            print("PASS %s: revoked during review, recovered with same processes and real pf" % name)
+
+        clock.advance(5)
+        pr.claude_ip = "192.0.2.31"
+        assert svc.fast_egress_due()
+        svc.tick()
+        snap, guard, grant = state.read_with_grant()
+        assert grant is None and snap["killswitch"] and snap["claude_block"] and guard["lockdown"]
+        assert guard["manual_required"] and guard["triggers"] == 1 and "egress_claude" in guard["reason_codes"]
+        assert "ng_claude" in pf.anchor_rules() and svc.integrity(snap)["complete"]
+        assert sorted(pf.table_addresses()) == sorted(pr.fake_ips)
+        for role in ("main", "cli"):
+            assert children[role].wait(timeout=5) == -signal.SIGKILL
+        assert children["control"].poll() is None
+        print("PASS wrong exit: first observation isolated both targets, unrelated process survived")
+
+
+if __name__ == "__main__":
+    main()

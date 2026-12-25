@@ -12,6 +12,10 @@ A, B, OUT = "203.0.113.10", "203.0.113.11", "192.0.2.31"
 MATCH = quick.Sample(ip=A)
 CUT = quick.Sample(changed=True, interrupted=True, reason="检测页响应不完整")
 RESET = quick.Sample(interrupted=True, reason="连接中断")
+TLS = quick.Sample(reviewable=True, reason="TLS 握手失败")
+HEADERS = CUT._replace(reviewable=True)
+EMPTY = RESET._replace(reviewable=True)
+TIMEOUT = quick.Sample(timed_out=True, reason="超时")
 
 
 class SharedWindow(unittest.TestCase):
@@ -53,6 +57,34 @@ class SharedWindow(unittest.TestCase):
         case = Schedule((3.1, MATCH), (2.7, MATCH))
         self.assertTrue(self.run_round(case, valid=False).changed)
         self.assertEqual(case.now, 2)
+
+    def test_first_reset_before_stagger_keeps_the_original_midpoint_and_deadline(self):
+        for first in (TLS, EMPTY):
+            case = Schedule((.05, first), (2.3, MATCH))
+            self.assertEqual(self.run_round(case), MATCH)
+            self.assertEqual(case.requests, [(0, 3.5), (.05, 4)])
+            self.assertEqual(case.validated, [.05, 2])
+            stalled = Schedule((.05, first), (8, MATCH))
+            self.assertFalse(self.run_round(stalled).ip)
+            self.assertEqual(stalled.now, 4)
+
+    def test_all_started_transfers_must_be_timely_and_consistent_for_review(self):
+        for peer in (None, CUT, RESET, quick.Sample(reason="TLS 握手失败"), quick.Sample(ip=B),
+                     quick.Sample(ip=OUT), quick.Sample(changed=True), quick.Sample(inconclusive=True)):
+            evidence = quick.Transfer()
+            evidence.start(1)
+            evidence.start(2)
+            evidence.finish(1, HEADERS, True)
+            if peer:
+                evidence.finish(2, peer, True)
+            self.assertFalse(evidence.consistent(A, session=True))
+        evidence.finish(2, MATCH, False)
+        self.assertFalse(evidence.consistent(A, session=True))
+        evidence.finish(2, MATCH, True)
+        self.assertTrue(evidence.consistent(A, session=True))
+        evidence.finish(2, TLS, True)
+        self.assertTrue(evidence.consistent(A, session=True))
+        self.assertFalse(evidence.consistent(A))
 
     def test_fast_paths_and_negative_evidence(self):
         one = Schedule((.12, MATCH))
@@ -162,6 +194,117 @@ class ScopedRecovery(unittest.TestCase):
             release.assert_called_once()
         self.assertFalse(after["guard"]["lockdown"] or after["flow_authorized"])
         self.assertTrue(self.tick()["flow_authorized"])
+
+    def run_review(self, failure, response=MATCH, change=None):
+        before = state.read_with_grant()[2]
+        self.clock.advance(4)
+        with patch.object(self.probe, "quick_trace", return_value=failure):
+            self.assertTrue(self.s.fast_egress_due())
+        started = self.clock()
+        seen = []
+        def inspect(*args):
+            seen.append(state.read_with_grant())
+            if change:
+                change()
+            return response
+        with patch.object(self.probe, "quick_trace", side_effect=inspect):
+            self.s.tick()
+        self.assertTrue(seen)
+        for snap, guard, grant in seen:
+            self.assertFalse(snap["claude_block"] or guard["lockdown"] or grant)
+            self.assertTrue(snap["killswitch"])
+            self.assertLessEqual(snap["timeout_review_until"], before["verified"] + policy.EXIT_TTL)
+            self.assertLessEqual(snap["timeout_review_until"], started + 8)
+        return self.s.write_status()
+
+    def test_empty_tls_reset_and_headers_reverify_without_terminating(self):
+        for failure in (TLS, EMPTY, HEADERS):
+            before = state.read_with_grant()[2]
+            status = self.run_review(failure)
+            self.assertTrue(status["flow_authorized"])
+            self.assertGreater(state.read_with_grant()[2]["verified"], before["verified"])
+            self.assertEqual(status["quick_checks"][-1]["outcome"], "reverified")
+            self.assertEqual(status["guard"]["triggers"], 0)
+            self.assertFalse(self.kills)
+
+    def test_second_independent_review_when_first_negotiation_has_no_response(self):
+        self.clock.advance(4)
+        with patch.object(self.probe, "quick_trace", return_value=TLS):
+            self.assertTrue(self.s.fast_egress_due())
+        with patch.object(self.probe, "quick_trace", side_effect=[TLS, MATCH]) as trace:
+            self.s.tick()
+        self.assertEqual([a.args[-1].http1 for a in trace.call_args_list], [True, False])
+        self.assertTrue(state.read_with_grant()[2])
+        self.assertFalse(self.kills)
+
+    def test_unresolved_handshake_cannot_auto_unlock(self):
+        status = self.run_review(TLS, TLS)
+        self.locked()
+        self.assertNotIn("timeout_recovery", status)
+        for _ in range(3):
+            self.tick()
+            self.locked()
+
+    def test_no_timeout_auto_unlock_after_tls(self):
+        self.assertNotIn("timeout_recovery", self.run_review(TLS, TIMEOUT))
+        self.locked()
+
+    def test_partial_body_during_review_remains_a_veto(self):
+        self.assertNotIn("timeout_recovery", self.run_review(HEADERS, quick.Sample(changed=True)))
+        self.locked()
+
+    def test_changed_allowed_exit_during_recheck_still_requires_manual_action(self):
+        status = self.run_review(TLS, quick.Sample(ip=B))
+        self.locked()
+        self.assertTrue(status["guard"]["manual_required"])
+        self.assertIn("exit_changed", status["guard"]["reason_codes"])
+
+    def test_new_target_during_review_cannot_pass(self):
+        self.run_review(HEADERS, change=lambda: setattr(self.target, "return_value", B))
+        self.locked()
+
+    def test_damaged_firewall_during_review_cannot_pass(self):
+        self.run_review(TLS, change=lambda: self.pf.tokens.clear())
+        self.locked()
+
+    def test_active_review_cannot_extend_existing_expiry(self):
+        self.clock.advance(23)
+        self.run_review(TLS, change=lambda: self.clock.advance(3))
+        self.locked()
+
+    def test_no_enrollment_no_in_session_retry(self):
+        self.target.return_value = None
+        self.assertNotIn("timeout_recovery", self.isolate(TLS))
+
+    def test_missing_full_probe_gets_full_resample_without_a_new_grant(self):
+        self.probe.claude_ip = None
+        self.assertFalse(self.tick()["flow_authorized"])
+        self.assertTrue(self.s._resample)
+        self.s._resample = False
+        self.assertFalse(self.tick()["flow_authorized"])
+        self.assertFalse(self.s._resample)
+        with patch.object(self.probe, "quick_trace", side_effect=AssertionError("not a full measurement")):
+            self.assertTrue(self.s.fast_egress_due())
+            self.assertIsNone(self.s._fast_finding)
+        self.probe.claude_ip = A
+        self.assertTrue(self.tick()["flow_authorized"])
+        self.assertFalse(self.kills)
+
+    def test_missing_full_proof_at_original_deadline_still_isolates(self):
+        self.probe.claude_ip = None
+        self.clock.advance(policy.EXIT_TTL - 5)
+        s = self.tick()
+        self.locked()
+        self.assertIn("过期", s["guard"]["reasons"][0])
+
+    def test_ordinary_probe_only_shortened_in_routine_claude_mode(self):
+        current, _ = state.read()
+        with patch.object(self.probe, "egress", wraps=self.probe.egress) as measure:
+            self.tick()
+            self.assertEqual(measure.call_args_list[0].kwargs, {"max_time": 2})
+            measure.reset_mock()
+            self.s.observe(current, require=True)
+            self.assertNotIn("max_time", measure.call_args_list[0].kwargs)
 
     def test_empty_reset_sufficient_only_for_isolated_recheck(self):
         self.assertEqual(self.isolate(RESET)["timeout_recovery"], 0)

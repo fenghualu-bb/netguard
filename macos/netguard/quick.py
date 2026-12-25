@@ -46,6 +46,7 @@ class Sample(NamedTuple):
     pure_timeout: bool = False  # All issued requests returned that evidence.
     inconclusive: bool = False  # Transport failure with no contradictory exit evidence.
     interrupted: bool = False  # Empty, classified transfer failure. Never a positive observation.
+    reviewable: bool = False  # Empty response with explicit transport evidence. Not a timeout.
 
 
 class Transfer:
@@ -68,18 +69,28 @@ class Transfer:
             if on_time:
                 self._replies[number] = sample
 
-    def consistent(self, original):
+    def consistent(self, original, *, session=False):
+        """Require a complete set of timely, non-contradictory replies.
+
+        Only the tighter transport classification can preserve a session.
+        A failed TLS handshake alone never permits an automatic unlock.
+        """
         with self._lock:
             rows = list(self._replies.values())
-        if not original or not all(rows) or not any(r.interrupted for r in rows):
+        if not original or not all(rows):
             return False
+        eligible = False
         for row in rows:
             if row.ip:
-                if row.changed or row.ip != original or row.interrupted or row.timed_out:
+                if row.changed or row.ip != original or row.interrupted or row.timed_out or row.reviewable:
                     return False
-            elif not (row.interrupted or (row.timed_out and not row.changed)):
+            elif row.timed_out and not (row.changed or row.interrupted or row.reviewable):
+                continue
+            elif (row.reviewable if session else row.interrupted):
+                eligible = True
+            else:
                 return False
-        return True
+        return eligible
 
 
 def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
@@ -101,6 +112,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
     deadlines = {}
     results = {}
     rechecked = False
+    verify_midpoint = False
     eligible = False
 
     def failure(expired=False):
@@ -112,7 +124,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
         pure = (rechecked and len(deadlines) >= 2 and len(results) == len(deadlines)
                 and clock() <= end + .05 and all(s.timed_out and not s.ip and not s.changed
                                                 for s in results.values()))
-        interrupted = bool(transfer and not expired and any(s.interrupted for s in results.values()))
+        interrupted = bool(transfer and not expired and any(s.interrupted or s.reviewable for s in results.values()))
         if interrupted and stats is not None:
             stats["transfer"] = transfer
         return Sample(reason="、".join(reasons), pure_timeout=pure, interrupted=interrupted)
@@ -142,15 +154,17 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 return failure(expired=True)
             # Keep the original path check after a first failure, or at the
             # midpoint if the first worker has yet to return.
-            if not rechecked and (now >= midpoint or 1 in results):
+            if (not rechecked and (now >= midpoint or 1 in results)) or (verify_midpoint and now >= midpoint):
                 rechecked = True
+                if now >= midpoint:
+                    verify_midpoint = False
                 if still_valid is not None and not still_valid():
                     return Sample(reason="TUN 路由、配置或授权变化", changed=True)
                 continue
             if 2 not in deadlines and (results or now >= start + stagger):
                 launch(2, end)
             until = end if 2 in deadlines else start + stagger
-            if not rechecked:
+            if not rechecked or verify_midpoint:
                 until = min(until, midpoint)
             # Drain a queued second reply before issuing extra work.
             # After the third deadline only its negative evidence can still
@@ -206,9 +220,11 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 if not sample.ip:
                     # A staggered second request already has a fixed deadline.
                     # An empty TLS reset on the first must not trim that timer.
-                    # Vetoes returned above. Only real timeouts can trigger
-                    # a third request or qualify for a session review.
-                    if 2 not in deadlines:
+                    # An early empty reset must not shorten the second
+                    # request on a shared window. Still check the midpoint.
+                    if shared_window and sample.reviewable and 2 not in deadlines:
+                        verify_midpoint = now < midpoint
+                    elif 2 not in deadlines:
                         end = min(end, now + interval)
                     eligible = (rescue and still_valid is not None and sample.timed_out
                                 and 2 in deadlines and 2 not in results)

@@ -317,6 +317,9 @@ check "矩阵清理后网络可用" net_ok
 check "单出口开启、续期、暂停到期与恢复使用真实 PF（模拟出口）" "$(cat "$ROOT/python-path")" -IB "$HERE/strict_lifecycle.py"
 check "高级防护测试回收后规则为空" anchor_empty
 check "高级防护测试回收后网络可用" net_ok
+check "短暂探测故障保留会话，出口失配立即隔离（真实进程与 pf，模拟出口）" "$(cat "$ROOT/python-path")" -IB "$HERE/session_continuity.py"
+check "会话复核测试回收后规则为空" anchor_empty
+check "会话复核测试回收后网络可用" net_ok
 
 # ------------------------------------------------------------------------------
 section "4. enable 中途死掉：后台自动回滚"

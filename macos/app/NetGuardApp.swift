@@ -397,7 +397,7 @@ struct NGQuick: Decodable {
         switch outcome {
         case "matched": return attempts == 2 ? "两次结果一致" : "出口匹配"
         case "confirmed": return "波动后确认"
-        case "reviewing": return "超时转复核"
+        case "reviewing": return "转入出口复核"
         case "reverified": return "复核通过"
         case "full_check": return "等待完整核验"
         case "egress_claude": return "出口不匹配"
@@ -1120,7 +1120,7 @@ final class Model: ObservableObject {
             return warning + "NetGuard 启动入口暂停，核验通过后恢复。"
         }
         if reviewingTimeout {
-            return "Claude 尚未隔离。NetGuard 启动入口已暂停，复核通过后自动恢复，持续异常会隔离。"
+            return "已有连接仍可能通信。NetGuard 启动入口已暂停，复核通过后自动恢复。"
         }
         if !s.rulesVerified || g.check_error != nil || s.phase == "degraded" {
             return "保持隔离，先完成自检并确认保护规则完整。"
@@ -1185,7 +1185,8 @@ final class Model: ObservableObject {
         if s.realip == true { return "真实 IP 模式：Claude 已隔离" }
         if s.claudeBlock == true { return "Claude 已隔离" }
         if s.guardInfo?.enabled == false { return "自动防护已关闭" }
-        if checkingContinuity || reviewingTimeout { return resolution }
+        if reviewingTimeout { return "Claude 尚未隔离。" + resolution + "持续异常会隔离。" }
+        if checkingContinuity { return resolution }
         if s.phase == "unverified" { return s.guardInfo?.last_findings?.first ?? "当前出口尚未通过核验" }
         let f = s.guardInfo?.last_findings ?? []
         if !f.isEmpty { return "有异常：" + f.joined(separator: "；") }
@@ -1217,7 +1218,7 @@ final class Model: ObservableObject {
             return session + " · " + (reviewDetail.map { $0 + "，复测中" } ?? "持续复测中")
         }
         if reviewingTimeout {
-            return sample.mainRunning == true ? "出口超时 · 保留当前会话" : "出口超时 · 暂停启动 Claude"
+            return sample.mainRunning == true ? "出口复核中 · 暂时保留当前会话" : "出口复核中 · 暂停启动 Claude"
         }
         if let step = timeoutProgress {
             return (lockCause == .timeout ? "出口超时" : "检测中断") + " · 自动复核 \(step)/2"
@@ -2543,13 +2544,12 @@ struct LockPanel: View {
                 Spacer(minLength: 0)
                 Button("查看记录") { model.page = .records }.buttonStyle(.link)
             }
-            if cause == .timeout {
-                Text("未能在时限内确认 Claude 出口，已暂停 Claude 联网。").font(.callout)
-            } else if let first = g?.reasons?.first {
+            if let first = g?.reasons?.first, !first.isEmpty {
                 Text(first).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             if cause == .timeout || cause == .missing {
-                Text("这次检查缺少有效结果，无法据此判断真实 IP 是否暴露。")
+                Text(cause == .timeout ? "出口核验超时，已预防性锁定。仅凭超时无法判断出口 IP 是否变化。"
+                                       : "未能确认出口，已预防性锁定。仅凭这次检查无法判断出口 IP 是否变化。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if cause == .wrongExit {
                 Text("检测到白名单外的出口，可能是其他代理节点。仅凭这个结果无法确认是真实 IP。")

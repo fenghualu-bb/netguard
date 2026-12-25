@@ -203,6 +203,32 @@ class Transport(unittest.TestCase):
                      headers.replace("1.450000", "0.000000"), headers + " unrelated"):
             self.assertFalse(self.trace(28, data).interrupted)
 
+    def test_session_review_needs_structured_no_body_and_no_certificate_error(self):
+        handshake = "\n000 0.000342 0.000000 0.000000|0"
+        headers = "\n200 0.011000 0.501000 0.662000|0"
+        tls = self.trace(35, handshake)
+        self.assertIn("%{ssl_verify_result}", self.runner.call_args.args[0][-2])
+        self.assertTrue(tls.reviewable)
+        self.assertFalse(tls.ip or tls.changed or tls.interrupted or tls.timed_out)
+        for code, text in ((18, headers), (28, headers), (52, handshake), (56, handshake)):
+            sample = self.trace(code, text)
+            self.assertTrue(sample.reviewable and sample.interrupted)
+            self.assertFalse(sample.ip or sample.timed_out)
+        for code, text in ((35, handshake), (18, headers), (56, handshake)):
+            for invalid in (text[:-1], text[:-1] + "20", "ip=" + BAD + text, b"private", text + "|0"):
+                with self.subTest(code=code, invalid=invalid):
+                    s = self.trace(code, invalid)
+                    self.assertFalse(s.reviewable or s.ip)
+                    self.assertTrue(s.changed)
+            self.assertFalse(self.trace(code, text, final_route="en0").reviewable)
+        for rc in (60, 77, 124):
+            self.assertFalse(self.trace(rc, handshake).reviewable)
+        for trailer in (handshake.split("|")[0], handshake.replace("0.000342", "0.000000"),
+                        "\n000 0.003000 0.020000 0.000000|0", headers):
+            self.assertFalse(self.trace(35, trailer).reviewable)
+        self.assertTrue(self.trace(0, "ip=" + GOOD + headers[:-1] + "51").changed)
+        self.assertEqual(self.trace(0, "ip=" + GOOD + headers).ip, GOOD)
+
     def test_partial_curl_responses_veto_other_results(self):
         for data in ("\n000", "\n000 0.005000 0.250000 0.300000",
                      "\n000 0.005000 0.250000 bad", "\n200 0.005000 0.250000 0.000000",
