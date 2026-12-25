@@ -1,7 +1,8 @@
 """Disposable Darwin guest: real pf, process identities and signals, simulated exits.
 
 Use only our own sleeping children. No account, actual proxy or remote probe.
-An independent fixture snapshot keeps the installed daemon's state untouched.
+Use a clean guest. Another daemon could kill the CLI fixture before the
+session under test even starts, independently of its simulated exits.
 """
 from contextlib import ExitStack
 import hashlib
@@ -78,18 +79,29 @@ def main():
             and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("RUNNER_OS") == "macOS" and os.environ.get("GITHUB_RUN_ID")
-            and os.path.isfile("/tmp/ngci/prober-core")
-            and not os.path.lexists("/Library/NetGuard/strict.target")):
+            and not os.path.lexists("/Library/NetGuard")
+            and not os.path.lexists("/Library/LaunchDaemons/com.netguard.daemon.plist")
+            and not os.path.lexists("/Applications/NetGuard.app")):
         raise SystemExit("Only for a disposable macOS integration guest")
     runner = pwd.getpwnam(os.environ["SUDO_USER"])
-    assert runner.pw_uid != 0
-    sys.path.insert(0, "/Library/NetGuard/lib")
+    assert runner.pw_name == "runner" and runner.pw_uid != 0
+    src = Path(__file__).resolve().parents[1]
+    assert src == Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "macos"
+    sys.path.insert(0, str(src))
     from netguard import claude, config, paths, pfrules, procs, quick, service, state, strict
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    sys.path.insert(0, str(src / "tests"))
     import fakes
 
     pf = pfrules.PF()
-    assert service.__file__.startswith("/Library/NetGuard/lib/") and not pf.anchor_rules().strip()
+    assert Path(service.__file__).resolve() == src / "netguard/service.py"
+    assert not pf.anchor_rules().strip()
+    def baseline():
+        main = subprocess.check_output(["/sbin/pfctl", "-sr"], stderr=subprocess.DEVNULL)
+        info = subprocess.check_output(["/sbin/pfctl", "-s", "info"], stderr=subprocess.DEVNULL)
+        enabled = next(row.split()[1] for row in info.splitlines() if row.startswith(b"Status:"))
+        return (main, enabled, Path("/etc/pf.conf").read_bytes(), Path("/etc/hosts").read_bytes())
+
+    original = baseline()
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
         children, snapshot = start_children(stack, root, runner, procs)
@@ -109,7 +121,8 @@ def main():
         stack.enter_context(patch.object(svc, "update_summary", return_value=None))
 
         def check_alive():
-            assert all(p.poll() is None for p in children.values())
+            exits = {k: p.poll() for k, p in children.items()}
+            assert all(code is None for code in exits.values()), exits
             matches = svc.engine.classify()["entries"]
             assert {(e["role"], e["row"]["pid"]) for e in matches} == {
                 (role, children[role].pid) for role in ("main", "cli")}
@@ -183,6 +196,8 @@ def main():
             assert children[role].wait(timeout=5) == -signal.SIGKILL
         assert children["control"].poll() is None
         print("PASS wrong exit: first observation isolated both targets, unrelated process survived")
+    assert not pf.anchor_rules().strip() and baseline() == original
+    print("PASS empty anchor, original firewall state, main rules, configuration and hosts")
 
 
 if __name__ == "__main__":

@@ -85,6 +85,25 @@ jobs:
       - name: Build optional content filter and test flow decisions offline
         run: bash macos/ci/test-extension.sh
 
+  session:
+    name: Session continuity with real processes and pf (clean guest)
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Exercise transport failures and an exit mismatch before any daemon is installed
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          online() { /usr/bin/curl -q -fsS --retry 1 -m 15 https://www.apple.com/library/test/success.html | grep -q Success; }
+          online
+          sudo -E /usr/bin/python3 -IB macos/ci/session_continuity.py
+          online
+          echo 'PASS ordinary HTTPS before and after session tests'
+
   cli-peer:
     name: Native Claude Code and process sandbox (no system extension)
     # Exercise Apple Silicon on the independent CLI job without adding a matrix
