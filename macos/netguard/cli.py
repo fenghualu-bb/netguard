@@ -154,7 +154,8 @@ def main(argv=None):
     launch.add_argument("arguments", nargs=argparse.REMAINDER)
     sub.add_parser("enable", help="开启断网保护（先预检，失败自动回滚）")
     sub.add_parser("disable", help="关闭断网保护（同时解除锁定与隔离）")
-    sub.add_parser("release", help="解除自动防护锁定（先完整检查）")
+    sub.add_parser("release", help="解除自动防护锁定（先完整检查）").add_argument(
+        "--require-enrolled", action="store_true", help="本次解锁额外要求 Claude 出口与原登记 IP 精确匹配")
     sub.add_parser("guard-on", help="开启自动防护")
     sub.add_parser("guard-off", help="关闭自动防护")
     sub.add_parser("isolate", help="真实 IP 模式：隔离 Claude")
@@ -294,7 +295,10 @@ def _dispatch(args):
     elif command == "disable":
         svc.disable()
     elif command == "release":
-        svc.release()
+        if args.require_enrolled:
+            svc.release(require_enrolled=True)
+        else:
+            svc.release()
     elif command == "guard-on":
         svc.set_guard(True)
     elif command == "guard-off":

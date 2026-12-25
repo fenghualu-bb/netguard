@@ -20,6 +20,8 @@ NetGuard 通过菜单栏和工作台显示代理、出口与隔离状态。默�
 
 **仅 Claude 被锁定。** 先看保护记录，区分最初锁定原因与当前检测结果。确认登记地址、代理和规则恢复后，按提示选择“核验并解锁”。升级不会自动清除旧锁。
 
+需要精确匹配原登记地址时，管理员可用 `sudo /Library/NetGuard/bin/netguard release --require-enrolled`。本次解锁在完整核验中额外检查 Claude 出口。没有预先登记、未取得地址或检测到另一个白名单地址时保留隔离。不会修改日常策略或登记地址。解锁后还要通过新一轮隧道核验才能获得启动授权。
+
 **整机无法访问公网。** 先确认代理内核和 TUN 已运行。只有在确实需要移除 NetGuard 限制时，才使用“应用程序”里的“NetGuard 紧急恢复”。终端备用入口为 `sudo /Library/NetGuard/bin/netguard-recover`。恢复工具无需联网，会移除 NetGuard 保护并可能暴露真实 IP。请先阅读[恢复边界](STRICT.md)。
 
 ## 固定出口预检

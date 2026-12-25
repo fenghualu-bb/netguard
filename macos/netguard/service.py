@@ -1152,7 +1152,7 @@ class Service:
         self.notify("NetGuard：已解除临时隔离", "原出口已恢复并通过完整核验。Claude 不会自动启动。")
         return True
 
-    def _release_checked(self, state, guard, kind, message, *, retry=None):
+    def _release_checked(self, state, guard, kind, message, *, retry=None, enrolled=None):
         """Single gate for manual unlock, real-IP exit and automatic recovery.
         The on-disk state keeps enforcing isolation until verified commit.
         """
@@ -1169,6 +1169,9 @@ class Service:
             findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
         if not findings and not policy.verified(obs, self.clock()):
             findings.append(events.finding("unverified", "出口核验已过期，保持隔离"))
+        if enrolled is not None and (obs.get("claude_egress") != enrolled or strict.target(self.cfg) != enrolled):
+            findings.append(events.finding("exit_changed" if obs.get("claude_egress") else "unverified",
+                                           "未确认 Claude 出口与原登记地址完全相同，保持锁定"))
         if retry and (not self._recheck_current(retry) or not retry.isolated(state, guard)
                       or self._direct.pending or not retry.clean(state, obs, self.clock())):
             findings.append(events.finding("unverified", "复核已失效或出口发生变化，保持隔离"))
@@ -1200,6 +1203,7 @@ class Service:
             if (self.foreign_permits(direct=bool(target["direct"]), tunnel=obs["tun"])
                     or (self.probes.tun_interface(), self.probes.route_interface()) != (obs["tun"], obs["route"])
                     or self.inspector().confirm_path(obs)
+                    or (enrolled is not None and strict.target(self.cfg) != enrolled)
                     or (retry and not self._recheck_current(retry))
                     or not policy.verified(obs, self.clock()) or self._config_stamp() != self._cfg_stamp):
                 raise UserError("核验期间网络或设置发生变化，保持隔离")
@@ -1832,15 +1836,25 @@ class Service:
         util.log("已关闭", "disable")
         out("断网保护已关闭，Claude 隔离已解除。")
 
-    def release(self, out=print):
+    def release(self, out=print, *, require_enrolled=False):
         with util.StateLock():
             self.reload_config()
             state, guard = snapshots.read()
             self._require_admin_mode(state, release=True)
             if not guard["lockdown"]:
+                if require_enrolled:
+                    raise UserError("锁定状态已变化，未执行本次解锁")
                 out("当前没有自动防护锁定。")
                 return
-            self._release_checked(state, guard, "release", "检查全部通过，已解除自动防护锁定")
+            if require_enrolled:
+                # Bind the target inside the state lock. Never learn it from live traffic.
+                enrolled = strict.target(self.cfg)
+                if not enrolled:
+                    raise UserError("无法读取已登记的固定出口，保持锁定")
+                self._release_checked(state, guard, "release", "完整核验通过且 Claude 出口与登记 IP 一致，已解除锁定",
+                                      enrolled=enrolled)
+            else:
+                self._release_checked(state, guard, "release", "检查全部通过，已解除自动防护锁定")
         out("已解除锁定，Claude 可以重新打开。")
 
     def set_guard(self, enabled, out=print):

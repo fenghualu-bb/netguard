@@ -110,8 +110,9 @@ def main():
         # Enrollment requires a global literal. As in strict_lifecycle.py this
         # is a configuration fixture only. All measurements use FakeProbes.
         target = config.DEFAULTS["bypass_probe_targets"][0]
+        alternate = "203.0.113.14"
         svc, _, pr, clock, _, _ = fakes.make_service(
-            case, whitelist=[target], proxy_down="block", exit_check="claude",
+            case, whitelist=[target, alternate], proxy_down="block", exit_check="claude",
             require_claudeguard=False, require_global_mode=True,
             claude_app_paths=[str(root / "Claude.app")])
         svc.pf = pf
@@ -196,6 +197,22 @@ def main():
             assert children[role].wait(timeout=5) == -signal.SIGKILL
         assert children["control"].poll() is None
         print("PASS wrong exit: first observation isolated both targets, unrelated process survived")
+        pr.claude_ip = alternate
+        try:
+            svc.release(out=lambda *_: None, require_enrolled=True)
+        except service.UserError:
+            assert svc.read_guard()["lockdown"] and svc.read_state()["claude_block"]
+            assert "ng_claude" in pf.anchor_rules() and not state.read_with_grant()[2]
+        else:
+            raise AssertionError("an alternate whitelisted IP was accepted")
+        pr.claude_ip = target
+        svc.release(out=lambda *_: None, require_enrolled=True)
+        assert not svc.read_guard()["lockdown"] and state.read_with_grant()[2] is None
+        assert svc.integrity(svc.read_state())["complete"] and pf.anchor_rules() == base
+        clock.advance(5)
+        svc.tick()
+        assert state.read_with_grant()[2] and children["control"].poll() is None
+        print("PASS enrolled release: rejected another allowed IP, required fresh grant on the original exit")
     assert not pf.anchor_rules().strip() and baseline() == original
     print("PASS empty anchor, original firewall state, main rules, configuration and hosts")
 

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from fakes import make_service
-from netguard import config, paths, policy, quick, service, state, strict
+from netguard import cli, config, paths, policy, quick, service, state, strict
 from test_quick_budget import Schedule
 
 
@@ -289,6 +289,46 @@ class ScopedRecovery(unittest.TestCase):
         self.probe.claude_ip = A
         self.assertTrue(self.tick()["flow_authorized"])
         self.assertFalse(self.kills)
+
+    def test_enrolled_release_rejects_another_whitelisted_ip_inside_final_inspection(self):
+        self.isolate()
+        self.probe.claude_ip = B
+        with self.assertRaises(service.UserError):
+            self.s.release(require_enrolled=True)
+        self.locked()
+        self.assertTrue(self.s.read_guard()["manual_required"])
+
+    def test_enrolled_release_missing_registration_never_changes_the_anchor(self):
+        self.isolate()
+        self.target.return_value = None
+        anchor = self.pf.anchor_text
+        with self.assertRaises(service.UserError):
+            self.s.release(require_enrolled=True)
+        self.locked()
+        self.assertEqual(self.pf.anchor_text, anchor)
+
+    def test_enrolled_release_rolls_back_on_target_change_at_commit(self):
+        self.isolate()
+        self.target.side_effect = [A, A, B]
+        with self.assertRaises(service.UserError):
+            self.s.release(require_enrolled=True)
+        self.locked()
+
+    def test_enrolled_release_requires_every_regular_check(self):
+        self.isolate()
+        self.probe.egress_ip = None
+        with self.assertRaises(service.UserError):
+            self.s.release(require_enrolled=True)
+        self.locked()
+
+    def test_enrolled_release_cli_only_authorizes_on_followup_tun_sample(self):
+        self.isolate()
+        with patch.object(cli, "Service", return_value=self.s), patch.object(cli, "_is_root", return_value=True), \
+                patch("builtins.print"), patch.object(self.s, "release", wraps=self.s.release) as call:
+            self.assertEqual(cli.main(["release", "--require-enrolled"]), 0)
+            call.assert_called_once_with(require_enrolled=True)
+        self.assertIsNone(state.read_with_grant()[2])
+        self.assertTrue(self.tick()["flow_authorized"])
 
     def test_missing_full_proof_at_original_deadline_still_isolates(self):
         self.probe.claude_ip = None
