@@ -163,9 +163,15 @@ def stalled(state, guard, now):
         return (not fresh(guard["last_verified"], now)
                 or now >= state["timeout_review_until"])
     baseline = guard["last_verified"] or guard.get("watchdog_verified")
+    obs = guard["observations"]
+    # An unanswered re-sample cannot reset the watchdog for the last
+    # verified Claude-only exit, even if later probes never finish.
+    missing = (not state.get("direct") and "strict" not in state and guard["last_verified"]
+               and obs.get("egress_checked") is False and obs.get("proxy_up") is True
+               and not obs.get("claude_egress") and not obs.get("continuity_pending"))
     return bool(state["killswitch"] and guard["enabled"] and not state["pending"]
                 and not state["claude_block"] and baseline
-                and not fresh(baseline, now) and not fresh(guard["last_check"], now))
+                and not fresh(baseline, now) and (missing or not fresh(guard["last_check"], now)))
 
 
 def advance(guard, findings):

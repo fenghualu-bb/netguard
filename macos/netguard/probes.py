@@ -135,6 +135,19 @@ CURL_REASONS = {
 QUICK_TRANSIENT = (35, 52, 56)
 
 
+def empty_tls_error(message, name):
+    """Recognize a narrow set of system curl diagnostics. Never log the text."""
+    if not isinstance(message, str):
+        return False
+    message = message.rstrip("\n")
+    return message in (
+        "curl: (35) TLS connect error: error:00000000:lib(0):func(0):reason(0)",
+        "curl: (35) Recv failure: Connection reset by peer",
+        "curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to %s:443 " % name,
+        "curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to %s:443" % name,
+    )
+
+
 def curl_reason(result):
     """Plain-language reason a trace request failed (None = it succeeded)."""
     if result.returncode == 0:
@@ -502,7 +515,7 @@ class Probes:
         # full verification. Do not let curl follow redirects or reuse a proxy.
         if not re.fullmatch(r"utun[0-9]+", tun or ""):
             return quick.Sample(stages=stages, reason="无法绑定 TUN", changed=True)
-        args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", "%.3f" % left,
+        args = [paths.CURL, "-q", "-s", "--show-error", "--noproxy", "*", "--max-time", "%.3f" % left,
                 "--resolve", name + ":443:" + addr, "--max-filesize", "8192",
                 "--interface", "if!" + tun,
                 "--write-out", "\\n%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}"
@@ -517,11 +530,6 @@ class Probes:
         body, separator, trailer = data.rpartition("\n")
         summary, _, verify = trailer.partition("|")
         code, stages = trace_stages(summary, resolved)
-        # Nonzero TLS verification diagnostics veto even a matching peer.
-        # Zero may also mean that verification did not run. It is never
-        # evidence of a valid certificate or of a particular exit IP.
-        if "|" in trailer and verify != "0":
-            return quick.Sample(stages=stages, changed=True, reason="TLS 证书核验异常")
         if continuity:
             # A failed request can still contain an explicit off-list IP.
             # Never let that result masquerade as "no response". A partial
@@ -547,6 +555,20 @@ class Probes:
                 return quick.Sample(stages=stages, reason=reason, inconclusive=True)
             if not result.returncode and (code != "200" or not parse_trace(body)):
                 return quick.Sample(stages=stages, reason="检测页无有效出口", inconclusive=True)
+        # A status from curl is required, including on an otherwise usable
+        # match. A subprocess deadline can leave any part of it missing.
+        if not continuity and (not separator or not verify or not re.fullmatch(
+                r"[0-9]{3}(?: [0-9]{1,3}\.[0-9]{6}){3}", summary)):
+            return quick.Sample(stages=stages, changed=True, reason="检测结果缺少完整传输记录")
+        # Apple's LibreSSL curl can report verify=1 *before* TLS exists.
+        # Only a known empty transport failure may take that path. A zero
+        # is not proof either. Neither value authorizes a failed request.
+        pre_tls = (not body and code == "000" and summary.endswith(" 0.000000 0.000000"))
+        handshake = (result.returncode == 35 and pre_tls and "connect_ms" in stages
+                     and empty_tls_error(result.stderr, name))
+        incomplete = (pre_tls and verify == "1" and (handshake or result.returncode in (7, 28, 52, 56)))
+        if not continuity and verify != "0" and not incomplete:
+            return quick.Sample(stages=stages, changed=True, reason="TLS 证书核验异常")
         if result.returncode:
             # A partial response can contradict a successful peer, even if
             # curl reports a connection reset or Python only captured bytes.
@@ -575,14 +597,12 @@ class Probes:
             # TCP connection with zero TLS/HTTP progress may prompt a fresh
             # independent HTTPS inspection. Never use it to unlock a client.
             if result.returncode == 35:
-                handshake = (empty and verify == "0" and "connect_ms" in stages
-                             and summary.endswith(" 0.000000 0.000000")
-                             and probe.route_interface(addr) == tun)
+                handshake = handshake and probe.route_interface(addr) == tun
                 return quick.Sample(stages=stages, reason=curl_reason(result),
                                     changed=not handshake, reviewable=handshake)
             reset = (empty and result.returncode in (7, 52, 56) and probe.route_interface(addr) == tun)
             return quick.Sample(stages=stages, reason=curl_reason(result),
-                                changed=not reset, interrupted=reset, reviewable=reset and verify == "0")
+                                changed=not reset, interrupted=reset, reviewable=reset)
         ip = parse_trace(body)
         if ip and not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
             return quick.Sample(stages=stages, ip=ip)

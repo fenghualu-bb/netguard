@@ -161,9 +161,9 @@ class Transport(unittest.TestCase):
         self.p = probes.Probes(self.cfg, self.runner)
         self.stop = quick.Round()
 
-    def trace(self, rc=0, data="ip=" + GOOD + "\n\n200", addresses=("198.18.0.8",),
-              budget=2, final_route="utun5"):
-        self.runner.return_value = subprocess.CompletedProcess([], rc, data, "user:private")
+    def trace(self, rc=0, data="ip=" + GOOD + "\n\n200 0.002000 0.075000 0.152000|0",
+              addresses=("198.18.0.8",), budget=2, final_route="utun5", error="user:private"):
+        self.runner.return_value = subprocess.CompletedProcess([], rc, data, error)
         with mock.patch.object(probes.Probes, "tun_interface", return_value="utun5"), \
                 mock.patch.object(probes.Probes, "tun_addresses", return_value=addresses), \
                 mock.patch.object(probes.Probes, "route_interface",
@@ -172,10 +172,10 @@ class Transport(unittest.TestCase):
 
     def test_only_structured_empty_curl_timeouts_are_eligible(self):
         for stages in ("0.000000 0.000000", "0.053743 0.000000", "0.008273 0.314056"):
-            result = self.trace(28, "\n000 " + stages + " 0.000000")
+            result = self.trace(28, "\n000 " + stages + " 0.000000|0")
             self.assertTrue(result.timed_out)
             self.assertFalse(result.ip or result.changed or result.pure_timeout)
-        empty = "\n000 0.005000 0.260000 0.000000"
+        empty = "\n000 0.005000 0.260000 0.000000|0"
         for rc in (7, 35, 52, 56, 60, 124):
             self.assertFalse(self.trace(rc, empty).timed_out)
         for rc in (28, 124):
@@ -185,8 +185,8 @@ class Transport(unittest.TestCase):
         self.assertFalse(moved.timed_out)
 
     def test_interruption_requires_a_trusted_curl_trailer_and_empty_body(self):
-        headers = "\n200 0.001000 1.450000 1.774000"
-        empty = "\n000 0.001000 0.000000 0.000000"
+        headers = "\n200 0.001000 1.450000 1.774000|0"
+        empty = "\n000 0.001000 0.000000 0.000000|0"
         for rc in (18, 28, 56, 92):
             cut = self.trace(rc, headers)
             self.assertTrue(cut.changed and cut.interrupted)
@@ -206,7 +206,8 @@ class Transport(unittest.TestCase):
     def test_session_review_needs_structured_no_body_and_no_certificate_error(self):
         handshake = "\n000 0.000342 0.000000 0.000000|0"
         headers = "\n200 0.011000 0.501000 0.662000|0"
-        tls = self.trace(35, handshake)
+        error = "curl: (35) Recv failure: Connection reset by peer\n"
+        tls = self.trace(35, handshake, error=error)
         self.assertIn("%{ssl_verify_result}", self.runner.call_args.args[0][-2])
         self.assertTrue(tls.reviewable)
         self.assertFalse(tls.ip or tls.changed or tls.interrupted or tls.timed_out)
@@ -215,19 +216,36 @@ class Transport(unittest.TestCase):
             self.assertTrue(sample.reviewable and sample.interrupted)
             self.assertFalse(sample.ip or sample.timed_out)
         for code, text in ((35, handshake), (18, headers), (56, handshake)):
-            for invalid in (text[:-1], text[:-1] + "20", "ip=" + BAD + text, b"private", text + "|0"):
+            for invalid in (text[:-2], text[:-1], text[:-1] + "20", "ip=" + BAD + text, b"private", text + "|0"):
                 with self.subTest(code=code, invalid=invalid):
-                    s = self.trace(code, invalid)
-                    self.assertFalse(s.reviewable or s.ip)
+                    s = self.trace(code, invalid, error=error)
+                    self.assertFalse(s.reviewable or s.interrupted or s.ip)
                     self.assertTrue(s.changed)
-            self.assertFalse(self.trace(code, text, final_route="en0").reviewable)
+            self.assertFalse(self.trace(code, text, final_route="en0", error=error).reviewable)
         for rc in (60, 77, 124):
             self.assertFalse(self.trace(rc, handshake).reviewable)
         for trailer in (handshake.split("|")[0], handshake.replace("0.000342", "0.000000"),
                         "\n000 0.003000 0.020000 0.000000|0", headers):
-            self.assertFalse(self.trace(35, trailer).reviewable)
+            self.assertFalse(self.trace(35, trailer, error=error).reviewable)
+        self.assertFalse(self.trace(0, "ip=" + GOOD + headers[:-2]).ip)
         self.assertTrue(self.trace(0, "ip=" + GOOD + headers[:-1] + "51").changed)
         self.assertEqual(self.trace(0, "ip=" + GOOD + headers).ip, GOOD)
+
+    def test_macos_pre_handshake_default_is_not_a_certificate_verdict(self):
+        trailer = "\n000 0.000033 0.000000 0.000000|1"
+        error = "curl: (35) TLS connect error: error:00000000:lib(0):func(0):reason(0)\n"
+        self.assertTrue(self.trace(35, trailer, error=error).reviewable)
+        self.assertTrue(self.trace(28, trailer).timed_out)
+        for malformed in (trailer[:-1] + "20", trailer.replace("0.000033", "0.000000"),
+                          "\n000 0.000033 0.090000 0.000000|1", "ip=" + BAD + trailer):
+            self.assertFalse(self.trace(35, malformed, error=error).reviewable)
+        for detail in ("", "certificate verify failed", error + "private", "unknown"):
+            for value in ("0", "1"):
+                failure = self.trace(35, trailer[:-1] + value, error=detail)
+                self.assertTrue(failure.changed)
+                self.assertFalse(failure.reviewable)
+                self.assertNotIn("private", str(failure))
+        self.assertTrue(self.trace(60, trailer, error=error).changed)
 
     def test_partial_curl_responses_veto_other_results(self):
         for data in ("\n000", "\n000 0.005000 0.250000 0.300000",
@@ -275,11 +293,11 @@ class Transport(unittest.TestCase):
         self.assertLess(ends[1], ends[0] + 2)
 
     def test_stage_timings_record_only_completed_parts(self):
-        x = self.trace(data="ip=" + GOOD + "\n\n200 0.020000 0.130000 0.231000")
+        x = self.trace(data="ip=" + GOOD + "\n\n200 0.020000 0.130000 0.231000|0")
         self.assertEqual(x.ip, GOOD)
         self.assertIn("resolve_ms", x.stages)
         self.assertEqual([x.stages[k] for k in ("connect_ms", "tls_ms", "first_byte_ms")], [20, 110, 101])
-        x = self.trace(rc=28, data="\n000 0.028000 0.000000 0.000000")
+        x = self.trace(rc=28, data="\n000 0.028000 0.000000 0.000000|0")
         self.assertEqual(x.reason, "超时")
         self.assertEqual(set(x.stages), {"resolve_ms", "connect_ms"})
         self.assertEqual(x.stages["connect_ms"], 28)

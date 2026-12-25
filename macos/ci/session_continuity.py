@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -33,14 +34,25 @@ def start_children(stack, root, runner, procs):
         directory.chmod(0o755)
     children = {}
     identities = {}
+    # Copies of Apple platform executables can be killed by macOS before
+    # classification. Build a non-networked stand-in for these three PIDs.
+    program = root / "stand-in"
+    subprocess.run(["/usr/bin/clang", "-x", "c", "-", "-o", str(program)],
+                   input=b"#include <unistd.h>\nint main(void) { sleep(120); return 0; }\n",
+                   check=True, timeout=30)
     for name, executable in (("main", root / "Claude.app/Contents/MacOS/Claude"),
                              ("cli", root / "claude"), ("control", root / "unrelated")):
-        shutil.copyfile("/bin/sleep", executable)
+        shutil.copyfile(program, executable)
         executable.chmod(0o755)
-        child = subprocess.Popen([str(executable), "120"], user=runner.pw_uid,
+        child = subprocess.Popen([str(executable)], user=runner.pw_uid,
                                  group=runner.pw_gid, extra_groups=())
         stack.callback(stop_child, child)
+        until = time.monotonic() + 5
         row = procs.current(child.pid)
+        while (not row or row["path"] != str(executable)) and time.monotonic() < until:
+            assert child.poll() is None
+            time.sleep(.05)
+            row = procs.current(child.pid)
         assert row and row["pid"] == child.pid and row["ppid"] == os.getpid()
         assert row["uid"] == row["ruid"] == runner.pw_uid
         assert row["start"] and row["path"] == str(executable)

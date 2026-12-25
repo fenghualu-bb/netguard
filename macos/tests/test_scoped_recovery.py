@@ -297,6 +297,26 @@ class ScopedRecovery(unittest.TestCase):
         self.locked()
         self.assertIn("过期", s["guard"]["reasons"][0])
 
+    def test_stuck_full_resample_cannot_extend_original_watchdog(self):
+        self.clock.advance(20)
+        self.probe.claude_ip = None
+        self.tick()
+        snap, guard, grant = state.read_with_grant()
+        self.assertIsNone(grant)
+        self.assertFalse(policy.stalled(snap, guard, self.clock() + 4))
+        self.assertTrue(policy.stalled(snap, guard, self.clock() + 5))
+
+    def test_intervening_manual_lock_cancels_review(self):
+        self.clock.advance(4)
+        with patch.object(self.probe, "quick_trace", return_value=TLS):
+            self.assertTrue(self.s.fast_egress_due())
+        self.s.isolate(out=lambda *_: None)
+        with patch.object(self.s, "_review_timeout", side_effect=AssertionError("ignored manual block")):
+            self.s.tick()
+        snap, guard, grant = state.read_with_grant()
+        self.assertTrue(snap["claude_block"])
+        self.assertFalse(grant or self.s._timeout_recovery)
+
     def test_ordinary_probe_only_shortened_in_routine_claude_mode(self):
         current, _ = state.read()
         with patch.object(self.probe, "egress", wraps=self.probe.egress) as measure:
