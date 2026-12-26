@@ -3,7 +3,7 @@
 <p align="center"><strong>Check the proxy exit for Claude Desktop and Claude Code. Isolate them when checks fail.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/fenghualu-bb/netguard/releases/tag/v2.0.0-dev-mac"><img src="docs/assets/macos.svg" alt="macOS 2.0.0-dev-mac"></a>
+  <a href="https://github.com/fenghualu-bb/netguard/releases/tag/v2.1.0-dev-mac"><img src="docs/assets/macos.svg" alt="macOS 2.1.0-dev-mac"></a>
   <a href="docs/WINDOWS.md"><img src="docs/assets/windows.svg" alt="Windows 1.3.5"></a>
 </p>
 
@@ -14,11 +14,23 @@
   <a href="README.md">中文</a>
 </p>
 
+## What’s new in macOS 2.1
+
+When a network check fails, NetGuard tries to keep eligible windows and terminal sessions open. [Session recovery](macos/README.md#暂停会话与恢复) requires a previously enrolled exit and a compatible policy.
+
+| Event | Response |
+| --- | --- |
+| macOS repeatedly recreates an expired local IPv6 route | Keep the original grant only after verifying the local prefix and protected path. Unclear evidence triggers a fresh check. The expiry time stays the same. |
+| A temporary failure requires isolation | Pause identified processes and retire old connections. Resume eligible sessions only after verifying the original exit and obtaining a fresh grant. |
+| An exit falls outside the allowlist | Request isolation immediately. NetGuard can still terminate processes if identity or isolation cannot be verified. |
+
+[Release notes](https://github.com/fenghualu-bb/netguard/releases/tag/v2.1.0-dev-mac) · [Route checks](macos/README.md#减少重复的出口复核) · [Test coverage](CHANGELOG.md#会话与路由验证)
+
 ## Getting started
 
 NetGuard checks the local proxy, tunnel, exit IP and firewall rules. Bring your own proxy and independently confirm which addresses you trust. Your provider controls the IP that remote services see.
 
-**[macOS setup](macos/README.md)** · [`2.0.0-dev-mac`](https://github.com/fenghualu-bb/netguard/releases/tag/v2.0.0-dev-mac) · [Checks](macos/ACCEPTANCE.md)
+**[macOS setup](macos/README.md)** · [`2.1.0-dev-mac`](https://github.com/fenghualu-bb/netguard/releases/tag/v2.1.0-dev-mac) · [Checks](macos/ACCEPTANCE.md)
 
 Source pre-release for macOS 13 or later on Apple silicon and Intel. Building locally requires Xcode Command Line Tools, a supported proxy in TUN mode and, by default, a compatible ClaudeGuard installation.
 
@@ -48,7 +60,7 @@ On a Mac with NetGuard installed, these commands read the installed version and 
 
 [![macOS CI](https://github.com/fenghualu-bb/netguard/actions/workflows/macos.yml/badge.svg?branch=main)](https://github.com/fenghualu-bb/netguard/actions/workflows/macos.yml?query=branch%3Amain) [![License: MIT](docs/assets/license.svg)](LICENSE)
 
-The [macOS firewall job](https://github.com/fenghualu-bb/netguard/actions/runs/51369637252/job/158751302276) passed 146 checks in a disposable VM. [Desktop and rollback tests](https://github.com/fenghualu-bb/netguard/actions/runs/51268904580) used the same source revision. The desktop VM used a shared public exit. Test provider changes, sleep and wake on your own deployment before relying on them.
+The [Intel VM run](https://github.com/fenghualu-bb/netguard/actions/runs/52012294158) and [cross-checks including Apple silicon](https://github.com/fenghualu-bb/netguard/actions/runs/52012293911) each passed six jobs on code revision `0f18c3f`. They covered firewall rules, session recovery, CLI, signed Desktop, upgrades and rollback. The desktop VM used a shared public exit. Provider changes, sleep and wake still require separate testing.
 
 See the [contribution guide](CONTRIBUTING.md) and [Windows validation notes](docs/VALIDATION.md). Redact IPs, usernames, paths, proxy settings and credentials before opening a [public issue](https://github.com/fenghualu-bb/netguard/issues/new?template=bug_report.md). Use [private vulnerability reporting](https://github.com/fenghualu-bb/netguard/security/advisories/new) for security issues.
 

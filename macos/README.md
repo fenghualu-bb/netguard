@@ -2,7 +2,7 @@
 
 [项目主页](../README.md) · [安装准备](#前提) · [日常命令](#日常命令) · [验收清单](ACCEPTANCE.md) · [更新日志](../CHANGELOG.md)
 
-**[2.0.0-dev-mac](https://github.com/fenghualu-bb/netguard/releases/tag/v2.0.0-dev-mac) · 源码预发行**　适用于 macOS 13 及以上的 Apple 芯片与 Intel 设备。
+**[2.1.0-dev-mac](https://github.com/fenghualu-bb/netguard/releases/tag/v2.1.0-dev-mac) · 源码预发行**　适用于 macOS 13 及以上的 Apple 芯片与 Intel 设备。
 
 NetGuard 通过菜单栏和工作台显示代理、出口与隔离状态。默认安装使用 macOS 自带的 pf 防火墙和后台服务。无需 Apple 开发者账号或关闭 SIP，也不会安装 VPN 描述文件。[实验性系统扩展](extension/README.md)单独构建，默认不加载。
 
@@ -109,13 +109,13 @@ git clone https://github.com/ivblz/ClaudeGuard.git ~/ClaudeGuard &&
 以下命令将指定版本克隆到新目录。已有工作副本时请选择空目录，避免覆盖本地文件。
 
 ```bash
-git clone --branch v2.0.0-dev-mac https://github.com/fenghualu-bb/netguard.git ~/netguard &&
+git clone --branch v2.1.0-dev-mac https://github.com/fenghualu-bb/netguard.git ~/netguard &&
   cd ~/netguard && git describe --tags --exact-match
 ```
 
 **4. 安装 NetGuard**
 
-请先确认上一步输出 `v2.0.0-dev-mac`。安装器编译菜单程序并注册后台服务。首次安装不会自动开启断网保护。已有兼容的 ClaudeGuard 安装可能会应用上文所述的补丁。
+请先确认上一步输出 `v2.1.0-dev-mac`。安装器编译菜单程序并注册后台服务。首次安装不会自动开启断网保护。已有兼容的 ClaudeGuard 安装可能会应用上文所述的补丁。
 
 ```bash
 sudo bash macos/install.sh
@@ -411,7 +411,7 @@ sudo bash /Library/NetGuard/uninstall.sh --purge  # 全部删除
 
 ## 测试记录
 
-[2.0.0-dev-mac 程序核验](../CHANGELOG.md#验证范围)包括 146 项防火墙集成检查、命令行与桌面测试、升级和回退演练。完整历史见[重构记录](REFACTOR.md)。
+[2.1.0-dev-mac 程序核验](../CHANGELOG.md#会话与路由验证)覆盖防火墙、路由通知、桌面与命令行进程恢复、Chrome 本地测试页以及升级回退。早期记录见[重构记录](REFACTOR.md)。
 
 ### 早期基线 · 2026-12-17 · d5b792c · macOS 15.8.3 arm64
 

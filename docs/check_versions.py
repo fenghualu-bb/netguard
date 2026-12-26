@@ -4,6 +4,7 @@ import argparse
 import ast
 from html import escape
 from pathlib import Path
+import plistlib
 import re
 import sys
 
@@ -64,6 +65,13 @@ def check(write_badges):
         guide = ROOT / ("macos/README.md" if key == "macos" else "docs/WINDOWS.md")
         if value not in guide.read_text(encoding="utf-8").split("## ", 1)[0]:
             errors.append(f"{label} guide header needs {value}")
+        if key == "macos":
+            info = plistlib.loads((ROOT / "macos/app/Info.plist").read_bytes())
+            if info.get("CFBundleShortVersionString") != value.split("-")[0]:
+                errors.append(f"macOS app version must match {value}")
+            tags = re.findall(r"^git clone --branch (\S+)", guide.read_text(encoding="utf-8"), re.M)
+            if tags != ["v" + value]:
+                errors.append(f"macOS source checkout must use tag v{value}")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         headings = re.findall(rf"^## {label} (\S+)", changelog, re.M)
         if not headings or headings[0] != value:

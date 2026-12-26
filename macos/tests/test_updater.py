@@ -222,8 +222,13 @@ class CandidateTests(Base):
         self.validate()
         self.assertLess(updater.version_key("1.9.10-mac"), updater.version_key("1.10.0-mac"))
         self.assertLess(updater.version_key("2.0.0-dev-mac"), updater.version_key("2.0.0-mac"))
-        with mock.patch.object(updater, "VERSION", "2.0.0-mac"):
-            with self.assertRaises(updater.UpdateHeld):
+        # Compare a development candidate to its matching stable release,
+        # independently of the version packaged by the working tree.
+        self.version.write_text('VERSION = "2.0.0-dev-mac"')
+        current = dict(self.current, version="2.0.0-mac")
+        Path(updater.paths.STATUS).write_text(json.dumps(current))
+        with mock.patch.object(updater, "VERSION", current["version"]):
+            with self.assertRaisesRegex(updater.UpdateHeld, "已阻止降级"):
                 self.validate()
 
     def test_lower_version_never_reaches_installer_even_for_now(self):
