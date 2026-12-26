@@ -23,6 +23,16 @@ def packet(kind=1, proto=6, family=2, variant=2, state=4, flags=0, queued=0,
 
 
 class SocketTests(unittest.TestCase):
+    @patch.object(hs.procs, "_libproc")
+    def test_recycled_worker_can_be_a_zombie_while_parent_is_stopped(self, lib):
+        def inspect(pid, flavor, arg, pointer, size):
+            self.assertEqual((flavor, arg), (hs.procs.PROC_PIDTBSDINFO, 1))
+            info = ctypes.cast(pointer, ctypes.POINTER(hs.procs._BSDInfo)).contents
+            info.pid, info.status, info.start_tvsec = pid, hs.procs.SZOMB, 123
+            return size
+        lib.return_value.proc_pidinfo.side_effect = inspect
+        self.assertTrue(hs._gone({"pid": 300, "start": (123, 0)}))
+
     def test_tcp_half_close_syn_and_incomplete_are_still_unsafe(self):
         for family in (2, 30):
             for state in (2, 3, 4, 5, 6, 11, -1):

@@ -108,9 +108,10 @@ def _worker(row, held, engine):
 
 
 def _gone(row):
-    # A stopped parent cannot reap its child. A zombie has released its sockets.
+    # A stopped parent cannot reap its child. Request zombie records
+    # (arg=1) so a closed network worker is distinguishable from lost access.
     info = procs._BSDInfo()
-    size = procs._libproc().proc_pidinfo(row["pid"], procs.PROC_PIDTBSDINFO, 0,
+    size = procs._libproc().proc_pidinfo(row["pid"], procs.PROC_PIDTBSDINFO, 1,
                                         ctypes.byref(info), ctypes.sizeof(info))
     if size == ctypes.sizeof(info):
         _require(info.pid == row["pid"])

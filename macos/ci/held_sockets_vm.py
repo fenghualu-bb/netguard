@@ -6,6 +6,9 @@ journal. Enumerate only this test's child process, never arbitrary PIDs.
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import select
+import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -38,16 +41,19 @@ def run(root, runner):
     """
     subprocess.run(["/usr/bin/clang", "-x", "c", "-fsyntax-only", "-"], input=src.encode(),
                    check=True, timeout=10)
-    for mode in ("empty", "relay", "udp"):
+    for mode in ("empty", "relay", "udp", "desktop"):
         with ExitStack() as stack:
             listen = stack.enter_context(socket.socket())
             listen.bind(("127.0.0.1", 0))
             listen.listen()
             listen.settimeout(1)
-            if mode == "relay":
+            if mode in ("relay", "desktop"):
                 inherited = stack.enter_context(socket.create_connection(listen.getsockname(), timeout=1))
                 peer = stack.enter_context(listen.accept()[0])
                 peer.settimeout(1)
+                if mode == "desktop":
+                    _desktop(root, runner, inherited, peer, stack)
+                    continue
             elif mode == "udp":
                 inherited = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                 inherited.connect(listen.getsockname())
@@ -97,3 +103,104 @@ def run(root, runner):
             assert manager.resume(lambda: True) == 1 and procs.stopped_if_same(row) is False
             assert not manager.pending() and child.poll() is None
             print("PASS %s: same process after socket check, no active old connection" % mode)
+
+
+def _desktop(root, runner, inherited, peer, stack):
+    """The first worker owns the old TCP stream. Its parent starts exactly one
+    replacement after reaping SIGKILL. Never alter the other running fixtures.
+    """
+    from netguard import claude, config, freeze, held_sockets, procs
+    app = root / "electron" / "Claude.app"
+    main = app / "Contents/MacOS/Claude"
+    worker = Path(str(app) + held_sockets.HELPER)
+    for executable in (main, worker):
+        for directory in reversed(executable.parents):
+            if root in directory.parents:
+                directory.mkdir(exist_ok=True)
+                directory.chmod(0o755)
+    shutil.copyfile(root / "stand-in", worker)
+    worker.chmod(0o755)
+    src = r"""
+    #include <errno.h>
+    #include <signal.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <sys/wait.h>
+    #include <unistd.h>
+    int main(int argc, char **argv) {
+        if (argc != 3) return 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            pid_t pid = fork();
+            if (pid < 0) return 2;
+            if (!pid) {
+                execl(argv[1], argv[1], "--type=utility",
+                      "--utility-sub-type=network.mojom.NetworkService", (char *)NULL);
+                _exit(3);
+            }
+            if (!pass && close(atoi(argv[2]))) return 4;
+            printf("%d\n", (int)pid);
+            fflush(stdout);
+            int status;
+            pid_t waited;
+            do {
+                waited = waitpid(pid, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            if (waited != pid || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 5;
+        }
+        return 0;
+    }
+    """
+    subprocess.run(["/usr/bin/clang", "-x", "c", "-", "-o", str(main)],
+                   input=src.encode(), check=True, timeout=30)
+    main.chmod(0o755)
+    proc = subprocess.Popen([str(main), str(worker), str(inherited.fileno())],
+                            user=runner.pw_uid, group=runner.pw_gid, extra_groups=(),
+                            pass_fds=(inherited.fileno(),), stdout=subprocess.PIPE,
+                            start_new_session=True)
+    stack.enter_context(proc.stdout)
+
+    def cleanup():
+        # The freshly created session contains only this fixture and its worker.
+        if proc.poll() is None and os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=3)
+
+    stack.callback(cleanup)
+    inherited.close()
+
+    def next_worker():
+        assert select.select([proc.stdout], [], [], 3)[0], "fixture did not start a worker"
+        pid = int(proc.stdout.readline())
+        until = time.monotonic() + 3
+        while True:
+            row = procs.current(pid)
+            if row and row["path"] == str(worker):
+                break
+            assert proc.poll() is None and time.monotonic() < until
+            time.sleep(.01)
+        assert row["ppid"] == proc.pid and row["uid"] == row["ruid"] == runner.pw_uid
+        return row
+
+    old = next_worker()
+    window = procs.current(proc.pid)
+    assert window["path"] == str(main) and window["ppid"] == os.getpid()
+    assert window["uid"] == window["ruid"] == runner.pw_uid
+    rows = [window, old]
+    cfg = config.validate({"claude_app_paths": [str(app)]})
+    manager = freeze.Hold(claude.Engine(cfg, snapshot=lambda: rows))
+    assert manager.hold() == 2 and manager.count() == 2
+    assert all(procs.stopped_if_same(row) for row in rows)
+    assert held_sockets._sockets(old["pid"]) and not held_sockets._sockets(proc.pid)
+    assert held_sockets.prepare(manager) == 1
+    assert manager.count() == 1 and procs.stopped_if_same(window)
+    assert peer.recv(1) == b"" and not select.select([proc.stdout], [], [], 0)[0]
+    assert manager.resume(lambda: True) == 1 and not manager.pending()
+    new = next_worker()
+    assert new["pid"] != old["pid"] and procs.current(proc.pid) == window
+    assert procs.stopped_if_same(window) is False
+    # A subsequent hold must leave the new, idle network worker intact.
+    rows[1] = new
+    assert manager.hold() == 2 and held_sockets.prepare(manager) == 0
+    assert manager.resume(lambda: True) == 2 and not manager.pending()
+    assert all(procs.current(row["pid"]) == row for row in rows)
+    print("PASS old worker and stream retired, same window rebuilt an idle network worker")

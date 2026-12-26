@@ -103,6 +103,8 @@ jobs:
           result=0
           sudo -E /usr/bin/python3 -IB macos/ci/test-flow-cut.py || result=1
           online
+          sudo -E /usr/bin/python3 -IB macos/ci/browser_hold.py || result=1
+          online
           sudo -E /usr/bin/python3 -IB macos/ci/session_continuity.py || result=1
           online
           echo 'PASS ordinary HTTPS before and after session tests'
