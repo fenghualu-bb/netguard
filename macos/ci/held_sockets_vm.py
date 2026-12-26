@@ -193,6 +193,7 @@ def _desktop(root, runner, inherited, peer, stack):
     assert held_sockets._sockets(old["pid"]) and not held_sockets._sockets(proc.pid)
     assert held_sockets.prepare(manager) == 1
     assert manager.count() == 1 and procs.stopped_if_same(window)
+    assert procs.stopped_if_same(old) is None  # exited, but its parent is still frozen
     assert peer.recv(1) == b"" and not select.select([proc.stdout], [], [], 0)[0]
     assert manager.resume(lambda: True) == 1 and not manager.pending()
     new = next_worker()

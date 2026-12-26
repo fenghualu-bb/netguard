@@ -187,6 +187,20 @@ def _signal_identity(row):
             and isinstance(path, str) and os.path.isabs(path) and "\0" not in path)
 
 
+def _same_zombie(row):
+    # A stopped parent cannot reap a dead helper. kill(pid, 0) may still
+    # succeed, and normal libproc lookups omit zombies. Ask for them explicitly.
+    info = _BSDInfo()
+    try:
+        size = _libproc().proc_pidinfo(row["pid"], PROC_PIDTBSDINFO, 1,
+                                       ctypes.byref(info), ctypes.sizeof(info))
+    except OSError:
+        return False
+    return (size == ctypes.sizeof(info) and info.status == SZOMB
+            and info.pid == row["pid"] and info.uid == row["uid"] and info.ruid == row["ruid"]
+            and (info.start_tvsec, info.start_tvusec) == row["start"])
+
+
 def _signal_target(row, suspension=False):
     """Obtain a fresh identity for a signal. Reparenting is allowed, exec is not."""
     pid = row.get("pid")
@@ -199,6 +213,8 @@ def _signal_target(row, suspension=False):
         if fresh is None:
             # A missing kernel record can also mean loss of permission.
             os.kill(pid, 0)
+            if suspension and _same_zombie(row):
+                return errno.ESRCH, None
             return errno.EAGAIN, None
         if not _signal_identity(fresh) or fresh.get("pid") != pid:
             return errno.EAGAIN, None

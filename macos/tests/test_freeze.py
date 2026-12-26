@@ -1,4 +1,6 @@
 """Root journal and signal tests. The kernel table and all signals are fake."""
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -125,6 +127,52 @@ class TemporaryHold(unittest.TestCase):
         self.assertEqual(self.h.resume(lambda: True), 2)
         self.assertTrue(self.rows[10]["stopped"])
         self.assertFalse(self.h.pending())
+
+    def _unreadable_child(self):
+        self.h.hold()
+        self._patch(procs, "current", side_effect=lambda pid, **_: None if pid == 12 else self.rows.get(pid))
+        call = self._patch(procs, "_libproc").return_value.proc_pidinfo
+        zombie = procs._BSDInfo(status=procs.SZOMB, pid=12, uid=501, ruid=501,
+                                start_tvsec=1700000000, start_tvusec=12)
+
+        def lookup(pid, flavor, arg, buf, size):
+            self.assertEqual((pid, flavor, arg, size), (12, procs.PROC_PIDTBSDINFO, 1, ctypes.sizeof(zombie)))
+            ctypes.memmove(buf, ctypes.byref(zombie), size)
+            return size
+
+        call.side_effect = lookup
+        return call, zombie
+
+    def test_stopped_parent_resumes_without_signalling_unreaped_child(self):
+        call, _ = self._unreadable_child()
+        self.assertTrue(self.rows[10]["stopped"])
+        self.assertEqual(procs.signal_if_same(self.rows[12], signal.SIGKILL), errno.EAGAIN)
+        call.assert_not_called()
+        self.assertEqual(procs.signal_if_same(self.rows[12], signal.SIGSTOP), errno.ESRCH)
+        self.assertEqual(procs.signal_if_same(self.rows[12], signal.SIGCONT), errno.ESRCH)
+        self.assertEqual(self.h.resume(lambda: True), 3)
+        self.assertFalse(self.h.pending())
+        self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
+        self.assertEqual(call.call_count, 3)
+
+    def test_live_unknown_and_unreadable_children_never_count_as_zombies(self):
+        call, zombie = self._unreadable_child()
+        for attr, value in (("status", procs.SSTOP), ("pid", 13), ("uid", 502), ("ruid", 502),
+                            ("start_tvsec", 1700000001), ("start_tvusec", 13)):
+            old = getattr(zombie, attr)
+            try:
+                setattr(zombie, attr, value)
+                with self.subTest(attr=attr), self.assertRaises(freeze.Error):
+                    self.h.resume(lambda: True)
+            finally:
+                setattr(zombie, attr, old)
+        for error in (PermissionError(), ProcessLookupError(), None):
+            call.side_effect = error
+            call.return_value = ctypes.sizeof(zombie) - 1
+            with self.assertRaises(freeze.Error):
+                self.h.resume(lambda: True)
+        self.assertTrue(self.h.pending())
+        self.assertFalse(any(sig == signal.SIGCONT for _, sig in self.signals))
 
     def test_uid_path_or_trace_change_rejects_resume(self):
         self.h.hold()

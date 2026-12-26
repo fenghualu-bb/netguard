@@ -196,17 +196,24 @@ def hold_desktop(app, tmp, upstream):
     hold = freeze.Hold(engine)
     with tempfile.TemporaryDirectory(dir=tmp) as work, patch.object(paths, 'STATE', str(Path(work) / 'state.json')):
         try:
+            mark('pause signed desktop process tree')
             count = hold.hold()
             require(count > 0 and hold.pending() and procs.stopped_if_same(original) is True,
                     'original Desktop did not stop')
+            mark('refuse missing authorization')
+            denied = []
+            def deny():
+                denied.append(True)
+                return False
             try:
-                hold.resume(lambda: False)
-            except freeze.Error:
-                pass
+                hold.resume(deny)
+            except freeze.Error as exc:
+                require(denied == [True] and str(exc) == '没有有效的恢复授权', 'wrong refusal reason')
             else:
                 require(False, 'resumed without fixture authorization')
             time.sleep(.3)
             require(procs.stopped_if_same(original) is True and hold.pending(), 'premature Desktop resume')
+            mark('continue the original signed desktop process tree')
             before = user_cpu(app.pid)
             def allowed():
                 return app.poll() is None and upstream.offline.is_set()
@@ -303,7 +310,9 @@ def exercise(core, port, pid, upstream, tmp):
         online()
         require(app.poll() is None, 'Desktop exited before mismatch')
         print('PASS actual listener down, explicit proxy unavailable, independent HTTPS still works')
-        hold_desktop(app, tmp, upstream)
+        for cycle in range(3):
+            print("Testing signed desktop hold cycle", cycle + 1, flush=True)
+            hold_desktop(app, tmp, upstream)
         upstream.offline.clear()
         core.call('listener.start')
         require(private_run(request).returncode == 0, 'guest proxy did not recover')
@@ -380,4 +389,18 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        # No arguments, paths or exception strings. Report only repository
+        # source locations and errno, including errors wrapped during cleanup.
+        cause = error
+        for _ in range(4):
+            if not cause:
+                break
+            tb = cause.__traceback__
+            while tb:
+                name = Path(tb.tb_frame.f_code.co_filename).name
+                if name in ('desktop.py', 'freeze.py', 'procs.py', 'claude.py'):
+                    print('VM location', name, tb.tb_lineno, type(cause).__name__,
+                          cause.errno if isinstance(cause, OSError) else None)
+                tb = tb.tb_next
+            cause = cause.__cause__ or cause.__context__
         sys.exit('FAIL %s (%s)' % (STAGE, type(error).__name__))
