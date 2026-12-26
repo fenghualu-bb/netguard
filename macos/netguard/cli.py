@@ -342,7 +342,8 @@ def _dispatch(args):
     elif command == "watch":
         util.log("watch 启动", "watch")
         from .route_events import RouteEvents
-        listener = RouteEvents.open()
+        from . import prefix_guard
+        listener = RouteEvents.open(prefix_check=lambda key: prefix_guard.unchanged(svc, key))
         try:
             svc.watch(route_events=listener)
         finally:

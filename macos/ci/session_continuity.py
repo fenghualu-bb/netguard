@@ -154,6 +154,8 @@ def main():
         base = pf.anchor_rules()
         assert "ng_block_all" in base and "ng_claude" not in base
         check_alive()
+        import route_continuity_vm
+        route_continuity_vm.run(svc, pr, clock, check_alive, identities)
 
         for name, failure in (
                 ("timeout", quick.Sample(timed_out=True, reason="超时")),

@@ -1,4 +1,6 @@
 """Read-only collection of guard evidence. Never loads rules, saves state or ends a process."""
+import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import time
@@ -54,6 +56,66 @@ class Inspector:
     def because(why):
         return "（%s）" % why if why else ""
 
+    def _can_overlap(self, state, integ, cores, profile):
+        """Called only for a routine, non-isolated tick with a synchronous veto."""
+        cfg = self.cfg
+        return (state["killswitch"] and not state["direct"] and "session_hold" not in state
+                and "timeout_review_until" not in state and integ.get("complete") is True
+                and integ.get("token_live") is True and cfg["proxy_down"] == "block"
+                and cfg["exit_check"] == "claude" and cfg["require_global_mode"]
+                and not cfg["require_claudeguard"] and profile.get("mode") == "global"
+                and not profile.get("ambiguous") and not profile.get("unstable")
+                and len(cores) == 1 and cores[0].get("privileged") is True
+                and cores[0].get("uid") == 0 and cores[0].get("gid") == state["core_gid"]
+                and self.started(cores[0]))
+
+    def _record_claude(self, obs, findings, ip, why, require, veto):
+        wl = self.cfg["whitelist"]
+        obs.update(claude_egress=ip, claude_egress_ok=config.ip_in_whitelist(ip, wl), claude_egress_why=why)
+        if require and not ip:
+            findings.append(events.finding("unverified", "claude.ai 出口未取得%s，保持锁定" % self.because(why)))
+        if ip and wl and not obs["claude_egress_ok"]:
+            findings.append(events.finding("egress_claude", "claude.ai 出口 %s 不在白名单" % ip))
+            if veto is not None:
+                veto(findings[-1], obs)
+
+    def _overlap(self, obs, findings, veto):
+        """Only the informational request runs off the sampler thread. Join before deciding."""
+        tun, binding = obs["tun"], obs["tun_binding"]
+        url = self.cfg["check_url"]
+        # The sampler owns Claude diagnostics, including evidence of an empty timeout.
+        # Probes reads the configuration and invokes a stateless runner.
+        peer = copy.copy(self.probes)
+        peer.why = {}
+        peer.empty_trace_timeout = False
+
+        def same_tunnel(p):
+            return p.tun_interface() == tun == p.route_interface() and p.tun_binding(tun) == binding
+
+        def ordinary():
+            ip = peer.egress(url, max_time=2)
+            return ip, peer.why.get("egress") if not ip else None, same_tunnel(peer)
+
+        obs.update(egress=None, egress_ok=False, egress_checked=False, egress_why=None)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="netguard-ordinary") as pool:
+            job = pool.submit(ordinary)
+            current = same_tunnel(self.probes)
+            if current:
+                ip = self.probes.claude_egress(self.cfg["claude_check_url"], isolated=False)
+                why = self.probes.why.get("claude") if not ip else None
+                # Persist a wrong Claude address before any other I/O, even if
+                # the informational request is slow or raises an exception.
+                self._record_claude(obs, findings, ip, why, False, veto)
+                current = same_tunnel(self.probes)
+            ordinary_ip, reason, ordinary_current = job.result()
+        if not current or not ordinary_current:
+            reason = "核验期间 TUN 或路由发生变化"
+            self._invalidate(obs, reason)
+            findings.append(events.finding("tun", reason))
+            return
+        obs.update(egress=ordinary_ip, egress_why=reason,
+                   egress_ok=config.ip_in_whitelist(ordinary_ip, self.cfg["whitelist"]))
+
     def observe(self, state, integ=None, require=False, *, review=None, continuity=False, strict_pair=None,
                 on_mismatch=None):
         f = []
@@ -79,7 +141,9 @@ class Inspector:
         proxy_up = bool(tun) and route == tun
         obs.update(tun=tun, route=route, proxy_up=proxy_up, policy_key=policy.config_key(cfg))
         if proxy_up:
-            obs.update(identity=self.identity(), tun_binding=self.probes.tun_binding(tun))
+            initial_cores = self.probes.find_core()
+            initial_profile = self.probes.proxy_config(initial_cores)
+            obs.update(identity=self.identity(initial_cores, initial_profile), tun_binding=self.probes.tun_binding(tun))
         direct_down = policy.direct_on(state) and not proxy_up
         obs["proxy_down_direct"] = direct_down
         if direct_down:
@@ -88,6 +152,9 @@ class Inspector:
             # isolated until the proxy carries traffic again and every check below passes.
             obs.update(egress=None, egress_ok=False, claude_egress=None, claude_egress_ok=False)
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
+        elif (on_mismatch is not None and not continuity and not f and proxy_up and obs["tun_binding"]
+              and self._can_overlap(state, integ, initial_cores, initial_profile)):
+            self._overlap(obs, f, on_mismatch)
         else:
             if strict_pair is not None:
                 if review or continuity or state["claude_block"] or not require or not proxy_up:
@@ -156,15 +223,7 @@ class Inspector:
             else:
                 cip = self.probes.claude_egress(cfg["claude_check_url"], isolated=isolated)
                 cwhy = self.probes.why.get("claude") if not cip else None
-            obs["claude_egress"] = cip
-            obs["claude_egress_ok"] = config.ip_in_whitelist(cip, wl)
-            obs["claude_egress_why"] = cwhy
-            if require and not cip:
-                f.append(events.finding("unverified", "claude.ai 出口未取得%s，保持锁定" % self.because(cwhy)))
-            if cip and wl and not obs["claude_egress_ok"]:
-                f.append(events.finding("egress_claude", "claude.ai 出口 %s 不在白名单" % cip))
-                if on_mismatch is not None and not isolated:
-                    on_mismatch(f[-1], obs)
+            self._record_claude(obs, f, cip, cwhy, require, None if isolated else on_mismatch)
         cores = self.probes.find_core()
         fl = self.probes.proxy_config(cores)
         identity = self.identity(cores, fl)

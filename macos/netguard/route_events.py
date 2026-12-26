@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 
-from . import util
+from . import prefix_event, util
 
 # Darwin net/route.h: rtm_msglen, version, type; rtm_flags at byte 8.
 HEADER = struct.Struct("=HBB")
@@ -35,12 +35,13 @@ def relevant(message):
 class RouteEvents:
     """Use only from the installed watch command. Tests inject a fake socket."""
 
-    def __init__(self, stream, clock=time.monotonic, *, connect=None):
+    def __init__(self, stream, clock=time.monotonic, *, connect=None, prefix_check=None):
         self.stream = stream
         self.clock = clock
         self.next_allowed = 0
         self._wake = False
         self._connect = connect
+        self._prefix_check = prefix_check
         self._retry_after = 0
 
     @staticmethod
@@ -55,10 +56,10 @@ class RouteEvents:
             raise
 
     @classmethod
-    def open(cls):
+    def open(cls, *, prefix_check=None):
         if sys.platform != "darwin" or not hasattr(socket, "AF_ROUTE"):
             return cls(None)
-        listener = cls(None, connect=cls._socket)
+        listener = cls(None, connect=cls._socket, prefix_check=prefix_check)
         listener._reopen()
         return listener
 
@@ -84,27 +85,57 @@ class RouteEvents:
         if self._connect is not None:
             util.log("路由通知中断，保留定时检查：%s" % exc, "watch")
 
+    def _drain(self, pairing):
+        """No sleeping for a missing mate, no carry-over across reads.
+
+        A single veto wins against the entire batch. Only an exact sequence
+        DELETE, ADD for one key can be submitted for a separate local proof.
+        The independent session listener never receives a proof callback.
+        """
+        key = None
+        awaiting_add = False
+        changed = False
+        for _ in range(64):
+            try:
+                packet = self.stream.recv(65535)
+            except BlockingIOError:
+                return changed or awaiting_add, key
+            if not packet:
+                raise OSError("route socket closed")
+            if len(packet) < 12:
+                changed = True
+                continue
+            length, version, kind = HEADER.unpack_from(packet)
+            if length != len(packet) or version != 5:
+                changed = True
+                continue
+            if not relevant(packet):
+                continue
+            candidate = prefix_event.parse(packet) if pairing and not changed and kind in (1, 2) else None
+            if (candidate is None or candidate.remove == awaiting_add
+                    or (key is not None and candidate.key != key)):
+                changed = True
+                continue
+            key = candidate.key
+            awaiting_add = candidate.remove
+        # Never assume that a full batch exhausted the queue.
+        return True, None
+
     def interrupted(self):
-        """Nonblocking veto even during wake coalescing. Preserve the normal wake."""
+        """Nonblocking drain with an optional bounded local check for the daemon."""
         if self.stream is None:
             return True
-        changed = False
         try:
-            for _ in range(64):
+            changed, key = self._drain(self._prefix_check is not None and not self._wake)
+            if key is not None and not changed:
                 try:
-                    packet = self.stream.recv(65535)
-                except BlockingIOError:
-                    break
-                if not packet:
-                    raise OSError("route socket closed")
-                if len(packet) < 12:
+                    changed = self._prefix_check(key) is not True
+                except Exception:
                     changed = True
-                    continue
-                length, version, _ = HEADER.unpack_from(packet)
-                changed |= length != len(packet) or version != 5 or relevant(packet)
-            else:
-                # Never assume that a full batch exhausted the queue.
-                changed = True
+                if not changed:
+                    # A concurrent notification during the proof vetoes it.
+                    # Never recurse or spin while more route messages arrive.
+                    changed, _ = self._drain(False)
         except (OSError, ValueError) as exc:
             self._lost(exc)
             return True
