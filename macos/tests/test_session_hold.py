@@ -1,0 +1,180 @@
+"""Real state machine and disposable config. No host firewall, process or network."""
+import hashlib
+import unittest
+from unittest.mock import Mock, patch
+from fakes import make_service
+from netguard import config, freeze, policy, quick, service, state, strict
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.ip = config.DEFAULTS["bypass_probe_targets"][0]
+        self.alt = "203.0.113.14"
+        svc, pf, p, clock, *_ = make_service(
+            self, whitelist=[self.ip, self.alt], proxy_down="block", exit_check="claude",
+            require_claudeguard=False, require_global_mode=True)
+        self.s, self.pf, self.p, self.clock = svc, pf, p, clock
+        p.egress_ip = p.claude_ip = p.cg["ip"] = self.ip
+        svc._killer = None
+        self.tree = Mock()
+        svc.sessions._manager = self.tree
+        svc.engine.isolate_now = Mock(return_value=2)
+        self.paused = False
+        self.tree.hold.side_effect = self.stop
+        self.tree.pending.side_effect = lambda: self.paused
+        self.tree.resume.side_effect = self.resume
+        self.tree.terminate.return_value = 2
+        config.save(svc.cfg)
+        svc.reload_config()
+        svc.enable(out=lambda *_: None)
+        svc.tick()
+        strict.enroll(svc, hashlib.sha256(self.ip.encode("ascii")).hexdigest())
+        clock.advance(4)
+        svc.tick()
+        self.assertTrue(state.read_with_grant()[2])
+
+    def stop(self):
+        self.paused = True
+        return 2
+
+    def resume(self, check):
+        self.assertTrue(check())
+        self.assertTrue(state.read_with_grant()[2])
+        self.paused = False
+        return 2
+
+    def lock(self):
+        self.clock.advance(4)
+        self.s._fast_finding = {"key": "unverified", "text": "超时、核验超时"}
+        self.s.tick()
+
+    def held(self):
+        st, g, grant = state.read_with_grant()
+        self.assertTrue(st.get("session_hold"), g["last_findings"])
+        self.assertTrue(st["claude_block"] and g["lockdown"] and self.paused)
+        self.assertFalse(grant)
+        self.assertTrue(self.s.integrity(st)["complete"])
+        self.tree.resume.assert_not_called()
+        self.tree.terminate.assert_not_called()
+        self.s.engine.isolate_now.assert_not_called()
+
+    def test_missing_worker_no_blind_recovery(self):
+        self.lock()
+        self.held()
+        self.assertEqual(self.s.write_status()["session_count"], 2)
+        for _ in range(3):
+            self.clock.advance(6)
+            self.s.tick()
+        self.held()
+        self.s.release(out=lambda *_: None)
+        self.assertTrue(self.paused)
+        self.assertIsNone(state.read_with_grant()[2])
+        self.clock.advance(4)
+        self.s.tick()
+        self.assertFalse(self.paused)
+        self.assertNotIn("session_hold", self.s.read_state())
+        self.assertTrue(state.read_with_grant()[2])
+
+    def test_wrong_ip_manual_release_requires_original_even_after_an_allowed_ip(self):
+        self.p.claude_ip = "192.0.2.31"
+        self.clock.advance(5)
+        self.assertTrue(self.s.fast_egress_due())
+        self.s.tick()
+        self.held()
+        self.assertTrue(self.s.read_guard()["manual_required"])
+        self.p.claude_ip = self.alt
+        with self.assertRaises(service.UserError):
+            self.s.release(out=lambda *_: None)
+        self.held()
+
+    def test_stall_and_clean_timeout_need_two_samples_final_and_new_grant(self):
+        self.clock.advance(31)
+        self.s.sessions.enforce()
+        self.assertTrue(self.paused)
+        self.p.claude_ip = None
+        self.p.empty_trace_timeout = True
+        self.s.tick()
+        self.held()
+        self.assertIsNotNone(self.s._timeout_recovery)
+        self.p.claude_ip = self.ip
+        self.p.empty_trace_timeout = False
+        self.clock.advance(6)
+        self.s.tick()
+        self.held()
+        self.clock.advance(6)
+        self.s.tick()
+        self.assertFalse(self.s.read_state()["claude_block"])
+        self.assertFalse(state.read_with_grant()[2])
+        self.assertTrue(self.paused)
+        self.clock.advance(3)
+        self.s.tick()
+        self.assertFalse(self.paused)
+        self.tree.resume.assert_called_once()
+
+    def test_old_lock_never_upgraded_to_auto_release(self):
+        self.s._killer = lambda: 0
+        self.lock()
+        self.s._killer = None
+        self.assertNotIn("session_hold", self.s.read_state())
+        for _ in range(3):
+            self.clock.advance(5)
+            self.s.tick()
+        self.assertTrue(self.s.read_guard()["lockdown"])
+        self.tree.resume.assert_not_called()
+
+    def test_expired_ambiguous_transfer_keeps_isolation(self):
+        self.clock.advance(31)
+        self.p.claude_ip = None
+        self.s.tick()
+        self.held()
+        self.assertIsNone(self.s._timeout_recovery)
+
+    def test_conflicting_tun_after_release_cannot_wake_process(self):
+        self.lock()
+        self.s.release(out=lambda *_: None)
+        self.p.claude_ip = self.alt
+        self.clock.advance(5)
+        self.s.tick()
+        self.held()
+
+    def test_external_resume_means_hard_isolation(self):
+        self.lock()
+        self.held()
+        self.tree.hold.side_effect = freeze.Error("resumed")
+        self.s.sessions.enforce()
+        self.tree.terminate.assert_called_once()
+        self.assertTrue(self.s.read_guard()["lockdown"])
+
+    def test_failed_freeze_enforces_existing_kill_policy(self):
+        self.tree.hold.side_effect = freeze.Error()
+        self.lock()
+        self.assertFalse(state.read_with_grant()[2])
+        self.assertTrue(self.s.read_guard()["lockdown"])
+        self.assertNotIn("session_hold", self.s.read_state())
+        self.assertTrue(self.s.engine.isolate_now.called)
+
+    def test_failed_flow_cut_does_not_claim_preservation(self):
+        with patch.object(self.s.sessions, "cut", return_value=False):
+            self.lock()
+        self.assertNotIn("session_hold", self.s.read_state())
+        self.tree.terminate.assert_called_once()
+        self.assertTrue(self.s.read_guard()["manual_required"])
+        self.assertIsNone(self.s._timeout_recovery)
+
+    def test_no_held_permission(self):
+        self.lock()
+        st, g = state.read()
+        with self.assertRaises(state.SnapshotError):
+            state.commit(st, g, flow_grant={"version": 1})
+
+    def test_only_negative_evidence_from_late_workers(self):
+        t = quick.Transfer()
+        t.start(1)
+        t.start(2)
+        t.finish(1, quick.Sample(timed_out=True), True)
+        self.assertFalse(t.timeouts_only())
+        t.finish(2, quick.Sample(ip=self.ip), False)
+        self.assertFalse(t.timeouts_only())
+        t.finish(2, quick.Sample(timed_out=True), False)
+        self.assertTrue(t.timeouts_only())
+        self.assertFalse(t.consistent(self.ip))

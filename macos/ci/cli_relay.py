@@ -15,6 +15,140 @@ from netguard import launcher, paths, tunnel
 from netguard.launch_gate import Gate, Refused
 
 
+def verify_hold(case, home, client, server):
+    """Exercise the same sandbox and real loopback relay across a synthetic offline hold."""
+    from fakes import make_service
+    from netguard import config, state, util
+
+    case.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
+    case.assertNotEqual(os.geteuid(), 0)
+    refused = home / "refused"
+    program = r"""
+import os, socket, sys, time
+from pathlib import Path
+port = int(os.environ["HTTP_PROXY"].rsplit(":", 1)[1])
+def dial():
+    s = socket.create_connection(("127.0.0.1", port), timeout=4)
+    try:
+        s.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
+        response = b""
+        while not response.endswith(b"\r\n\r\n"):
+            b = s.recv(512)
+            if not b:
+                break
+            response += b
+        if response.startswith(b"HTTP/1.1 200"):
+            return s
+    except (ConnectionResetError, BrokenPipeError):
+        pass
+    s.close()
+    return None
+
+def send_pid(s):
+    s.sendall(str(os.getpid()).encode() + b"\n")
+    assert s.recv(1) == b"1"
+
+with dial() as active:
+    send_pid(active)
+    active.sendall(b"2")
+    try:
+        assert not active.recv(1)
+    except ConnectionResetError:
+        pass
+for _ in range(3):
+    assert dial() is None
+Path(sys.argv[1]).touch()
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    time.sleep(.2)
+    fresh = dial()
+    if fresh is not None:
+        with fresh:
+            send_pid(fresh)
+        sys.exit(0)
+sys.exit(1)
+"""
+    with socket.socket() as proxy:
+        proxy.bind((tunnel.LOCAL, 0))
+        proxy.listen(8)
+        proxy.settimeout(10)
+        service, _, probes, clock, *_ = make_service(case, require_claudeguard=False, exit_check="claude",
+                                                    claude_cleanup="desktop")
+        probes.cores[0].update(pid=os.getpid(), start=(int(clock()) - 60, 123))
+        probes.boot = int(clock()) - 300
+        probes.flclash_ports = lambda *_: [proxy.getsockname()[1]]
+        config.save(service.cfg)
+        service.enable(out=lambda *_: None)
+        service.tick()
+        initial_status = service.write_status()
+        initial = util.read_json(paths.STATE)
+        gate = Gate(True, root=Path(paths.STATE).parent, owner=os.getuid(), clock=clock, factory=lambda _: probes)
+        # Obtain a genuine second grant from the fixture daemon for later publication.
+        clock.advance(7)
+        service.tick()
+        fresh_status = service.write_status()
+        fresh = util.read_json(paths.STATE)
+        case.assertGreater(fresh["flow_grant"]["verified"], initial["flow_grant"]["verified"])
+        util.write_json(paths.STATE, initial)
+        util.write_json(paths.STATUS, initial_status)
+        seen, errors = [], []
+
+        def accept(name):
+            conn, _ = proxy.accept()
+            conn.settimeout(6)
+            case.assertEqual(tunnel.target(tunnel.header(conn)), name)
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            return conn
+
+        def pid(conn):
+            buf = b""
+            while len(buf) < 16 and not buf.endswith(b"\n"):
+                data = conn.recv(16)
+                case.assertTrue(data)
+                buf += data
+            seen.append(int(buf))
+            conn.sendall(b"1")
+
+        def endpoint():
+            try:
+                with accept("api.anthropic.com") as conn:
+                    pid(conn)
+                    case.assertEqual(conn.recv(1), b"2")
+                    current, guard = state.read()
+                    state.commit(dict(current, session_hold=True, claude_block=True), dict(guard, lockdown=True))
+                    try:
+                        case.assertFalse(conn.recv(1))
+                    except ConnectionResetError:
+                        pass
+                deadline = time.monotonic() + 6
+                while not refused.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                case.assertTrue(refused.exists())
+                # Any queued client request would fail the next CONNECT target check.
+                util.write_json(paths.STATE, fresh)
+                util.write_json(paths.STATUS, fresh_status)
+                with accept("claude.ai") as raw, server.wrap_socket(raw, server_side=True) as tls:
+                    case.assertTrue(tunnel.header(tls).startswith(b"GET /cdn-cgi/trace "))
+                    body = b"ip=203.0.113.10\n"
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                with accept("api.anthropic.com") as conn:
+                    pid(conn)
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+
+        worker = threading.Thread(target=endpoint, daemon=True)
+        worker.start()
+        with mock.patch.object(ssl, "create_default_context", return_value=client):
+            result = launcher.supervise(gate, sys.executable, ["-IB", "-c", program, str(refused)])
+        worker.join(timeout=5)
+        case.assertFalse(worker.is_alive())
+        case.assertEqual(errors, [])
+        case.assertEqual(result, 0)
+        case.assertEqual(len(seen), 2)
+        case.assertEqual(seen[0], seen[1])
+        print("PASS sandbox hold: stream closed, three new connections denied, fresh CONNECT trace, same child PID")
+
+
 def verify_relay(case, tmp, client_env, arguments):
     case.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
     case.assertNotEqual(os.geteuid(), 0)
@@ -33,6 +167,7 @@ def verify_relay(case, tmp, client_env, arguments):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(pem, key)
     client = ssl.create_default_context(cafile=pem)
+    verify_hold(case, home, client, server)
     binary = tmp / "claude"
     launcher.verify_signature(binary, True)
     with socket.socket() as proxy:

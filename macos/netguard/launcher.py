@@ -58,6 +58,28 @@ def environment(port, source):
     return env
 
 
+def reauthorize(gate, relay, worker, child, previous):
+    """An offline child keeps its sandbox and port. No old connection may be reused."""
+    relay.revoke()
+    worker.join(timeout=1)
+    check(not worker.is_alive(), "原转发服务未能停止。")
+    while True:
+        pending = gate.hold_pending(previous)
+        if child.poll() is not None:
+            return None
+        if pending:
+            relay.discard(.2)
+            continue
+        gate.refresh()
+        check(gate.last_verified > previous, "没有新的完整核验。")
+        tunnel.check_exit(gate)
+        replacement = tunnel.Relay(gate, listener=relay.listener)
+        replacement.renew()
+        relay.discard(0)
+        gate.verify()
+        return replacement
+
+
 def supervise(gate, path, args):
     relay = tunnel.Relay(gate)
     child = None
@@ -68,27 +90,39 @@ def supervise(gate, path, args):
         # Only the foreground CLI handles terminal interrupts. exec resets the caught handler.
         signal.signal(signal.SIGINT, lambda *_: None)
         child = subprocess.Popen(command, env=environment(relay.port, os.environ), close_fds=True)
-        worker = threading.Thread(target=relay.run, args=(child.pid,), daemon=True)
-        worker.start()
         while child.poll() is None:
-            check(worker.is_alive() and relay.live(), "本次受限连接已关闭。代理或路由核验未通过。")
-            gate.verify()
-            try:
-                child.wait(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                pass
+            worker = threading.Thread(target=relay.run, args=(child.pid,), daemon=True)
+            worker.start()
+            while child.poll() is None:
+                verified = gate.last_verified
+                try:
+                    check(worker.is_alive() and relay.live(), "本次受限连接已关闭。代理或路由核验未通过。")
+                    gate.verify()
+                except Refused:
+                    replacement = reauthorize(gate, relay, worker, child, verified)
+                    if replacement is not None:
+                        relay = replacement
+                    break
+                try:
+                    child.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:
-        relay.close()
+        relay.revoke()
         signal.signal(signal.SIGINT, previous)
-        if child is not None and child.poll() is None:
-            print("NetGuard 已撤销转发并停止本次启动的 Claude Code。", file=sys.stderr)
-            child.terminate()
-            try:
-                child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+        # Never surrender the sandbox's sole permitted port while the child is alive.
+        try:
+            if child is not None and child.poll() is None:
+                print("NetGuard 已撤销转发并停止本次启动的 Claude Code。", file=sys.stderr)
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        finally:
+            relay.close()
 
 
 def launch(target, args):

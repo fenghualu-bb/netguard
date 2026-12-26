@@ -100,6 +100,8 @@ jobs:
           set -euo pipefail
           online() { /usr/bin/curl -q -fsS --retry 1 -m 15 https://www.apple.com/library/test/success.html | grep -q Success; }
           online
+          sudo -E /usr/bin/python3 -IB macos/ci/test-flow-cut.py
+          online
           sudo -E /usr/bin/python3 -IB macos/ci/session_continuity.py
           online
           echo 'PASS ordinary HTTPS before and after session tests'
@@ -124,6 +126,7 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
+       github.ref == 'refs/heads/codex/single-egress-hold-20261226' ||
        github.ref == 'refs/heads/codex/single-egress-session-20261226' ||
        github.ref == 'refs/heads/codex/single-egress-compatible-20261223')
     runs-on: macos-15-intel
@@ -142,6 +145,7 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
+       github.ref == 'refs/heads/codex/single-egress-hold-20261226' ||
        github.ref == 'refs/heads/codex/single-egress-session-20261226' ||
        github.ref == 'refs/heads/codex/single-egress-compatible-20261223')
     runs-on: macos-15-intel
@@ -174,7 +178,7 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: sudo -E bash macos/ci/integration.sh
       - name: NetGuard logs on failure
-        if: failure() && github.ref != 'refs/heads/codex/single-egress-compatible-20261223' && github.ref != 'refs/heads/codex/single-egress-session-20261226'
+        if: failure() && github.ref != 'refs/heads/codex/single-egress-compatible-20261223' && github.ref != 'refs/heads/codex/single-egress-session-20261226' && github.ref != 'refs/heads/codex/single-egress-hold-20261226'
         run: |
           sudo cat /Library/NetGuard/netguard.log /Library/NetGuard/daemon.err.log 2>/dev/null | tail -n 200 || true
           sudo /sbin/pfctl -a 'com.apple/zz.NetGuard' -sr 2>/dev/null || true

@@ -107,6 +107,9 @@ def decode(data):
             or not all(isinstance(s, str) for s in state.get("iso_addresses", []))
             or (state["core_gid"] is not None and (type(state["core_gid"]) is not int or state["core_gid"] <= 0))):
         raise SnapshotError("防火墙状态无效")
+    if "session_hold" in state and (state["session_hold"] is not True
+                                    or not state["killswitch"] or state["direct"] or "strict" in state):
+        raise SnapshotError("暂停会话状态无效，保留隔离")
     if "timeout_review_until" in state:
         deadline = state["timeout_review_until"]
         if type(deadline) not in (int, float) or not 0 < deadline <= 2**53:
@@ -133,6 +136,8 @@ def decode(data):
 def _publish(state, guard, flow_grant, resampling):
     if flow_grant is not None and (guard.get("observations") or {}).get("continuity_pending"):
         raise SnapshotError("出口未确认期间不能授权新连接")
+    if "session_hold" in state and flow_grant is not None:
+        raise SnapshotError("暂停会话时不能发放授权")
     if "timeout_review_until" in state and flow_grant is not None:
         raise SnapshotError("复核期间不能授权新连接")
     if guard["lockdown"] and not state["claude_block"]:

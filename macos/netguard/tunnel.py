@@ -65,13 +65,15 @@ def target(line):
     return name
 
 
-def connect(gate, name):
+def connect(gate, name, *, register=None):
     """Only dial a numeric loopback address. Forward no caller-controlled headers or credentials."""
     check(name in DOMAINS, "未授权的代理目标。")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.settimeout(5)
         sock.connect((LOCAL, gate.port))
+        if register is not None:
+            register(sock)
         confirm_peer(sock, gate.pid)
         gate.verify()
         request = "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\n\r\n".format(name)
@@ -98,13 +100,20 @@ def check_exit(gate):
 
 
 class Relay:
-    """Stop forwarding on revocation, including existing tunnels. Never resume a revoked session."""
-    def __init__(self, gate):
+    """A single grant generation. A revoked generation can never resume."""
+    def __init__(self, gate, *, listener=None):
         self.gate = gate
         self.stop = threading.Event()
         self.slots = threading.BoundedSemaphore(16)
         self.client = None
         self.live_until = 0
+        self.lock = threading.Lock()
+        self.streams = {}
+        if listener is not None:
+            # The sandbox permits exactly one port. Keep ownership even when offline.
+            self.listener = listener
+            self.port = listener.getsockname()[1]
+            return
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self.listener.bind((LOCAL, 0))
@@ -144,20 +153,26 @@ class Relay:
             except OSError:
                 self.stop.set()
                 return
-            if not self.slots.acquire(False):
+            if not self.live() or not self.slots.acquire(False):
                 conn.close()
                 continue
             threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
 
     def serve(self, conn):
+        def register(upstream):
+            with self.lock:
+                check(self.live(), "转发授权已撤销。")
+                self.streams[conn] = upstream
+
         try:
             with conn:
+                register(None)
                 conn.settimeout(5)
                 confirm_peer(conn, self.client)
                 name = target(header(conn))
                 if not self.live():
                     return
-                with connect(self.gate, name) as upstream:
+                with connect(self.gate, name, register=register) as upstream:
                     self.gate.verify()
                     if not self.live():
                         return
@@ -175,8 +190,33 @@ class Relay:
             # A corrupt state or an unexpected lookup failure cannot authorize a retry.
             self.stop.set()
         finally:
+            with self.lock:
+                self.streams.pop(conn, None)
             self.slots.release()
 
-    def close(self):
+    def revoke(self):
+        """Interrupt pending requests and both sides of existing tunnels, even during sendall."""
         self.stop.set()
+        with self.lock:
+            streams = list(self.streams.items())
+        for pair in streams:
+            for sock in pair:
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass  # Closed concurrently by its worker.
+
+    def discard(self, timeout):
+        """Refuse queued clients while offline. The accept loop must already have exited."""
+        for _ in range(64):
+            if not select.select([self.listener], [], [], timeout)[0]:
+                return
+            conn, _ = self.listener.accept()
+            conn.close()
+            timeout = 0
+        raise Refused("等待核验期间本地连接过多，拒绝继续转发。")
+
+    def close(self):
+        self.revoke()
         self.listener.close()

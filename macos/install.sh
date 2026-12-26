@@ -44,6 +44,9 @@ die() { printf '\033[31m失败：%s\033[0m\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "请用 sudo 运行：sudo bash macos/install.sh"
 # A timed pause still requires the watchdog. Refuse before building or touching the installation.
 refuse_strict() {
+    if [ -e "$ROOT/claude-held.json" ] || [ -L "$ROOT/claude-held.json" ]; then
+        die "存在暂停的 Claude 会话。请先完成核验与恢复，再更新程序。"
+    fi
     if [ -e "$ROOT/strict.required" ] || [ -L "$ROOT/strict.required" ] ||
             /usr/bin/grep -Eq '"strict"[[:space:]]*:' "$ROOT/state.json" 2>/dev/null; then
         die "高级防护仍处于开启、阻断或暂停状态，不能替换后台。需先手动关闭高级防护。"
@@ -129,6 +132,13 @@ exec 9>>"$ROOT/state.lock"
 /usr/bin/lockf -s -t 30 9 || die "等待当前防护操作结束超时，保留当前安装"
 refuse_strict
 (umask 077; : > "$ROOT/strict.maintenance")
+# Drain a watchdog stop already in flight. The sentinel prevents new holds.
+if [ -f "$ROOT/claude-held.json.lock" ]; then
+    exec 6>>"$ROOT/claude-held.json.lock"
+    /usr/bin/lockf -s -t 5 6 || die "进程保护尚未完成，保留当前安装"
+    refuse_strict
+    exec 6>&-
+fi
 exec 9>&-
 
 STAMP="$(date +%Y%m%d-%H%M%S)"

@@ -487,6 +487,15 @@ struct StatusTests {
         try expect(.ok, mode)
         precondition(!model.checkingContinuity && model.canLaunchClaude && model.exitVerdict.tone == .ok)
 
+        var held = isolated
+        held["session_hold"] = true
+        held["session_count"] = 3
+        held["flow_authorized"] = false
+        try expect(.bad, held, guardChanges: timeout)
+        precondition(model.badge == "会话已暂停" && model.resolution.contains("3 个") && !model.canLaunchClaude)
+        try expect(.bad, held.merging(["session_count": 0]) { _, v in v }, guardChanges: timeout)
+        precondition(model.heldCount == nil)
+
         var automatic = isolated
         automatic["flow_authorized"] = false
         automatic["quick_checks"] = [third]

@@ -92,6 +92,8 @@ class Gate:
         check(status and status.get("status_version") == 2 and status.get("phase") == "protected"
               and status.get("pending") is None and status.get("claude_block") is False,
               "保护未就绪或检查已过期。请查看 NetGuard 概览，等待核验通过。")
+        check("session_hold" not in snapshot and "timeout_review_until" not in snapshot,
+              "后台正在隔离或复核，禁止转发。")
         grant = snapshot.get("flow_grant")
         if (not self.code and snapshot.get("resampling") is True and "flow_grant" in snapshot
                 and grant is None and "guard" in snapshot and "pending" in snapshot):
@@ -133,6 +135,48 @@ class Gate:
         self.binding = binding
         self.last_verified = verified
         return obs
+
+    def hold_pending(self, previous):
+        """May an existing, disconnected sandbox wait? Never authorizes a connection."""
+        check(self.code and self.binding and previous > self.boot
+              and self.cfg["proxy_down"] == "block" and self.cfg["exit_check"] == "claude"
+              and self.cfg["require_global_mode"] and not self.cfg["require_claudeguard"],
+              "当前策略不允许保留离线会话。")
+        snapshot, _ = read(self.root, "state.json", self.owner)
+        check({"guard", "pending", "flow_grant"} <= snapshot.keys(),
+              "缺少后台授权记录。")
+        resampling = snapshot.get("resampling") is True
+        grant = snapshot["flow_grant"]
+        current, guard = state.decode(snapshot)
+        check(current["killswitch"] and not current["direct"] and "strict" not in current
+              and current["pending"] is None and guard["enabled"], "保护策略已变化。")
+        if current.get("session_hold") is True:
+            check(grant is None, "隔离与授权状态冲突。")
+            return True
+        check("session_hold" not in current and not current["claude_block"] and not guard["lockdown"]
+              and not guard["manual_required"] and not guard["check_error"], "隔离需要重新启动。")
+        if grant is not None and guard["last_verified"] > previous:
+            # State is published first. Do not race the later status update or authorize
+            # using a green display from before revocation.
+            status, _ = read(self.root, "status.json", self.owner)
+            visible = status.get("guard") or {}
+            if ((policy.status_view(status, self.clock()) or {}).get("phase") != "protected"
+                    or visible.get("last_verified") != guard["last_verified"]
+                    or visible.get("triggers") != guard["triggers"]):
+                check(policy.fresh(guard["last_verified"], self.clock()), "复核结果过期。")
+                return True
+            return False  # Caller must check the grant, path and actual CONNECT exit anew.
+        # The independent process watchdog can precede publication of a new lock.
+        # Wait *offline* for the next decision. Never renew the old 30-second proof.
+        now = self.clock()
+        obs = guard["observations"]
+        incomplete = (obs.get("proxy_up") is True and not obs.get("claude_egress")
+                      and obs.get("egress_checked") is False and not guard["last_findings"])
+        expired = now - previous >= policy.EXIT_TTL
+        check(0 <= now - previous < 2 * policy.EXIT_TTL and
+              (expired or (grant is None and (resampling or "timeout_review_until" in current or incomplete))),
+              "未确认会话复核状态。")
+        return True
 
     def refresh(self):
         obs = self.verify()

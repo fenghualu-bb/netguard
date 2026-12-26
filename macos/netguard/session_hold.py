@@ -1,0 +1,172 @@
+"""Preserve a stopped process tree. This module can never authorize traffic.
+
+The state lock owns transitions, not the independent process watchdog. The
+watchdog may stop a stale client while a full inspection is blocked in I/O.
+Only the sampler can continue it, after a NEW committed, exact-exit TUN grant.
+"""
+import threading
+import time
+
+from . import direct, events, flow_cut, freeze, policy, state as snapshots, strict, util
+
+
+def supported(svc, state):
+    cfg = svc.cfg
+    return (svc._killer is None and state["killswitch"] and not state.get("direct")
+            and not state.get("pending") and "strict" not in state and not strict.required()
+            and not policy.check_ordinary(cfg) and cfg["proxy_down"] == "block"
+            and cfg["require_global_mode"] and not cfg["require_claudeguard"]
+            and not svc._config_error and bool(strict.target(cfg)))
+
+
+def expired_candidate(svc, state, guard, obs, findings):
+    """A prior grant identifies a path, never a lease. Only an empty,
+    observed curl timeout since that grant qualifies for post-lock checks.
+    No candidate crosses a daemon restart, a route event or an admin edit.
+    """
+    from . import recheck
+    origin = svc._last_origin
+    now = svc.clock()
+    if (not origin or not supported(svc, state) or not guard["enabled"] or state["claude_block"]
+            or guard["lockdown"] or guard["check_error"] or guard["manual_required"]
+            or obs.get("claude_egress") or not obs.get("proxy_up") or obs.get("mode_unknown")
+            or obs.get("path_changed") or obs.get("foreign_permits") or svc._path_changed
+            or not getattr(svc.probes, "empty_trace_timeout", False)
+            or not policy.EXIT_TTL <= now - guard["last_verified"] < 2 * policy.EXIT_TTL
+            or [f["key"] for f in findings] != ["unverified"]
+            or origin != (direct.path_key(obs), guard["last_verified"], svc._cfg_stamp, guard["triggers"])
+            or not origin[0] or svc._config_stamp() != svc._cfg_stamp):
+        return None
+    return recheck.TimeoutRecovery(origin[0], strict.target(svc.cfg), svc._cfg_stamp, recheck.revision(),
+                                   guard["triggers"] + 1, now, time.monotonic(),
+                                   svc._isolation_failures, held=True)
+
+
+class Sessions:
+    def __init__(self, svc):
+        self.svc = svc
+        self.lock = threading.RLock()
+        self._manager = None
+        self.broken = False
+        self.count = 0
+
+    def manager(self):
+        if self._manager is None:
+            self._manager = freeze.Hold(self.svc.engine)
+        return self._manager
+
+    def pending(self):
+        try:
+            return self.svc._killer is None and self.manager().pending()
+        except freeze.Error:
+            self.fail("暂停记录不可读")
+            return True
+
+    def stop(self):
+        with self.lock:
+            if not self.broken:
+                try:
+                    self.count = self.manager().hold()
+                    return True
+                except Exception as exc:
+                    self.fail(type(exc).__name__)
+            return False
+
+    def fail(self, reason):
+        if not self.broken:
+            self.broken = True
+            self.svc._isolation_failures += 1
+            self.svc._timeout_recovery = None
+            events.add("hold_failed", "未能持续确认会话隔离，改用强制终止（%s）" % reason)
+
+    def terminate(self):
+        with self.lock:
+            self.count = 0
+            try:
+                return self.manager().terminate()
+            except Exception as exc:
+                util.log("暂停记录清理失败（%s）" % type(exc).__name__, "watch")
+                return self.svc.engine.isolate_now()
+
+    def enforce(self):
+        """Re-read after taking the mutex. Never act on a pre-resume snapshot."""
+        with self.lock:
+            try:
+                state, guard = snapshots.read()
+                stale = policy.stalled(state, guard, self.svc.clock())
+            except snapshots.SnapshotError:
+                return self.svc._enforce_block()
+            if not (state["claude_block"] or stale or state.get("session_hold")):
+                if not self.pending():
+                    return 0
+                # The watchdog got here before the sampler. Only a fresh
+                # grant from the latter can wake the processes it stopped.
+                if not guard["enabled"] or not supported(self.svc, state):
+                    return self.svc._enforce_block()
+            if ((state.get("session_hold") or stale or not state["claude_block"])
+                    and guard["enabled"] and supported(self.svc, state) and self.stop()):
+                return 0
+            return self.svc._enforce_block()
+
+    def cut(self, state):
+        """Caller has loaded and read back the restrictive anchor and token."""
+        s = self.svc
+        try:
+            if (not supported(s, state) or not state.get("iso_tun")
+                    or state["iso_tun"] != s.probes.tun_interface()
+                    or state["iso_tun"] != s.probes.route_interface()
+                    or state.get("iso_binding") != s.probes.tun_binding(state["iso_tun"])
+                    or state.get("iso_identity") != s.inspector().identity()
+                    or s.foreign_permits(tunnel=state["iso_tun"])):
+                return False
+            flow_cut.revoke(s.pf, s.cfg, state)
+            return (s.token_live() and s.probes.tun_interface() == state["iso_tun"]
+                    and s.probes.route_interface() == state["iso_tun"]
+                    and s.probes.tun_binding(state["iso_tun"]) == state["iso_binding"])
+        except Exception as exc:
+            util.log("旧连接隔离检查未通过（%s）" % type(exc).__name__, "watch")
+            return False
+
+    def publish(self, state, guard, grant):
+        """Called under StateLock only after the regular final path check."""
+        s = self.svc
+        with self.lock:
+            if not state.get("session_hold") and not self.pending():
+                snapshots.commit(state, guard, flow_grant=grant)
+                self.broken = False
+                return bool(grant)
+            if not grant:
+                snapshots.commit(state, guard)
+                return False
+
+            obs = guard["observations"]
+            address = obs.get("claude_egress")
+            if (not supported(s, state) or not address or address != strict.target(s.cfg)
+                    or not s.integrity(state)["complete"] or not s.token_live()
+                    or s.foreign_permits(tunnel=obs["tun"]) or s.inspector().confirm_path(obs)
+                    or s._cfg_stamp != s._config_stamp()
+                    or policy.flow_grant(state, guard, s.cfg, s._cfg_stamp, s.clock()) != grant):
+                s._lock(state, guard, [events.finding("exit_changed", "恢复会话前未确认原登记出口和保护路径")])
+                return False
+            state.pop("session_hold", None)
+            snapshots.commit(state, guard, flow_grant=grant)
+
+            def authorized():
+                current, saved, issued = snapshots.read_with_grant()
+                return (issued == grant and s._config_stamp() == s._cfg_stamp
+                        and not current.get("session_hold") and strict.target(s.cfg) == address
+                        and policy.flow_grant(current, saved, s.cfg, s._cfg_stamp, s.clock()) == grant)
+
+            try:
+                n = self.manager().resume(authorized)
+                if not authorized():
+                    raise freeze.Error("authorization no longer current")
+            except Exception:
+                self.fail("恢复时身份或授权变化")
+                s._lock(state, guard, [events.finding("unverified", "恢复会话时身份或授权变化，保持隔离")])
+                return False
+            self.broken = False
+            self.count = 0
+            if n:
+                events.add("session_resumed", "登记出口与新隧道授权已核验，已恢复 %d 个原进程" % n)
+            return True

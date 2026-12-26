@@ -1,5 +1,6 @@
 #!/bin/sh
-# NetGuard emergency recovery. Needs no network and no Python: only pfctl/launchctl.
+# NetGuard offline emergency recovery. Python is needed only to identify
+# live suspended processes. A new boot has no surviving process identities.
 #   sudo /Library/NetGuard/bin/netguard-recover          remove rules, turn the kill switch off
 #   sudo /Library/NetGuard/bin/netguard-recover --stop   ...and keep the NetGuard daemon stopped
 # It touches only NetGuard's own anchor and pf reference. It never runs `pfctl -d`,
@@ -57,6 +58,31 @@ if [ -d "$ROOT" ]; then
     trap '/bin/rm -f "$ROOT/strict.maintenance"' EXIT
     trap 'exit 1' HUP INT TERM
     (umask 077; : > "$ROOT/strict.maintenance") || exit 1
+    # Drain a concurrent watchdog STOP before examining the journal. Do not
+    # authorize a SIGCONT when removing protection or uninstalling NetGuard.
+    if [ -f "$ROOT/claude-held.json.lock" ]; then
+        exec 6>>"$ROOT/claude-held.json.lock"
+        /usr/bin/lockf -s -t 5 6 || { echo "进程保护尚未完成，保留当前规则。"; exit 1; }
+        exec 6>&-
+    fi
+    held="$ROOT/claude-held.json"
+    if [ -L "$held" ]; then echo "暂停记录是符号链接，保留规则。"; exit 1; fi
+    if [ -e "$held" ]; then
+        echo "紧急恢复将结束仍由 NetGuard 暂停的 Claude 进程。"
+        [ -f "$held" ] && [ "$(/usr/bin/stat -f '%u:%Lp:%l' "$held")" = "0:600:1" ] ||
+            { echo "无法信任暂停记录，保留规则。"; exit 1; }
+        boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid | /usr/bin/tr A-F a-f)
+        old=$(/usr/bin/plutil -extract boot raw -expect string -o - "$held" 2>/dev/null)
+        uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        if [ "$boot" != "$old" ] && printf '%s\n' "$boot" | /usr/bin/grep -Eq "$uuid" &&
+                printf '%s\n' "$old" | /usr/bin/grep -Eq "$uuid"; then
+            /bin/rm -f "$held" || exit 1
+        elif ! /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from netguard import freeze; freeze.discard()' "$ROOT/lib"; then
+            echo "无法核实暂停进程，保护仍在。请重启 Mac 后再试紧急恢复。"
+            exit 1
+        fi
+        if [ -e "$held" ] || [ -L "$held" ]; then echo "未能清理暂停记录，保留规则。"; exit 1; fi
+    fi
 fi
 
 stop_job() {

@@ -348,6 +348,10 @@ class Probes:
         # more so a single hiccup is not reported as "exit not obtained" (and does not refuse
         # enable or release). Not for timeouts (bounded check time), quick re-reads between full
         # checks, or interface-pinned bypass tests.
+        if resolve and url == self.cfg["claude_check_url"]:
+            # Negative evidence only. A TLS retry, partial response, failed
+            # DNS or unknown command error cannot turn into a clean timeout.
+            self.empty_trace_timeout = (result.returncode == 28 and result.stdout == "\n000")
         if result.returncode in QUICK_TRANSIENT and not interface and max_time >= 5:
             result = trace_request(self.runner, args, url, max_time + 4)
         self._note("claude" if "claude" in url else "egress", curl_reason(result))
@@ -619,6 +623,7 @@ class Probes:
         verified SOCKS listener for this control-plane check only. Ordinary
         egress and all TUN/whitelist/guard checks remain independent requirements.
         """
+        self.empty_trace_timeout = False
         if not isolated:
             target = self.claude_target(url)
             if target is None:

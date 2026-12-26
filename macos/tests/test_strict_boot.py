@@ -79,10 +79,18 @@ class ShellFixture(unittest.TestCase):
         script = script.replace("/Library/LaunchDaemons/", "$FIXTURE/")
         script = script.replace("/sbin/pfctl", "fake_pf").replace("/bin/launchctl", "fake_jobs")
         script = script.replace("/usr/bin/id -u", "echo 0")
+        script = script.replace("/usr/sbin/sysctl", "fake_boot").replace("/usr/bin/stat", "fake_stat")
+        script = script.replace("/usr/bin/python3", "fake_discard")
         script = script.replace('exec "$ROOT/bin/netguard" watch', 'echo watch >> "$TRACE"')
         for forbidden in ("/Library/", "/sbin/", "/bin/launchctl", 'exec "$ROOT/', "sudo /"):
             self.assertNotIn(forbidden, script)
         shims = r"""
+fake_boot() { echo '00000000-1111-2222-3333-444444444444'; }
+fake_stat() { echo '0:600:1'; }
+fake_discard() {
+    echo discard >> "$TRACE"
+    [ "$FAILURE" != journal ] && /bin/rm -f "$FIXTURE/claude-held.json"
+}
 fake_pf() {
     echo "pf $*" >> "$TRACE"
     case "$*" in
@@ -167,3 +175,37 @@ fake_jobs() {
         self.assertTrue(self.marker.exists())
         self.assertFalse((self.root / "strict.maintenance").exists())
         self.assertNotIn("bootstrap", self.trace.read_text())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS BSD locks")
+    def test_recovery_drains_pending_processes_before_bootout(self):
+        journal = self.root / "claude-held.json"
+        journal.write_text('{"boot":"00000000-1111-2222-3333-444444444444"}')
+        (self.root / "claude-held.json.lock").touch()
+        p = self.shell("netguard-recover", answer="RECOVER\n", failure="journal")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.trace.read_text().strip(), "discard")
+        self.assertTrue(journal.exists())
+        self.assertFalse((self.root / "strict.maintenance").exists())
+        self.trace.write_text("")
+        p = self.shell("netguard-recover", answer="RECOVER\n")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(journal.exists())
+        calls = self.trace.read_text()
+        self.assertLess(calls.index("discard"), calls.index("job bootout"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS BSD locks")
+    def test_emergency_after_reboot_needs_no_python(self):
+        journal = self.root / "claude-held.json"
+        journal.write_text('{"boot":"11111111-1111-2222-3333-444444444444"}')
+        p = self.shell("netguard-recover", answer="RECOVER\n", failure="journal")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(journal.exists())
+        self.assertNotIn("discard", self.trace.read_text())
+
+    def test_installer_refuses_to_replace_program_with_pending_journal(self):
+        check = INSTALL[INSTALL.index("refuse_strict() {"):INSTALL.index("plutil -lint")]
+        self.marker.unlink()
+        source = 'ROOT="$1"; die() { exit 1; }\n' + check + '\nexit 0'
+        (self.root / "claude-held.json").touch()
+        p = subprocess.run(["/bin/bash", "-c", source, "fixture", str(self.root)], capture_output=True)
+        self.assertEqual(p.returncode, 1)

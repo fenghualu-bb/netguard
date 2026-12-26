@@ -11,6 +11,9 @@ echo "请输入本机登录密码后回车（输入时屏幕不显示，这是�
 if [ -x /Library/NetGuard/bin/netguard-recover ]; then
     /usr/bin/sudo /Library/NetGuard/bin/netguard-recover
     result=$?
+elif [ -e /Library/NetGuard/claude-held.json ] || [ -L /Library/NetGuard/claude-held.json ]; then
+    echo "发现暂停的 Claude 会话且恢复脚本缺失，未移除任何规则。"
+    result=1
 elif [ -e /Library/NetGuard/strict.required ] || [ -L /Library/NetGuard/strict.required ]; then
     echo "高级防护仍在运行且恢复脚本缺失，未移除任何规则。"
     result=1

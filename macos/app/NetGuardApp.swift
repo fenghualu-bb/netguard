@@ -777,6 +777,8 @@ struct NGStatus: Decodable {
     var directCheck: NGDirectCheck?
     var update: NGUpdate?
     var quick_checks: [NGQuick]?
+    var sessionHold: Bool?
+    var sessionCount: Int?
     var timeoutRecovery: Int?
     var timeoutReviewUntil: Double?
     var desktopContinuity: Bool?
@@ -788,6 +790,8 @@ struct NGStatus: Decodable {
         case egressReview = "egress_review"
         case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
+        case sessionHold = "session_hold"
+        case sessionCount = "session_count"
         case timeoutRecovery = "timeout_recovery"
         case timeoutReviewUntil = "timeout_review_until"
         case desktopContinuity = "desktop_continuity"
@@ -852,6 +856,7 @@ let eventNames: [String: String] = [
     "trigger": "触发保护", "suspect": "发现异常", "recovered": "已恢复", "release": "解除锁定",
     "release_refused": "解除被拒", "grace": "宽限暂缓", "config": "设置", "isolate": "隔离 Claude",
     "unisolate": "解除隔离", "rules_restored": "规则恢复", "rollback": "自动回滚", "recover": "紧急恢复",
+    "session_resumed": "会话已恢复", "hold_failed": "暂停未确认",
     "kill": "结束 Claude", "guard_error": "检查出错", "info": "信息", "dns_relaxed": "放行局域网 DNS",
     "exempt": "放行身份被占用", "cleanup": "清理 Claude 残留", "anthropic_moved": "主站地址变化",
 ]
@@ -1015,6 +1020,14 @@ final class Model: ObservableObject {
 
     // Only the live daemon can signal a pending recheck. Old timeout records
     // and historical probe counts are never instructions to wait for release.
+    var heldCount: Int? {
+        guard let s = status, s.sessionHold == true, s.flow_authorized == false,
+              s.rulesVerified, s.guardInfo?.check_error == nil, overall != .stale,
+              s.phase == "isolated" || s.phase == "unverified",
+              let count = s.sessionCount, count > 0 else { return nil }
+        return count
+    }
+
     var timeoutProgress: Int? {
         guard let s = status, s.phase == "isolated", lockCause == .timeout || lockCause == .missing,
               s.claudeBlock == true, s.flow_authorized == false, s.rulesVerified,
@@ -1068,6 +1081,7 @@ final class Model: ObservableObject {
         guard overall != .stale else { return overall.word }
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
         if strictState == .blocked { return "已请求阻断" }
+        if heldCount != nil { return "会话已暂停" }
         if timeoutProgress != nil { return "隔离复核中" }
         if reviewingDNS { return "主站解析待复核" }
         if checkingContinuity { return "出口未确认" }
@@ -1125,6 +1139,12 @@ final class Model: ObservableObject {
         if !s.rulesVerified || g.check_error != nil || s.phase == "degraded" {
             return "保持隔离，先完成自检并确认保护规则完整。"
         }
+        if let n = heldCount {
+            let text = "已暂停 \(n) 个 Claude 相关进程。"
+            if let step = timeoutProgress { return text + "仍在隔离，原出口复核 \(step)/2。核验通过并取得新授权后恢复。" }
+            if s.claudeBlock == true { return text + "确认登记 IP 和代理恢复后，点击“核验并解锁”。" }
+            return text + "等待隧道核验通过后恢复。"
+        }
         if proxyOffIsolation { return "其他程序可能直连。代理恢复后会重新核验，全部检查通过才会解除隔离。" }
         if let step = timeoutProgress {
             return "仍在隔离，原出口复核 \(step)/2。连续两轮匹配并通过最终检查后自动解锁，无需手动操作。"
@@ -1176,7 +1196,7 @@ final class Model: ObservableObject {
         if s.wantedKillswitch == true && !s.rulesVerified { return "断网保护未完整核验" }
         if s.phase == "initializing" { return "等待首次完整核验" }
         if proxyOffIsolation { return "代理已断开：Claude 已隔离，其他程序可直连" }
-        if timeoutProgress != nil { return resolution }
+        if heldCount != nil || timeoutProgress != nil { return resolution }
         if s.guardInfo?.lockdown == true, let reasons = s.guardInfo?.reasons, let first = reasons.first {
             return "已锁定 Claude：" + first + (reasons.count > 1 ? "（等 \(reasons.count) 项）" : "")
         }

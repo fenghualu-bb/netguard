@@ -1,8 +1,8 @@
 """One engine that finds every Claude process, used for isolation and for cleanup after quit.
 
-macOS pf cannot filter by program, so isolation means: every Claude process found is
-terminated, and the daemon keeps terminating relaunches every 0.25 seconds until the
-isolation is lifted (Windows uses a per-program WFP block for the same purpose).
+macOS pf cannot filter by program. Both temporary holds and hard isolation
+use this engine to classify the same target tree. The service selects which
+action to enforce and continues checking for relaunches while isolated.
 
 Identification (merged from ClaudeExitGuard): the executable path as the kernel reports
 it, never command-line text, plus the real process tree. Children that Claude starts

@@ -105,6 +105,7 @@ def main():
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
         children, snapshot = start_children(stack, root, runner, procs)
+        identities = {row["pid"]: row for row in snapshot()}
         case = unittest.TestCase()
         stack.callback(case.doCleanups)
         # Enrollment requires a global literal. As in strict_lifecycle.py this
@@ -184,19 +185,66 @@ def main():
             assert pf.anchor_rules() == base and svc.integrity(snap)["complete"]
             print("PASS %s: revoked during review, recovered with same processes and real pf" % name)
 
+        def paused(yes):
+            check_alive()
+            for role, child in children.items():
+                assert procs.stopped_if_same(identities[child.pid]) is (yes and role != "control"), role
+
+        # Simulate a terminal sampler deadline, not a classified short timeout.
+        # Unanswered work never supplies positive evidence for a release.
+        clock.advance(4)
+        svc._fast_finding = {"key": "unverified", "text": "快速核验超过时限"}
+        svc.tick()
+        snap, guard, grant = state.read_with_grant()
+        assert snap["session_hold"] and snap["claude_block"] and not grant and guard["lockdown"]
+        assert svc.write_status()["session_count"] == 2 and svc.integrity(snap)["complete"]
+        paused(True)
+        svc.release(out=lambda *_: None)
+        paused(True)
+        assert state.read_with_grant()[2] is None
+        clock.advance(4)
+        svc.tick()
+        assert state.read_with_grant()[2]
+        paused(False)
+        print("PASS missed deadline: no traffic grant, two processes stopped, original PIDs resumed after new TUN grant")
+
+        # The independent enforcer may act before a slow inspector returns.
+        clock.advance(31)
+        svc.sessions.enforce()
+        paused(True)
+        pr.claude_ip = None
+        pr.empty_trace_timeout = True
+        svc.tick()
+        snap, guard, grant = state.read_with_grant()
+        assert snap["session_hold"] and guard["lockdown"] and not grant
+        assert svc._timeout_recovery
+        paused(True)
+        pr.claude_ip = target
+        pr.empty_trace_timeout = False
+        for _ in range(2):
+            clock.advance(6)
+            svc.tick()
+            paused(True)
+            assert not state.read_with_grant()[2]
+        assert not svc.read_state()["claude_block"]
+        clock.advance(3)
+        svc.tick()
+        paused(False)
+        assert state.read_with_grant()[2]
+        print("PASS expiry watchdog: automatic checked release, no early SIGCONT and no unrelated stop")
+
         clock.advance(5)
         pr.claude_ip = "192.0.2.31"
         assert svc.fast_egress_due()
         svc.tick()
         snap, guard, grant = state.read_with_grant()
         assert grant is None and snap["killswitch"] and snap["claude_block"] and guard["lockdown"]
-        assert guard["manual_required"] and guard["triggers"] == 1 and "egress_claude" in guard["reason_codes"]
+        assert guard["manual_required"] and guard["triggers"] == 3 and "egress_claude" in guard["reason_codes"]
         assert "ng_claude" in pf.anchor_rules() and svc.integrity(snap)["complete"]
         assert sorted(pf.table_addresses()) == sorted(pr.fake_ips)
-        for role in ("main", "cli"):
-            assert children[role].wait(timeout=5) == -signal.SIGKILL
-        assert children["control"].poll() is None
-        print("PASS wrong exit: first observation isolated both targets, unrelated process survived")
+        paused(True)
+        assert snap["session_hold"] and svc._timeout_recovery is None
+        print("PASS wrong exit: stopped both targets and refused automatic release, unrelated process live")
         pr.claude_ip = alternate
         try:
             svc.release(out=lambda *_: None, require_enrolled=True)
@@ -212,6 +260,17 @@ def main():
         clock.advance(5)
         svc.tick()
         assert state.read_with_grant()[2] and children["control"].poll() is None
+        paused(False)
+        # A lost guarantee must still cost the original session.
+        clock.advance(4)
+        svc._fast_finding = {"key": "unverified", "text": "模拟隔离失败"}
+        with patch.object(svc.sessions, "cut", return_value=False):
+            svc.tick()
+        assert not state.read_with_grant()[2] and svc.read_guard()["lockdown"]
+        for role in ("main", "cli"):
+            assert children[role].wait(timeout=5) == -signal.SIGKILL
+        assert children["control"].poll() is None
+        print("PASS isolation uncertainty: SIGKILL fallback on both original identities")
         print("PASS enrolled release: rejected another allowed IP, required fresh grant on the original exit")
     assert not pf.anchor_rules().strip() and baseline() == original
     print("PASS empty anchor, original firewall state, main rules, configuration and hosts")

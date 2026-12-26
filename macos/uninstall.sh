@@ -27,6 +27,10 @@ if [ -x "$ROOT/bin/netguard-recover" ]; then
     # The recovery script rechecks strict.required under the state lock before any bootout.
     "$ROOT/bin/netguard-recover" --stop || { echo "未能确认恢复，已停止卸载。"; exit 1; }
 else
+    if [ -e "$ROOT/claude-held.json" ] || [ -L "$ROOT/claude-held.json" ]; then
+        echo "发现暂停的 Claude 会话且恢复脚本缺失，保留保护与程序。"
+        exit 1
+    fi
     if [ -e "$ROOT/strict.target" ] || [ -L "$ROOT/strict.target" ]; then
         echo "已登记高级防护且恢复脚本缺失，请先修复安装。"
         exit 1

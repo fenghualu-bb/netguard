@@ -68,6 +68,10 @@ def _pinned():
     return isinstance(snapshot, dict) and "strict" in snapshot
 
 
+def _suspended():
+    return os.path.lexists(Path(paths.STATE).with_name("claude-held.json"))
+
+
 def _services():
     labels = ("com.netguard.daemon", "com.netguard.control")
     return ("com.netguard.strict",) + labels if _pinned() else labels
@@ -529,6 +533,8 @@ def rollback(note, since=0):
 
 
 def _rollback_locked(note, since):
+    if _suspended():
+        return False, "有暂停的会话，保留当前程序，待核验恢复后再回滚"
     if _pinned() or os.path.lexists(strict.path("maintenance")):
         return False, STRICT_HOLD
     backup = _fresh_backup(since)
@@ -633,10 +639,14 @@ def _recover_install(previous, started, state, reason):
 
 
 def install_netguard(policy, sha, state, now):
+    if _suspended():
+        raise UpdateHeld("有暂停的会话，待核验恢复后再安装")
     if _pinned():
         raise UpdateHeld(STRICT_HOLD)
     tree = fetch_tree(policy, sha)
     validate_candidate(tree, policy, sha, state)
+    if _suspended():
+        raise UpdateHeld("有暂停的会话，待核验恢复后再安装")
     if _pinned():
         raise UpdateHeld(STRICT_HOLD)
     expected = version_in(tree)

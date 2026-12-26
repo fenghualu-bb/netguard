@@ -59,6 +59,7 @@ class Transfer:
     def __init__(self):
         self._lock = Lock()
         self._replies = {}
+        self._completed = {}
 
     def start(self, number):
         with self._lock:
@@ -66,8 +67,17 @@ class Transfer:
 
     def finish(self, number, sample, on_time):
         with self._lock:
+            self._completed[number] = sample
             if on_time:
                 self._replies[number] = sample
+
+    def timeouts_only(self):
+        # A late worker can veto a future recovery, never supply an IP or
+        # extend a deadline. Require *all* replies, including the late one.
+        with self._lock:
+            return (len(self._replies) >= 2 and self._replies.keys() == self._completed.keys()
+                    and all(s.timed_out and not (s.ip or s.changed or s.interrupted or s.reviewable)
+                            for s in self._completed.values()))
 
     def consistent(self, original, *, session=False):
         """Require a complete set of timely, non-contradictory replies.
@@ -125,6 +135,9 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 and clock() <= end + .05 and all(s.timed_out and not s.ip and not s.changed
                                                 for s in results.values()))
         interrupted = bool(transfer and not expired and any(s.interrupted or s.reviewable for s in results.values()))
+        if (expired and rechecked and transfer and stats is not None and not pure
+                and any(s.timed_out for s in results.values())):
+            stats["deadline_evidence"] = transfer
         if interrupted and stats is not None:
             stats["transfer"] = transfer
         return Sample(reason="、".join(reasons), pure_timeout=pure, interrupted=interrupted)

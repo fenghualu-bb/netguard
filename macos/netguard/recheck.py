@@ -31,6 +31,9 @@ class TimeoutRecovery:
     first: float = None
     transfer: object = None  # Only the live sampler may evaluate the original transfer evidence.
 
+    held: bool = False
+    deadline_evidence: object = None
+
     @classmethod
     def capture(cls, state, guard, cfg, stamp, version, issued, now, failures):
         """The exact snapshot that was authorized when the quick check began."""

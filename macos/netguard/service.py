@@ -19,6 +19,7 @@ import time
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
 from . import egress_review, strict, continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
+from . import session_hold
 from .inspection import Inspector
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -54,6 +55,8 @@ class Service:
         self.sleep = sleeper
         self._notifier = notifier
         self._killer = killer
+        self.sessions = session_hold.Sessions(self)
+        self._last_origin = None
         self.resume_at = 0
         self._last_kill_event = 0
         self._first_seen = {}
@@ -227,7 +230,12 @@ class Service:
 
     def kill_claude(self):
         try:
-            killed = self._killer() if self._killer else self.engine.isolate_now()
+            if self._killer:
+                killed = self._killer()
+            elif self.sessions.pending():
+                killed = self.sessions.terminate()
+            else:
+                killed = self.engine.isolate_now()
         except Exception as exc:
             self._isolation_failures += 1
             if not self._process_error:
@@ -262,8 +270,8 @@ class Service:
     def enforcer_loop(self, stop, wait=None):
         """Dedicated thread: the only place that scans for Claude processes.
 
-        While isolated it ends Claude every ENFORCE_ISOLATED seconds and never waits for a
-        tick (whose exit probes can take seconds), so a relaunched Claude is ended within
+        Recheck stopped trees or enforce hard isolation independently of a
+        tick (whose exit probes can take seconds), so relaunches are checked within
         about a quarter of a second. Otherwise it cleans up after a quit Claude Desktop.
         """
         wait = wait or stop.wait
@@ -274,9 +282,9 @@ class Service:
                 try:
                     state, guard = snapshots.read()
                     stalled = policy.stalled(state, guard, self.clock())
-                    blocked = state["claude_block"] or stalled
+                    blocked = state["claude_block"] or stalled or state.get("session_hold") or self.sessions.pending()
                     if stalled and not reported_stall:
-                        message = "后台检查和出口验证均已过期，暂时限制 Claude 进程，等待重新核验"
+                        message = "有效核验已过期或复核超过时限，暂时限制 Claude 进程，等待重新核验"
                         events.add("guard_stalled", message, [events.finding("unverified", message)])
                     reported_stall = stalled
                 except snapshots.SnapshotError:
@@ -286,7 +294,10 @@ class Service:
                         wait(CLEANUP_EVERY)
                         continue
                 if blocked:
-                    self._enforce_block()
+                    if self._killer is None:
+                        self.sessions.enforce()
+                    else:
+                        self._enforce_block()
                 else:
                     self.cleanup_claude()
             except Exception as exc:
@@ -672,6 +683,7 @@ class Service:
                 candidate = None
             self.handle_pending(state)
             if self._path_changed:
+                self._last_origin = None
                 policy.invalidate_path(guard)
                 if self._direct.pending:
                     self._direct.paused = True
@@ -683,7 +695,7 @@ class Service:
             if urgent and guard["enabled"] and not state["claude_block"]:
                 if len(urgent) != 1 or urgent[0]["key"] != "unverified":
                     candidate = None
-                if (candidate and (candidate.transfer is None or (
+                if (candidate and not candidate.held and (candidate.transfer is None or (
                         "strict" not in state and not state.get("direct") and self.cfg["proxy_down"] == "block"
                         and candidate.transfer.consistent(candidate.exit_ip, session=True)))
                         and self.cfg["require_global_mode"] and not self.cfg["require_claudeguard"]):
@@ -701,6 +713,7 @@ class Service:
                 complete = self._lock(state, guard, urgent, check_base=bool(candidate))
                 self._fast_finding = None
                 if (complete and candidate and candidate.isolated(state, guard)
+                        and (not candidate.held or state.get("session_hold"))
                         and (not candidate.transfer or candidate.transfer.consistent(candidate.exit_ip))):
                     candidate.version = recheck.revision()
                     bound = dict(identity=state.get("iso_identity"), tun=state.get("iso_tun"),
@@ -860,7 +873,12 @@ class Service:
             if not findings and guard["bad_streak"]:
                 events.add("recovered", "异常在确认前已恢复，未触发保护")
             if policy.advance(guard, findings) and not state["claude_block"]:
-                self._lock(state, guard, findings)
+                expired = session_hold.expired_candidate(self, state, guard, obs, findings)
+                if (self._lock(state, guard, findings, check_base=bool(expired))
+                        and expired and state.get("session_hold") and expired.isolated(state, guard)):
+                    expired.version = recheck.revision()
+                    if self._recheck_current(expired):
+                        self._timeout_recovery = expired
             else:
                 if guard["bad_streak"] == 1 and not state["claude_block"]:
                     events.add("suspect", "发现异常，等待同类异常再次确认", findings)
@@ -907,8 +925,13 @@ class Service:
                     or (previous_strict is not None and not strict.current(previous_strict, self.clock()))
                     or grant != policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, self.clock())):
                 return False
-        snapshots.commit(state, guard, flow_grant=grant)
-        return bool(grant)
+        published = self.sessions.publish(state, guard, grant)
+        if published and session_hold.supported(self, state) and obs.get("claude_egress") == strict.target(self.cfg):
+            self._last_origin = (domains.path_key(obs), guard["last_verified"], self._cfg_stamp, guard["triggers"])
+        elif (published or guard["last_findings"] or guard["check_error"]
+              or not getattr(self.probes, "empty_trace_timeout", False)):
+            self._last_origin = None
+        return published
 
     def _review_timeout(self, state, guard, candidate, urgent):
         """Only a previously authorized, unchanged path may avoid a destructive lock.
@@ -1038,7 +1061,10 @@ class Service:
         state.update(claude_block=True, rules_fp=None)
         # A second fsync for the legacy guard copy must not delay signals.
         with snapshots.committed_restriction(state, guard):
-            killed = self.kill_claude()
+            if state.get("session_hold") and self.sessions.stop():
+                killed = 0
+            else:
+                killed = self.kill_claude()
         if before:
             # Never let the isolation reload hide a broken baseline. A failed
             # read cancels recovery only, it must not interrupt enforcement.
@@ -1053,6 +1079,16 @@ class Service:
         except (pfrules.PFError, OSError) as exc:
             util.log("隔离规则加载失败：%s" % exc, "watch")
             complete = False
+        if state.get("session_hold"):
+            safe = complete and self.sessions.cut(state)
+            if not safe or self.sessions.broken:
+                with self.sessions.lock:
+                    self.sessions.fail("未能确认防火墙与旧连接")
+                    killed += self.kill_claude()
+                    state.pop("session_hold", None)
+                    guard["manual_required"] = True
+                    snapshots.commit(state, guard)
+                complete = False
         return killed, bool(complete)
 
     @staticmethod
@@ -1069,12 +1105,25 @@ class Service:
             domains.invalidate(state)
         self._lock_reasons(guard, findings)
         guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1, last_verified=0)
+        self._last_origin = None
+        if (session_hold.supported(self, state) and not self.sessions.broken
+                and guard["enabled"] and not guard["check_error"]
+                and all(x["key"] in ("unverified", "egress_claude", "egress", "exit_changed") for x in findings)):
+            state["session_hold"] = True
+        else:
+            state.pop("session_hold", None)
         killed, complete = self._restrict(state, guard, check_base=check_base)
         result = "隔离规则已核对" if complete else "网络隔离未完整核验，保留进程限制"
         if self._process_error:
             result += "，" + self._process_error
-        summary = "已触发保护：%s，已向 %d 个 Claude 进程发送终止信号" % (result, killed) + self.claude_table_note()
-        events.add("trigger", summary, findings, {"killed": killed, "isolated": complete})
+        detail = {"killed": killed, "isolated": complete}
+        if state.get("session_hold"):
+            detail["paused"] = self.sessions.count
+            result += "，已暂停 %d 个 Claude 相关进程，恢复授权前不会唤醒" % detail["paused"]
+        else:
+            result += "，已向 %d 个 Claude 进程发送终止信号" % killed
+        summary = "已触发保护：" + result + self.claude_table_note()
+        events.add("trigger", summary, findings, detail)
         util.log(summary, "watch")
         self.notify("NetGuard 已锁定 Claude", "；".join(guard["reasons"])[:180] + "。" + result,
                     key="trigger", every=60)
@@ -1128,6 +1177,7 @@ class Service:
     def _recheck_current(self, retry):
         return (not self._path_changed and not self._config_error and not self._watch_error
                 and retry.failures == self._isolation_failures
+                and (not retry.held or (not self.sessions.broken and strict.target(self.cfg) == retry.exit_ip))
                 and (retry.transfer is None or strict.target(self.cfg) == retry.exit_ip)
                 and not self._process_error and self._cfg_stamp == self._config_stamp()
                 and retry.current(self._cfg_stamp, self.clock()))
@@ -1138,6 +1188,9 @@ class Service:
         # including the daemon's own fresh DNS proof and any table refresh.
         retry.version = recheck.revision()
         if not self._recheck_current(retry):
+            self._timeout_recovery = None
+            return False
+        if retry.deadline_evidence and not retry.deadline_evidence.timeouts_only():
             self._timeout_recovery = None
             return False
         if not retry.ready(state, obs, self.clock(), self._direct.pending):
@@ -1157,6 +1210,10 @@ class Service:
         The on-disk state keeps enforcing isolation until verified commit.
         """
         self._require_admin_mode(state, release=kind == "release")
+        if state.get("session_hold"):
+            enrolled = strict.target(self.cfg)
+            if not enrolled or not session_hold.supported(self, state):
+                raise UserError("未确认原登记出口，暂停的会话仍被隔离")
         if not state["killswitch"] or state["pending"]:
             raise UserError("断网保护未开启或正在切换，拒绝解除隔离")
         if self._config_error:
@@ -1238,7 +1295,7 @@ class Service:
         state = self.read_state()
         if not state["claude_block"]:
             return 0
-        return self._enforce_block()
+        return self.sessions.enforce() if state.get("session_hold") else self._enforce_block()
 
     def _enforce_block(self):
         killed = self.kill_claude()
@@ -1276,6 +1333,9 @@ class Service:
         details = dict(last_event=last[-1] if last else None, source=util.read_json(paths.SOURCE, None),
                        claude=self.claude_status(), update=self.update_summary(),
                        quick_checks=list(self._quick_history), interval=INTERVAL)
+        if state.get("session_hold") and not (error or issued or self.sessions.broken):
+            details["session_hold"] = True
+            details["session_count"] = self.sessions.count
         if "timeout_review_until" in state and not (error or issued or state["claude_block"]):
             details["timeout_review_until"] = state["timeout_review_until"]
         retry = self._timeout_recovery
@@ -1434,11 +1494,18 @@ class Service:
             if self._fast_finding:
                 outcome = self._fast_finding["key"]
                 transfer = stats.get("transfer")
-                if ((stats.get("pure_timeout") or transfer) and outcome == "unverified"
+                late = stats.get("deadline_evidence")
+                if ((stats.get("pure_timeout") or transfer or late) and outcome == "unverified"
                         and not self._direct.pending):
                     candidate = recheck.TimeoutRecovery.capture(
                         state, guard, self.cfg, self._cfg_stamp, version, issued, self.clock(),
                         self._isolation_failures)
+                    if late and candidate:
+                        if (not session_hold.supported(self, state) or candidate.exit_ip != strict.target(self.cfg)):
+                            candidate = None
+                        else:
+                            candidate.held = True
+                            candidate.deadline_evidence = late
                     if transfer and candidate:
                         # Only a previously authorized, explicitly enrolled
                         # IP may qualify. A partial body is never eligible.
@@ -1820,10 +1887,18 @@ class Service:
         events.add("config", text, [events.finding("user", "用户修改退出后清理设置")])
         out(text + "（10 秒内生效）。")
 
+    def _drain_held(self):
+        if self.sessions.pending():
+            self.kill_claude()
+            if self.sessions.pending() or self._process_error:
+                raise UserError("仍有未处理的暂停进程，保留隔离")
+
     def disable(self, out=print):
         with util.StateLock():
             state = self.read_state()
             self._require_admin_mode(state)
+            self._drain_held()
+            state.pop("session_hold", None)
             self.remove_rules()
             state.update({"killswitch": False, "claude_block": False, "rules_fp": None, "pending": None})
             guard = self.read_guard()
@@ -1855,7 +1930,7 @@ class Service:
                                       enrolled=enrolled)
             else:
                 self._release_checked(state, guard, "release", "检查全部通过，已解除自动防护锁定")
-        out("已解除锁定，Claude 可以重新打开。")
+        out("已解除锁定，等待新的隧道核验后恢复暂停的进程。" if state.get("session_hold") else "已解除锁定，Claude 可以重新打开。")
 
     def set_guard(self, enabled, out=print):
         with util.StateLock():
@@ -1872,6 +1947,7 @@ class Service:
         with util.StateLock():
             state, guard = snapshots.read()
             self._require_admin_mode(state)
+            state.pop("session_hold", None)
             killed, complete = self._restrict(state, guard)
         message = "已向 %d 个进程发送终止信号" % killed
         if self._process_error:
@@ -1909,6 +1985,7 @@ class Service:
                 guard = dict(GUARD_DEFAULTS)
             else:
                 self._require_admin_mode(state)
+            self._drain_held()
             try:
                 self.remove_rules(recovery=True)
             except pfrules.PFError as exc:

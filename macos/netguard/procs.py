@@ -9,13 +9,17 @@ Rows are dicts compatible with the old `ps` parser: pid, uid (effective), gid (r
 group), comm (= path), plus ppid, path, start.
 """
 import ctypes
+import errno
 import os
+import signal
 import sys
 
 from . import paths, util
 
 PROC_PIDTBSDINFO = 3
+SSTOP = 4          # sys/proc.h
 SZOMB = 5
+PROC_FLAG_TRACED = 2   # sys/proc_info.h
 CTL_KERN = 1
 KERN_PROCARGS2 = 49
 PATH_MAX = 4096
@@ -76,7 +80,7 @@ def available():
         return False
 
 
-def current(pid):
+def current(pid, *, with_status=False):
     """One process, or None if it is gone, a zombie or unreadable.
 
     The full record (with start time) is readable for every process as root (the daemon) and
@@ -99,8 +103,12 @@ def current(pid):
     if lib.proc_pidpath(pid, buf, PATH_MAX) <= 0:
         return None
     path = buf.value.decode("utf-8", "surrogateescape")
-    return {"pid": int(info.pid), "ppid": int(info.ppid), "uid": int(info.uid), "ruid": int(info.ruid),
-            "gid": int(info.rgid), "start": start, "path": path, "comm": path}
+    row = {"pid": int(info.pid), "ppid": int(info.ppid), "uid": int(info.uid), "ruid": int(info.ruid),
+           "gid": int(info.rgid), "start": start, "path": path, "comm": path}
+    if with_status:
+        # Only stability checks need this volatile part of the kernel record.
+        row.update(stopped=info.status == SSTOP, traced=bool(info.flags & PROC_FLAG_TRACED))
+    return row
 
 
 def _list_pids():
@@ -179,31 +187,54 @@ def _signal_identity(row):
             and isinstance(path, str) and os.path.isabs(path) and "\0" not in path)
 
 
-def signal_if_same(row, sig):
-    """Re-check the executable, owner and kernel start time before signalling.
-
-    A missing record can also mean permission loss. Treat uncertain
-    identities as enforcement failures, not as confirmed disappearance.
-    A helper may be reparented, so the parent is not part of this check.
-    """
-    import errno
+def _signal_target(row, suspension=False):
+    """Obtain a fresh identity for a signal. Reparenting is allowed, exec is not."""
     pid = row.get("pid")
     if type(pid) is not int or not 1 < pid < 2**31 or pid == os.getpid():
-        return errno.EINVAL
+        return errno.EINVAL, None
     if not _signal_identity(row):
-        return errno.EAGAIN
+        return errno.EAGAIN, None
     try:
-        fresh = current(pid)
+        fresh = current(pid, with_status=True) if suspension else current(pid)
         if fresh is None:
-            os.kill(pid, 0)  # Existence check only. Never use it to authorize a signal.
-            return errno.EAGAIN
+            # A missing kernel record can also mean loss of permission.
+            os.kill(pid, 0)
+            return errno.EAGAIN, None
         if not _signal_identity(fresh) or fresh.get("pid") != pid:
-            return errno.EAGAIN
+            return errno.EAGAIN, None
         if fresh["start"] != row["start"]:
-            return errno.ESRCH
+            return errno.ESRCH, None
         if any(fresh[k] != row[k] for k in ("uid", "ruid", "path")):
-            return errno.EAGAIN
-        os.kill(pid, sig)
+            return errno.EAGAIN, None
+        if suspension and (fresh.get("traced") is not False or type(fresh.get("stopped")) is not bool):
+            return errno.EAGAIN, None
+        return 0, fresh
+    except ProcessLookupError:
+        return errno.ESRCH, None
+    except PermissionError:
+        return errno.EPERM, None
+
+
+def stopped_if_same(row):
+    """Return None only for a vanished or replaced process. Refuse ambiguous stops."""
+    error, fresh = _signal_target(row, suspension=True)
+    if error == errno.ESRCH:
+        return None
+    if error:
+        raise OSError(error, "Cannot confirm process identity or stop state")
+    return fresh["stopped"]
+
+
+def signal_if_same(row, sig):
+    """Re-check the executable, owner and kernel start time before signalling."""
+    suspension = sig in (signal.SIGSTOP, signal.SIGCONT)
+    error, fresh = _signal_target(row, suspension)
+    if error:
+        return error
+    if suspension and fresh["stopped"] != (sig == signal.SIGCONT):
+        return errno.EALREADY
+    try:
+        os.kill(row["pid"], sig)
         return 0
     except ProcessLookupError:
         return errno.ESRCH
