@@ -4,6 +4,7 @@ import re
 import select
 import socket
 import ssl
+import struct
 import threading
 import time
 
@@ -65,7 +66,19 @@ def target(line):
     return name
 
 
-def connect(gate, name, *, register=None):
+def abort(sock):
+    """A FIN leaves a stopped peer in CLOSE_WAIT. Request an abortive TCP close instead."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    except OSError:
+        pass  # An already closed socket is harmless. The daemon checks peer state independently.
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def connect(gate, name, *, register=None, send=None):
     """Only dial a numeric loopback address. Forward no caller-controlled headers or credentials."""
     check(name in DOMAINS, "未授权的代理目标。")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -77,11 +90,14 @@ def connect(gate, name, *, register=None):
         confirm_peer(sock, gate.pid)
         gate.verify()
         request = "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\n\r\n".format(name)
-        sock.sendall(request.encode("ascii"))
+        if send is None:
+            sock.sendall(request.encode("ascii"))
+        else:
+            send(sock, request.encode("ascii"))
         check(re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header(sock)), "代理拒绝连接。")
         return sock
     except BaseException:
-        sock.close()
+        abort(sock)
         raise
 
 
@@ -107,7 +123,7 @@ class Relay:
         self.slots = threading.BoundedSemaphore(16)
         self.client = None
         self.live_until = 0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.streams = {}
         if listener is not None:
             # The sandbox permits exactly one port. Keep ownership even when offline.
@@ -135,11 +151,11 @@ class Relay:
             while not self.stop.wait(2):
                 self.renew()
         except Exception:
-            self.stop.set()
+            self.revoke()
 
     def live(self):
-        if time.monotonic() >= self.live_until:
-            self.stop.set()
+        if time.monotonic() >= self.live_until and not self.stop.is_set():
+            self.revoke()
         return not self.stop.is_set()
 
     def run(self, pid):
@@ -151,12 +167,36 @@ class Relay:
             except socket.timeout:
                 continue
             except OSError:
-                self.stop.set()
+                self.revoke()
                 return
-            if not self.live() or not self.slots.acquire(False):
-                conn.close()
-                continue
+            with self.lock:
+                if not self.live() or not self.slots.acquire(False):
+                    abort(conn)
+                    continue
+                self.streams[conn] = None  # Revoke even before the worker starts.
             threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def send(self, sock, data):
+        """Serialize a single nonblocking write with revocation. Never wait under the lock."""
+        end = time.monotonic() + 5
+        pending = memoryview(data)
+        while pending:
+            with self.lock:
+                check(self.live(), "转发授权已撤销。")
+                sock.setblocking(False)
+                try:
+                    sent = sock.send(pending)
+                    check(sent > 0, "转发连接已关闭。")
+                    pending = pending[sent:]
+                except BlockingIOError:
+                    pass
+                finally:
+                    sock.settimeout(5)
+            if pending:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise socket.timeout()
+                select.select([], [sock], [], min(left, .2))
 
     def serve(self, conn):
         def register(upstream):
@@ -164,48 +204,50 @@ class Relay:
                 check(self.live(), "转发授权已撤销。")
                 self.streams[conn] = upstream
 
+        established = False
         try:
-            with conn:
-                register(None)
-                conn.settimeout(5)
-                confirm_peer(conn, self.client)
-                name = target(header(conn))
-                if not self.live():
-                    return
-                with connect(self.gate, name, register=register) as upstream:
-                    self.gate.verify()
-                    if not self.live():
+            conn.settimeout(5)
+            confirm_peer(conn, self.client)
+            name = target(header(conn))
+            if not self.live():
+                return
+            upstream = connect(self.gate, name, register=register, send=self.send)
+            self.gate.verify()
+            self.send(conn, b"HTTP/1.1 200 Connection established\r\n\r\n")
+            established = True
+            while self.live():
+                ready, _, _ = select.select([conn, upstream], [], [], 0.2)
+                for src in ready:
+                    chunk = src.recv(65536)
+                    if not chunk:
                         return
-                    conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    while self.live():
-                        ready, _, _ = select.select([conn, upstream], [], [], 0.2)
-                        for src in ready:
-                            chunk = src.recv(65536)
-                            if not chunk or not self.live():
-                                return
-                            (upstream if src is conn else conn).sendall(chunk)
+                    self.send(upstream if src is conn else conn, chunk)
         except (OSError, Refused):
             pass
         except Exception:
             # A corrupt state or an unexpected lookup failure cannot authorize a retry.
-            self.stop.set()
+            self.revoke()
         finally:
             with self.lock:
-                self.streams.pop(conn, None)
+                if conn in self.streams:
+                    upstream = self.streams.pop(conn)
+                    for sock in (conn, upstream):
+                        if sock is not None:
+                            if established and not self.stop.is_set():
+                                sock.close()
+                            else:
+                                abort(sock)
             self.slots.release()
 
     def revoke(self):
-        """Interrupt pending requests and both sides of existing tunnels, even during sendall."""
-        self.stop.set()
+        """Never let a late sender re-enter this generation, even during a partial write."""
         with self.lock:
-            streams = list(self.streams.items())
-        for pair in streams:
-            for sock in pair:
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass  # Closed concurrently by its worker.
+            self.stop.set()
+            for conn, upstream in self.streams.items():
+                abort(conn)
+                if upstream is not None:
+                    abort(upstream)
+            self.streams.clear()
 
     def discard(self, timeout):
         """Refuse queued clients while offline. The accept loop must already have exited."""
@@ -213,7 +255,7 @@ class Relay:
             if not select.select([self.listener], [], [], timeout)[0]:
                 return
             conn, _ = self.listener.accept()
-            conn.close()
+            abort(conn)
             timeout = 0
         raise Refused("等待核验期间本地连接过多，拒绝继续转发。")
 

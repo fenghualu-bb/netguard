@@ -1,8 +1,9 @@
 """Disposable macOS guest only. No accounts, proxy secrets or external peers.
 
 Exercise a held UDP socket on an actual test utun. For established TCP the
-receiver must be a local listener. The test first proves production refuses
-that local alias, then models only its ownership as remote. Every socket,
+receiver and sender are guest-only loopback aliases. The test first proves
+production refuses local addresses, then models only the sender's interface
+ownership and receiver's remoteness. Every socket,
 packet filter rule, state query, pair removal and readback is real.
 """
 from contextlib import ExitStack
@@ -49,8 +50,9 @@ def main():
     original = baseline()
     source, target, local = "198.18.0.1", "198.18.0.2", "198.18.0.73"
     other_source, other_target = "198.18.1.1", "198.18.1.2"
+    tcp_source = "198.18.0.72"
     assigned = {a for row in probe.interfaces().values() for a in row["inet"]}
-    assert assigned.isdisjoint({source, target, local, other_source, other_target})
+    assert assigned.isdisjoint({source, target, local, other_source, other_target, tcp_source})
     with ExitStack() as stack:
         tmp = stack.enter_context(tempfile.TemporaryDirectory())
         stack.enter_context(util.StateLock(path=str(Path(tmp) / "scope.lock"), timeout=3))
@@ -68,9 +70,11 @@ def main():
         _, unrelated = utun(other_source, other_target)
         binding = probe.tun_binding(tun)
         assert binding
-        subprocess.run([paths.IFCONFIG, "lo0", "alias", local + "/32"], check=True, timeout=3)
-        stack.callback(subprocess.run, [paths.IFCONFIG, "lo0", "-alias", local], check=True, timeout=3)
-        assert local in probe.interfaces()["lo0"]["inet"]
+        for address in (local, tcp_source):
+            subprocess.run([paths.IFCONFIG, "lo0", "alias", address + "/32"], check=True, timeout=3)
+            stack.callback(subprocess.run, [paths.IFCONFIG, "lo0", "-alias", address], check=True, timeout=3)
+            assert address in probe.interfaces()["lo0"]["inet"]
+            assert probe.route_interface(address) == "lo0"
 
         def datagram(src_ip, dst_ip):
             sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -148,18 +152,26 @@ def main():
 
         # Seed a real TCP state for the guest-only listener. Production's
         # loopback pass is stateless, so only this single test pair opts in.
+        # A utun P2P source owns a route to its peer, not necessarily
+        # a loopback route to itself for the listener's SYN/ACK. Complete
+        # the ordinary handshake entirely on lo0 before seeding the state.
+        tcp, receiver = stream(tcp_source, local)
+        assert tcp.getsockname()[0] == tcp_source and receiver.getsockname()[0] == local
+        tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        tcp.sendall(b"H")
+        assert receiver.recv(1) == b"H"
         fixture = ('pass out quick on lo0 inet proto tcp from %s to %s flags any keep state\n'
-                   % (source, local))
+                   % (tcp_source, local))
         pf.load(fixture + base)
-        tcp, receiver = stream(source, local)
         tcp.sendall(b"T")
         assert receiver.recv(1) == b"T"
+        assert (tcp_source, local) in states()
         state = isolate(local)
-        assert (source, local) in states()
+        assert (tcp_source, local) in states()
         try:
             flow_cut.revoke(pf, cfg, state)
         except pfrules.PFError:
-            assert (source, local) in states()
+            assert (tcp_source, local) in states()
         else:
             raise AssertionError("local listener was not spared")
         print("PASS production spared a local address even when the test table included it")
@@ -168,13 +180,22 @@ def main():
             result = util.run(args, **kwargs)
             if args == [paths.IFCONFIG, "-a"]:
                 before = result.stdout
-                result.stdout = "".join(line for line in before.splitlines(True)
-                                        if line.split()[:2] != ["inet", local])
-                assert before != result.stdout
+                result.stdout = "".join(
+                    line.replace("inet " + source + " ", "inet " + tcp_source + " ")
+                    for line in before.splitlines(True)
+                    if line.split()[:2] not in (["inet", local], ["inet", tcp_source]))
+                projected = probes.parse_ifconfig(result.stdout)
+                assert projected[tun]["inet"] == [tcp_source]
+                assert not set(projected["lo0"]["inet"]) & {local, tcp_source}
             return result
 
+        state["iso_binding"] = probes.Probes(cfg, runner=remote_alias).tun_binding(tun)
+        assert state["iso_binding"] and state["iso_binding"] != binding
         assert flow_cut.revoke(pfrules.PF(remote_alias), cfg, state) == 1
-        assert (source, local) not in states()
+        assert (tcp_source, local) not in states()
+        assert (source, target) in states()
+        udp.send(b"still-unrelated")
+        wait_for_payload(wire, b"still-unrelated", True)
         blocked(lambda: tcp.sendall(b"X"))
         try:
             assert receiver.recv(1) == b""

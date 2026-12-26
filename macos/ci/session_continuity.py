@@ -116,6 +116,9 @@ def main():
             case, whitelist=[target, alternate], proxy_down="block", exit_check="claude",
             require_claudeguard=False, require_global_mode=True,
             claude_app_paths=[str(root / "Claude.app")])
+        sys.path.insert(0, str(src / "ci"))
+        import held_sockets_vm
+        held_sockets_vm.run(root, runner)
         svc.pf = pf
         svc.engine = claude.Engine(svc.cfg, snapshot=snapshot)
         svc._killer = None

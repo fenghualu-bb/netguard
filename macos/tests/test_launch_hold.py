@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import socket
+import struct
 import unittest
 from unittest import mock
 
@@ -151,12 +152,48 @@ class SandboxHold(unittest.TestCase):
         r.streams[local] = remote
         r.revoke()
         for sock in (local, remote):
-            sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            self.assertEqual(sock.method_calls, [
+                mock.call.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)),
+                mock.call.close()])
+            sock.shutdown.assert_not_called()
+        self.assertFalse(r.streams)
         listener.close.assert_not_called()
         r.renew()
         self.assertFalse(r.live())
         r.close()
         listener.close.assert_called_once()
+
+    def test_revocation_between_partial_writes_prevents_the_next_write(self):
+        listener, client, proxy = mock.MagicMock(), mock.Mock(), mock.Mock()
+        r = tunnel.Relay(self.gate, listener=listener)
+        r.renew()
+        r.streams[client] = proxy
+        proxy.send.return_value = 1
+        with mock.patch.object(tunnel.select, "select", side_effect=lambda *_: r.revoke()):
+            with self.assertRaises(Refused):
+                r.send(proxy, b"abc")
+        proxy.send.assert_called_once()
+        proxy.setblocking.assert_called_once_with(False)
+        proxy.close.assert_called_once()
+        client.close.assert_called_once()
+        with self.assertRaises(Refused):
+            r.send(proxy, b"new generation")
+        proxy.send.assert_called_once()
+        r.close()
+
+    def test_queued_client_and_failed_linger_still_close_on_revoke(self):
+        listener, client, proxy, queued = mock.MagicMock(), mock.Mock(), mock.Mock(), mock.Mock()
+        r = tunnel.Relay(self.gate, listener=listener)
+        r.renew()
+        r.streams = {client: proxy, queued: None}
+        client.setsockopt.side_effect = OSError("unavailable")
+        r.revoke()
+        r.revoke()
+        for sock in (client, proxy, queued):
+            sock.close.assert_called_once()
+        self.assertFalse(r.live())
+        listener.close.assert_not_called()
+        r.close()
 
     def test_discard_only_closes_clients_and_never_starts_workers(self):
         listener, inbound = mock.Mock(), mock.Mock()

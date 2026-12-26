@@ -28,7 +28,10 @@ import os, socket, sys, time
 from pathlib import Path
 port = int(os.environ["HTTP_PROXY"].rsplit(":", 1)[1])
 def dial():
-    s = socket.create_connection(("127.0.0.1", port), timeout=4)
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=4)
+    except (ConnectionResetError, ConnectionAbortedError):
+        return None
     try:
         s.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
         response = b""
@@ -39,7 +42,7 @@ def dial():
             response += b
         if response.startswith(b"HTTP/1.1 200"):
             return s
-    except (ConnectionResetError, BrokenPipeError):
+    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
         pass
     s.close()
     return None
@@ -52,9 +55,11 @@ with dial() as active:
     send_pid(active)
     active.sendall(b"2")
     try:
-        assert not active.recv(1)
-    except ConnectionResetError:
+        active.recv(1)
+    except (ConnectionResetError, ConnectionAbortedError):
         pass
+    else:
+        raise AssertionError("Expected an abortive close of the old stream")
 for _ in range(3):
     assert dial() is None
 Path(sys.argv[1]).touch()
@@ -146,7 +151,7 @@ sys.exit(1)
         case.assertEqual(result, 0)
         case.assertEqual(len(seen), 2)
         case.assertEqual(seen[0], seen[1])
-        print("PASS sandbox hold: stream closed, three new connections denied, fresh CONNECT trace, same child PID")
+        print("PASS sandbox hold: old stream reset, three new connections denied, fresh CONNECT trace, same child PID")
 
 
 def verify_relay(case, tmp, client_env, arguments):

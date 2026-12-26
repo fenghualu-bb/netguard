@@ -7,7 +7,7 @@ Only the sampler can continue it, after a NEW committed, exact-exit TUN grant.
 import threading
 import time
 
-from . import direct, events, flow_cut, freeze, policy, state as snapshots, strict, util
+from . import direct, events, flow_cut, freeze, held_sockets, policy, state as snapshots, strict, util
 
 
 def supported(svc, state):
@@ -127,6 +127,23 @@ class Sessions:
             util.log("旧连接隔离检查未通过（%s）" % type(exc).__name__, "watch")
             return False
 
+    def validate(self, state, guard, integ):
+        """Re-prove a held isolation on every tick, including refresh,
+        replacement and daemon restart. Never leave a soft hold on uncertainty.
+        """
+        if not state.get("session_hold") or not state["claude_block"]:
+            return True
+        if (not self.broken and integ and integ.get("complete") and integ.get("token_live")
+                and self.cut(state) and not self.broken):
+            return True
+        with self.lock:
+            self.fail("隔离期间防护未持续核实")
+            self.svc.kill_claude()
+            state.pop("session_hold", None)
+            guard["manual_required"] = True
+            snapshots.commit(state, guard)
+        return False
+
     def publish(self, state, guard, grant):
         """Called under StateLock only after the regular final path check."""
         s = self.svc
@@ -148,6 +165,21 @@ class Sessions:
                     or policy.flow_grant(state, guard, s.cfg, s._cfg_stamp, s.clock()) != grant):
                 s._lock(state, guard, [events.finding("exit_changed", "恢复会话前未确认原登记出口和保护路径")])
                 return False
+            if self.pending():
+                try:
+                    retired = held_sockets.prepare(self.manager())
+                    if retired:
+                        events.add("session_network", "已关闭 %d 个仍持有旧连接的网络辅助进程" % retired)
+                except Exception:
+                    self.fail("无法确认原连接已断开")
+                    s._lock(state, guard, [events.finding("unverified", "旧连接未可靠撤销，拒绝恢复会话")])
+                    return False
+                if (not s.integrity(state)["complete"] or not s.token_live()
+                        or s.inspector().confirm_path(obs) or strict.target(s.cfg) != address
+                        or s._config_stamp() != s._cfg_stamp
+                        or policy.flow_grant(state, guard, s.cfg, s._cfg_stamp, s.clock()) != grant):
+                    s._lock(state, guard, [events.finding("unverified", "核对旧连接期间原授权已失效")])
+                    return False
             state.pop("session_hold", None)
             snapshots.commit(state, guard, flow_grant=grant)
 

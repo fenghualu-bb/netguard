@@ -19,7 +19,7 @@ jobs:
   offline:
     name: Offline tests (system Python 3.9)
     # The public acceptance branch also exercises an Intel guest while arm64 queues are full.
-    runs-on: ${{ (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ github.ref != 'refs/heads/codex/single-egress-hold-20261226' && (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -87,7 +87,7 @@ jobs:
 
   session:
     name: Session continuity with real processes and pf (clean guest)
-    runs-on: macos-15-intel
+    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-hold-20261226' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -100,17 +100,19 @@ jobs:
           set -euo pipefail
           online() { /usr/bin/curl -q -fsS --retry 1 -m 15 https://www.apple.com/library/test/success.html | grep -q Success; }
           online
-          sudo -E /usr/bin/python3 -IB macos/ci/test-flow-cut.py
+          result=0
+          sudo -E /usr/bin/python3 -IB macos/ci/test-flow-cut.py || result=1
           online
-          sudo -E /usr/bin/python3 -IB macos/ci/session_continuity.py
+          sudo -E /usr/bin/python3 -IB macos/ci/session_continuity.py || result=1
           online
           echo 'PASS ordinary HTTPS before and after session tests'
+          exit "$result"
 
   cli-peer:
     name: Native Claude Code and process sandbox (no system extension)
     # Exercise Apple Silicon on the independent CLI job without adding a matrix
     # or putting the PF job behind an additional ARM runner.
-    runs-on: ${{ github.ref == 'refs/heads/codex/single-egress-compatible-20261223' && 'macos-15' || 'macos-15-intel' }}
+    runs-on: ${{ (github.ref == 'refs/heads/codex/single-egress-compatible-20261223' || github.ref == 'refs/heads/codex/single-egress-hold-20261226') && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -167,7 +169,7 @@ jobs:
   integration:
     name: Real pf integration (disposable VM)
     needs: offline
-    runs-on: ${{ (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ github.ref != 'refs/heads/codex/single-egress-hold-20261226' && (github.ref == 'refs/heads/test/macos-pf-ne-20261217' || startsWith(github.ref, 'refs/heads/codex/single-egress-')) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5

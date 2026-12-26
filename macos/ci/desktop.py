@@ -1,5 +1,6 @@
 """Logged-out, same-exit Desktop smoke test. Never a release or deployment gate."""
 import contextlib
+import ctypes
 import ipaddress
 import json
 import os
@@ -15,9 +16,10 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from netguard import claude, launcher, probes, procs
+from netguard import claude, freeze, launcher, paths, probes, procs
 
 BUNDLE = Path('/Applications/Claude.app')
 CORE = Path('/Applications/FlClash.app/Contents')
@@ -66,7 +68,7 @@ class Target(socketserver.StreamRequestHandler):
             if len(first) != 3 or first[0] != b'CONNECT' or not first[1].endswith(b':443'):
                 return
             host = first[1][:-4].decode('ascii').lower()
-            if host not in (*claude.DOMAINS, TRACE):
+            if self.server.offline.is_set() or host not in (*claude.DOMAINS, TRACE):
                 return
             for _ in range(32):
                 if self.rfile.readline(2048) == b'\r\n':
@@ -85,7 +87,7 @@ class Target(socketserver.StreamRequestHandler):
                         return
                     for src in incoming:
                         chunk = src.recv(32768)
-                        if not chunk:
+                        if not chunk or self.server.offline.is_set():
                             return
                         dst = out if src is self.connection else self.connection
                         dst.sendall(chunk)
@@ -167,6 +169,58 @@ def desktop():
             and row['path'].startswith(str(BUNDLE) + '/')]
 
 
+def user_cpu(pid):
+    # Darwin <sys/resource.h> rusage_info_v0: UUID followed by ten uint64 fields.
+    # A user-time increase requires the main process to run in user space again.
+    data = (ctypes.c_uint64 * 12)()
+    usage = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pid_rusage
+    usage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    usage.restype = ctypes.c_int
+    require(usage(pid, 0, ctypes.byref(data)) == 0, 'read Desktop task time')
+    return data[2]
+
+
+def hold_desktop(app, tmp, upstream):
+    """Real signed app and process manager, simulated grant. No new network request."""
+    require(os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and not ROOT.exists()
+            and os.geteuid() != 0 and upstream.offline.is_set(), 'isolated guest only')
+    mark('signed Desktop process hold with the guest listener offline')
+    launcher.verify_signature(BUNDLE, False)
+    original = procs.current(app.pid)
+    require(original and original['path'] == str(BUNDLE / 'Contents/MacOS/Claude')
+            and original['ppid'] == os.getpid() and original['start']
+            and original['uid'] == original['ruid'] == os.getuid()
+            and procs.stopped_if_same(original) is False, 'original signed Desktop identity')
+    # Scope both the signal inventory and journal to our logged-out VM launch.
+    engine = claude.Engine({'claude_app_paths': [str(BUNDLE)]}, snapshot=desktop)
+    hold = freeze.Hold(engine)
+    with tempfile.TemporaryDirectory(dir=tmp) as work, patch.object(paths, 'STATE', str(Path(work) / 'state.json')):
+        try:
+            count = hold.hold()
+            require(count > 0 and hold.pending() and procs.stopped_if_same(original) is True,
+                    'original Desktop did not stop')
+            try:
+                hold.resume(lambda: False)
+            except freeze.Error:
+                pass
+            else:
+                require(False, 'resumed without fixture authorization')
+            time.sleep(.3)
+            require(procs.stopped_if_same(original) is True and hold.pending(), 'premature Desktop resume')
+            before = user_cpu(app.pid)
+            def allowed():
+                return app.poll() is None and upstream.offline.is_set()
+
+            require(hold.resume(allowed) > 0 and not hold.pending(), 'Desktop resume journal')
+            wait(lambda: procs.stopped_if_same(original) is False and user_cpu(app.pid) > before,
+                 10, 'original Desktop did not run after resume')
+            require(app.poll() is None and procs.current(app.pid) == original, 'Desktop identity changed')
+            print('PASS signed Desktop hold: authorization refusal, same PID and start time, user CPU advanced')
+        finally:
+            if hold.pending():
+                hold.terminate()  # Never leave a stopped fixture behind on a failed assertion.
+
+
 def app_owns(port, pid, source):
     # Confirm the client end of this exact socket independently of proxy-reported metadata.
     rows = private_run(['/usr/sbin/lsof', '-nP', '-a', '-iTCP:' + str(port), '-sTCP:ESTABLISHED', '-Fpn'])
@@ -242,12 +296,15 @@ def exercise(core, port, pid, upstream, tmp):
             print('VM evidence:', ', '.join(sorted(stats)), 'primary relay:', bool(PRIMARY & upstream.confirmed))
         print('PASS signed Desktop or helper TCP pair, FlClash chain and live upstream traffic')
         mark('interrupt only the guest mixed listener and close its connections')
+        upstream.offline.set()
         core.call('listener.stop')
         core.call('connection.closeAll')
         require(private_run(request).returncode == 7, 'proxy did not refuse a new connection')
         online()
         require(app.poll() is None, 'Desktop exited before mismatch')
         print('PASS actual listener down, explicit proxy unavailable, independent HTTPS still works')
+        hold_desktop(app, tmp, upstream)
+        upstream.offline.clear()
         core.call('listener.start')
         require(private_run(request).returncode == 0, 'guest proxy did not recover')
         print('PASS guest proxy HTTPS after restart')
@@ -309,6 +366,7 @@ def main():
             and os.environ.get('GITHUB_RUN_ID') and not ROOT.exists() and not desktop(), STAGE)
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp, Upstream((LOOP, 0), Target) as server:
         server.confirmed = set()
+        server.offline = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         mark('FlClash Core IPC')
         with flclash(tmp, server) as (core, port, pid):

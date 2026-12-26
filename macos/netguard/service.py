@@ -290,6 +290,8 @@ class Service:
                 except snapshots.SnapshotError:
                     # Keep enforcing a previously confirmed isolation. An
                     # unreadable file on its own never authorizes ending apps.
+                    if self.sessions.pending():
+                        blocked = True
                     if not blocked:
                         wait(CLEANUP_EVERY)
                         continue
@@ -724,6 +726,7 @@ class Service:
                 return guard
             self._fast_finding = None
             integ = self.ensure_rules(state) if state["killswitch"] else None
+            self.sessions.validate(state, guard, integ)
             prefer_session = (continuity.eligible(state, guard, self.cfg)
                               and not self._config_error and not self._timeout_recovery)
 
@@ -1219,6 +1222,8 @@ class Service:
         if self._config_error:
             raise UserError(self._config_error)
         integ = self.ensure_rules(state)
+        if not self.sessions.validate(state, guard, integ):
+            raise UserError("暂停期间网络隔离未持续核实，保持锁定")
         if not state["claude_block"] or not state["core_gid"]:
             raise UserError("未能核对当前隔离策略，拒绝解锁")
         findings, obs = self.observe(state, integ, require=True)
@@ -1545,7 +1550,13 @@ class Service:
         self._route_events = route_events
         prev = None
         if forever:
-            if strict.required() or "strict" in self.read_state():
+            try:
+                advanced = strict.required() or "strict" in self.read_state()
+            except snapshots.SnapshotError:
+                if self.sessions.pending():
+                    self.kill_claude()
+                raise
+            if advanced:
                 strict.trip(self, "后台重启，原核验已失效")
             self.start_enforcer()
         while True:
@@ -1750,6 +1761,7 @@ class Service:
         self.reload_config()
         if self._config_error:
             raise UserError(self._config_error)
+        self._require_no_hold(self.read_state())
         gid, original_tun, binding, identity, isolated = self.preflight()
         def unchanged():
             return (self._cfg_stamp == self._config_stamp()
@@ -1773,6 +1785,7 @@ class Service:
         with util.StateLock():
             state = self.read_state()
             self._require_admin_mode(state)
+            self._require_no_hold(state)
             if state["claude_block"] != isolated or state["pending"] or not unchanged():
                 raise UserError("预检期间代理、设置或隔离状态变化，未操作防火墙")
             prev = {k: state.get(k) for k in ("killswitch", "core_gid", "dns_block", "direct",
@@ -1837,6 +1850,10 @@ class Service:
             out("提示：没找到活动的物理网卡，未做直连拦截测试。")
         out("断网保护已开启，出口 %s。直连已被拦截，代理流量正常。" % after)
 
+    def _require_no_hold(self, state):
+        if state.get("session_hold") or self.sessions.pending():
+            raise UserError("有会话暂停中，请先核验并解锁再切换策略")
+
     def set_proxy_down(self, policy, out=print):
         """Switch between "block" (kill switch) and "direct", then re-run enable with its self-test.
 
@@ -1847,6 +1864,7 @@ class Service:
             raise UserError('只能是 block 或 direct')
         with util.StateLock():
             self._require_admin_mode()
+            self._require_no_hold(self.read_state())
             cfg = config.load()
             old = cfg["proxy_down"]
             cfg["proxy_down"] = policy
@@ -1936,6 +1954,7 @@ class Service:
         with util.StateLock():
             self._require_admin_mode()
             guard = self.read_guard()
+            self._require_no_hold(self.read_state())
             guard["enabled"] = bool(enabled)
             policy.advance(guard, [])
             guard.update(last_verified=0, observations={})

@@ -17,6 +17,9 @@ class SessionTests(unittest.TestCase):
         p.egress_ip = p.claude_ip = p.cg["ip"] = self.ip
         svc._killer = None
         self.tree = Mock()
+        retired = patch("netguard.session_hold.held_sockets.prepare", return_value=0)
+        self.prepare = retired.start()
+        self.addCleanup(retired.stop)
         svc.sessions._manager = self.tree
         svc.engine.isolate_now = Mock(return_value=2)
         self.paused = False
@@ -161,6 +164,35 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(self.s.read_guard()["manual_required"])
         self.assertIsNone(self.s._timeout_recovery)
 
+    def test_preexisting_flow_blocks_resume(self):
+        self.lock()
+        self.s.release(out=lambda *_: None)
+        self.prepare.side_effect = RuntimeError("still connected")
+        self.clock.advance(5)
+        self.s.tick()
+        self.assertFalse(state.read_with_grant()[2])
+        self.assertTrue(self.s.read_guard()["lockdown"])
+        self.tree.terminate.assert_called_once()
+        self.tree.resume.assert_not_called()
+
+    def test_renewal_failure_stops_remaining_processes(self):
+        self.lock()
+        self.held()
+        with patch.object(self.s.sessions, "cut", return_value=False):
+            self.s.tick()
+        self.tree.terminate.assert_called_once()
+        self.assertTrue(self.s.read_guard()["manual_required"])
+        self.assertNotIn("session_hold", self.s.read_state())
+
+    def test_held_policy_cannot_change_in_place(self):
+        self.lock()
+        for op in [self.s.enable, lambda: self.s.set_proxy_down("direct"),
+                   lambda: self.s.set_guard(False)]:
+            with self.assertRaises(service.UserError):
+                op()
+            self.held()
+        self.assertEqual(config.load()["proxy_down"], "block")
+
     def test_no_held_permission(self):
         self.lock()
         st, g = state.read()
@@ -178,3 +210,73 @@ class SessionTests(unittest.TestCase):
         t.finish(2, quick.Sample(timed_out=True), False)
         self.assertTrue(t.timeouts_only())
         self.assertFalse(t.consistent(self.ip))
+
+    def deadline(self, returned):
+        evidence = quick.Transfer()
+        evidence.start(1)
+        evidence.start(2)
+        timeout = quick.Sample(timed_out=True, reason="超时")
+        evidence.finish(1, timeout, True)
+        if returned is not None:
+            evidence.finish(2, returned, False)
+
+        def run(*args, stats, **kwargs):
+            stats["deadline_evidence"] = evidence
+            return quick.Sample(reason="超时、核验超时")
+        self.clock.advance(5)
+        with patch.object(quick, "check", side_effect=run):
+            self.assertTrue(self.s.fast_egress_due())
+        with patch.object(self.s, "_review_timeout", side_effect=AssertionError("must isolate first")):
+            self.s.tick()
+        self.held()
+
+    def test_late_timeout_needs_fresh_release_evidence(self):
+        self.deadline(quick.Sample(timed_out=True))
+        for _ in range(2):
+            self.clock.advance(5)
+            self.s.tick()
+            self.assertTrue(self.paused)
+            self.assertFalse(state.read_with_grant()[2])
+        self.assertFalse(self.s.read_state()["claude_block"])
+        self.clock.advance(3)
+        self.s.tick()
+        self.assertFalse(self.paused)
+        self.tree.resume.assert_called_once()
+
+    def test_deadline_with_conflicting_late_result_does_not_resume(self):
+        self.deadline(quick.Sample(ip=self.alt))
+        for _ in range(3):
+            self.clock.advance(5)
+            self.s.tick()
+            self.held()
+
+    def test_deadline_without_second_measurement_does_not_resume(self):
+        self.deadline(None)
+        for _ in range(3):
+            self.clock.advance(4)
+            self.s.tick()
+            self.held()
+
+    def test_expired_multiple_full_timeouts_do_not_extend_grant(self):
+        self.p.claude_ip = None
+        self.p.empty_trace_timeout = True
+        for _ in range(2):
+            self.clock.advance(11)
+            self.s.tick()
+            self.assertFalse(self.s.read_state()["claude_block"])
+            self.assertFalse(state.read_with_grant()[2])
+        self.clock.advance(9)
+        self.s.sessions.enforce()
+        self.s.tick()
+        self.held()
+        self.assertIsNotNone(self.s._timeout_recovery)
+
+    def test_daemon_restart_does_not_inherit_automatic_review(self):
+        self.deadline(quick.Sample(timed_out=True))
+        svc = service.Service(cfg=self.s.cfg, probes=self.p, pf=self.s.pf, clock=self.clock,
+                              engine=self.s.engine, notifier=lambda *args: None)
+        svc.sessions._manager = self.tree
+        for _ in range(4):
+            self.clock.advance(6)
+            svc.tick()
+        self.held()
