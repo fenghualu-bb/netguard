@@ -75,7 +75,65 @@ struct StatusTests {
         precondition(capped.rows.count == 60 && capped.matching(.desktop, query: "160").count == 1)
     }
 
+    // Only inspect plans and fixture text. No Process, PAM file access or authentication.
+    private static func checkAdminInvocations() {
+        let rule = "auth sufficient pam_tid.so"
+        for text in [rule, "# comment\n\n \(rule)\n", "\t# comment\n\tauth\t  sufficient\tpam_tid.so  \n"] {
+            precondition(NGAdminInvocation.configured(text))
+        }
+        for text in ["", " \n\t", "# \(rule)\n", "auth required pam_tid.so",
+                     "auth sufficient pam_tid.so.other", "\(rule) extra",
+                     "\(rule)\n\(rule)", "auth optional other.so\n\(rule)", "\(rule)\naccount required other.so"] {
+            precondition(!NGAdminInvocation.configured(text))
+        }
+
+        let allowed = [
+            ["verify"], ["enable"], ["disable"], ["guard-on"], ["guard-off"], ["isolate"], ["unisolate"],
+            ["drill"], ["strict", "pause"], ["strict", "off"], ["proxy-down", "block"], ["proxy-down", "direct"],
+            ["cleanup", "full"], ["cleanup", "desktop"], ["cleanup", "off"],
+            ["update", "now"], ["update", "enable"], ["update", "disable"],
+            ["whitelist", "import-claudeguard"], ["whitelist", "sync-claudeguard", "192.0.2.1"],
+            ["whitelist", "add", "198.51.100.0/24"], ["whitelist", "remove", "2001:db8:ABCD::1"],
+            ["uninstall"]
+        ]
+        let prefix = ["-k", "-S", "-p", "", "--"]
+        for args in allowed {
+            let command = args == ["uninstall"] ? ["/bin/bash", "/Library/NetGuard/uninstall.sh"] : [ngCLI] + args
+            guard let touch = NGAdminInvocation.make(args, fingerprint: true),
+                  let prompt = NGAdminInvocation.make(args, fingerprint: false) else {
+                preconditionFailure("Missing workbench action \(args)")
+            }
+            precondition(touch.usesFingerprint && touch.executable == "/usr/bin/sudo")
+            precondition(touch.arguments == prefix + command)
+            precondition(!prompt.usesFingerprint && prompt.executable == "/usr/bin/osascript")
+            precondition(prompt.arguments.count == 2 && prompt.arguments[0] == "-e")
+            let script = prompt.arguments[1]
+            precondition(script.contains("with administrator privileges") && command.allSatisfy { script.contains($0) })
+        }
+
+        let denied: [[String]] = [
+            [], [""], ["release"], ["release", "--require-enrolled"], ["recover"], ["strict", "enroll"],
+            ["strict", "on"], ["uninstall", "now"], ["verify", "--extra"], ["proxy-down", "unknown"],
+            ["cleanup", "other"], ["whitelist", "add"], ["whitelist", "import-claudeguard", "192.0.2.1"],
+            ["whitelist", "add", "192.0.2.1", "extra"], ["update", "now", "extra"],
+            ["watch"], ["/bin/bash", "-c", "true"], ["verify\n"], ["verify; true"]
+        ]
+        for fingerprint in [false, true] {
+            for args in denied {
+                precondition(NGAdminInvocation.make(args, fingerprint: fingerprint) == nil, "Accepted \(args)")
+            }
+            for action in ["add", "remove", "sync-claudeguard"] {
+                for value in ["", "   ", "example.invalid", "-n", "192.0.2.1 23", "192.0.2.1\n2",
+                              "192.0.2.1;true", "192.0.2.1'\"", "$(true)", "１９２.０.２.１"] {
+                    let args = ["whitelist", action, value]
+                    precondition(NGAdminInvocation.make(args, fingerprint: fingerprint) == nil, "Accepted \(args)")
+                }
+            }
+        }
+    }
+
     static func main() throws {
+        checkAdminInvocations()
         checkProcessSamples()
         let model = Model(monitor: false)
         let now = Date().timeIntervalSince1970

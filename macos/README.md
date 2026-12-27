@@ -283,9 +283,23 @@ sudo /Library/NetGuard/bin/netguard verify
 使用内核身份核验，不接受其他命令或任意参数。它还核对**发起请求的程序**：必须是已安装的
 `/Applications/NetGuard.app`（root 所有、以 hardened runtime 签名，无法用 `DYLD_INSERT_LIBRARIES` 注入）。
 同一账户下的其他程序（脚本、终端、Codex / Claude Code 等代理）直接运行 `netguard-control release` 会被拒绝，
-需要用 `sudo /Library/NetGuard/bin/netguard release` 并输入密码。剩余风险：已获得“辅助功能”权限的程序可以
+需要通过系统管理员认证。已获得“辅助功能”权限的程序可能
 模拟点击工作台按钮。
-关闭保护、修改白名单、卸载等其他管理员操作仍使用系统密码框。不会保存密码或修改 sudoers。
+关闭保护、修改白名单和卸载等操作仍要求系统管理员认证。NetGuard 不保存密码，不修改 sudoers，也不会自行配置系统认证。
+
+### 用 Touch ID 确认管理操作
+
+如果管理员已经按 macOS 自带的 `sudo_local.template` 单独启用 `pam_tid.so`，工作台会在“维护设置”里显示“优先使用 Touch ID”，默认开启。这个选项只用于 NetGuard。系统的 sudo 指纹配置也适用于其他本地 sudo 命令。自定义认证链继续使用原系统授权方式。
+
+工作台对每个管理操作单独请求系统认证，忽略已有 sudo 缓存，也不更新缓存。取消后不会自动重试或改弹管理员密码框。指纹暂时不可用时，可以主动关闭这个选项后重试。仅刷新、受控启动和菜单“核验并解锁”保持原入口。双击紧急恢复脚本仍由终端进行系统认证。
+
+在本机桌面里经明确授权代操作时，终端或 Codex 可用相同的指纹路径。以下示例只适用于已登记出口且用户明确要求本次解锁的情况。先核对锁定记录，不要用来测试指纹。
+
+```bash
+/usr/bin/sudo -k -S -p '' -- /Library/NetGuard/bin/netguard release --require-enrolled </dev/null
+```
+
+安装或升级时同样可以在核验来源、版本和安装条件后，用上述 sudo 选项执行一次经过审核的安装流程。标准输入关闭，不从聊天、文件或环境变量传递密码。取消或结果不明时先查看状态，再由用户决定是否重试。远程终端、非图形会话或生物识别锁定时，系统可能要求其他认证。
 
 白名单修改（工作台或 `netguard whitelist`）在 10 秒内被后台读取，不需要重启后台。断网保护开启时，
 不能删除最后一个白名单 IP；白名单若被清空（例如手工编辑 config.json），后台会立即锁定 Claude。

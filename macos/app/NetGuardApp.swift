@@ -1,8 +1,7 @@
 // NetGuard for macOS — menu bar icon and workbench window.
 // Built on the user's Mac by install.sh:  xcrun swiftc -O -swift-version 5 -parse-as-library NetGuardApp.swift
 // The app runs as the normal user and only READS /Library/NetGuard/status.json and events.jsonl.
-// Every change goes through /Library/NetGuard/bin/netguard behind the macOS administrator prompt
-// (the equivalent of UAC on Windows).
+// Admin actions use system authentication. Checked release uses the narrow local helper.
 
 import AppKit
 import SwiftUI
@@ -888,6 +887,72 @@ func shellQuote(_ s: String) -> String {
     return sh.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 }
 
+/// Keep admin authentication separate from the existing restricted release helper.
+/// The system verifies the calling user. No app-supplied authorization result,
+/// saved password, cached sudo ticket, third-party executable or automatic retry.
+struct NGAdminInvocation: Equatable {
+    let executable: String
+    let arguments: [String]
+    let usesFingerprint: Bool
+
+    static let preference = "NetGuardPreferTouchID"
+
+    static func configured(_ text: String) -> Bool {
+        let rows = text.split(whereSeparator: { $0.isNewline }).map {
+            $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        }.filter { !$0.isEmpty && !$0[0].hasPrefix("#") }
+        return rows == [["auth", "sufficient", "pam_tid.so"]]
+    }
+
+    static var supported: Bool {
+        let local = "/private/etc/pam.d/sudo_local"
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: local),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.ownerAccountID] as? NSNumber)?.intValue == 0,
+              let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+              mode & 0o022 == 0, let value = try? String(contentsOfFile: local, encoding: .utf8)
+        else { return false }
+        return configured(value)
+    }
+
+    static var preferFingerprint: Bool {
+        UserDefaults.standard.object(forKey: preference) as? Bool ?? true
+    }
+
+    /// No free-form program or command string is accepted. The CLI performs
+    /// the authoritative IP, configuration and state checks after authorization.
+    static func make(_ args: [String], fingerprint: Bool) -> NGAdminInvocation? {
+        let command: [String]
+        switch args {
+        case ["verify"], ["enable"], ["disable"], ["isolate"], ["unisolate"],
+             ["guard-on"], ["guard-off"], ["drill"], ["strict", "off"], ["strict", "pause"],
+             ["cleanup", "desktop"], ["cleanup", "full"], ["cleanup", "off"],
+             ["update", "now"], ["update", "enable"], ["update", "disable"],
+             ["proxy-down", "block"], ["proxy-down", "direct"], ["whitelist", "import-claudeguard"]:
+            command = [ngCLI] + args
+        case ["uninstall"]:
+            command = ["/bin/bash", "/Library/NetGuard/uninstall.sh"]
+        default:
+            guard args.count == 3, args[0] == "whitelist",
+                  ["add", "remove", "sync-claudeguard"].contains(args[1]) else { return nil }
+            let ip = args[2].trimmingCharacters(in: .whitespaces)
+            guard !ip.isEmpty, ip.utf8.count <= 64, ip.contains(".") || ip.contains(":"),
+                  ip.utf8.allSatisfy({ "0123456789abcdefABCDEF.:/".utf8.contains($0) }) else { return nil }
+            command = [ngCLI, "whitelist", args[1], ip]
+        }
+        if fingerprint {
+            return NGAdminInvocation(executable: "/usr/bin/sudo",
+                                     arguments: ["-k", "-S", "-p", "", "--"] + command,
+                                     usesFingerprint: true)
+        }
+        let script = command.map(shellQuote).joined(separator: " ")
+        return NGAdminInvocation(executable: "/usr/bin/osascript",
+                                 arguments: ["-e", "do shell script \"\(script) 2>&1\" with administrator privileges"],
+                                 usesFingerprint: false)
+    }
+}
+
+
 enum WorkbenchPage: String, CaseIterable, Identifiable {
     case overview = "监控台"
     case processes = "进程明细"
@@ -1302,29 +1367,31 @@ final class Model: ObservableObject {
     /// Refresh reads the latest state; the background continues checking every 10 s.
     func refreshStatus() { reload() }
 
-    /// Runs the root CLI through the macOS administrator prompt.
     func admin(_ args: [String], done: ((Bool, String) -> Void)? = nil) {
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/-")
-        for a in args where a.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-            finish(false, "参数含不允许的字符：\(a)", done)
+        guard !busy else { return }
+        let fingerprint = NGAdminInvocation.preferFingerprint && NGAdminInvocation.supported
+        guard let call = NGAdminInvocation.make(args, fingerprint: fingerprint) else {
+            finish(false, "不支持的管理操作或地址格式。", done)
             return
         }
-        adminShell(([ngCLI] + args).map { shellQuote($0) }.joined(separator: " "), done: done)
-    }
-
-    func adminShell(_ command: String, done: ((Bool, String) -> Void)? = nil) {
-        runProcess("/usr/bin/osascript",
-                   ["-e", "do shell script \"\(command) 2>&1\" with administrator privileges"], done: done)
+        runProcess(call.executable, call.arguments, fingerprint: call.usesFingerprint, done: done)
     }
 
     /// Runs a program as the logged-in user (no administrator rights).
-    func runProcess(_ exe: String, _ args: [String], done: ((Bool, String) -> Void)? = nil) {
+    func runProcess(_ exe: String, _ args: [String], fingerprint: Bool = false, done: ((Bool, String) -> Void)? = nil) {
         guard !busy else { return }
         busy = true
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: exe)
             p.arguments = args
+            if fingerprint {
+                // -S can only read EOF. Never supply a password, a terminal
+                // or an askpass program if Touch ID is cancelled/unavailable.
+                p.standardInput = FileHandle.nullDevice
+                p.currentDirectoryURL = URL(fileURLWithPath: "/")
+                p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"]
+            }
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
@@ -1338,6 +1405,10 @@ final class Model: ObservableObject {
                 ok = p.terminationStatus == 0
             } catch {
                 text = "无法启动 \(exe)：\(error)"
+            }
+            if fingerprint && !ok {
+                let hint = "没有自动重试。请先查看当前状态。指纹不可用时，可在维护设置中关闭 Touch ID 后使用系统授权。"
+                text = text.isEmpty ? hint : text + "\n" + hint
             }
             if text.contains("User canceled") || text.contains("(-128)") { text = "已取消（未输入密码）。" }
             DispatchQueue.main.async { self.finish(ok, text.trimmingCharacters(in: .whitespacesAndNewlines), done) }
@@ -1439,7 +1510,7 @@ final class Model: ObservableObject {
 
     func uninstall() {
         if !confirm("卸载 NetGuard？", "会移除断网规则、后台、菜单栏程序和紧急恢复入口，配置与保护记录保留一份副本。卸载后代理断开时可能经真实 IP 联网。") { return }
-        adminShell("/bin/bash /Library/NetGuard/uninstall.sh") { ok, text in
+        admin(["uninstall"]) { ok, text in
             showResult(ok, text)
             if ok { NSApp.terminate(nil) }
         }
@@ -3202,6 +3273,7 @@ struct WhitelistView: View {
 }
 
 struct MaintenanceView: View {
+    @AppStorage(NGAdminInvocation.preference) private var preferFingerprint = true
     @ObservedObject var model: Model
     @Binding var showWizard: Bool
     @AppStorage(appearanceKey) private var appearance = "system"
@@ -3227,6 +3299,16 @@ struct MaintenanceView: View {
                     SettingRow(title: "在 Dock 显示 NetGuard", detail: "角标显示 Claude 进程数。右键可打开明细和置顶窗。", last: true) {
                         Toggle("在 Dock 显示 NetGuard", isOn: Binding(get: { model.dockVisible }, set: model.changeDock))
                             .labelsHidden().toggleStyle(.switch)
+                    }
+                }
+                if NGAdminInvocation.supported {
+                    SettingsGroup(title: "管理操作授权") {
+                        SettingRow(title: "优先使用 Touch ID",
+                                   detail: "每次管理操作单独确认。取消后不会重试。关闭后使用系统管理员授权，核验并解锁仍免密。",
+                                   last: true) {
+                            Toggle("优先使用 Touch ID", isOn: $preferFingerprint)
+                                .labelsHidden().toggleStyle(.switch).disabled(model.busy)
+                        }
                     }
                 }
                 SettingsGroup(title: "保护设置") {

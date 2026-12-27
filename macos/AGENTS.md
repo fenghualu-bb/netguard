@@ -34,8 +34,15 @@ stop only at the few points listed under "When to involve the user".
 
 ## Privileged commands without making the user type commands
 
-You cannot know the password and must not ask for it in chat. Run root commands through the macOS
-administrator dialog; the user only types the password into the system dialog:
+Never request passwords in chat. If the user has opted into Touch ID for sudo and the current Mac
+has Apple's active `pam_tid.so` rule, prefer the system fingerprint prompt for each authorized
+admin action in the local desktop session. Use `/usr/bin/sudo -k -S -p '' --` followed by the verified
+absolute executable and its arguments, with stdin closed (`</dev/null`). Keep the normal checks,
+backups, user consent and exact-target requirements. Do not supply passwords, cache credentials or
+automatically retry a cancelled or uncertain operation. See [Touch ID](README.md#用-touch-id-确认管理操作).
+
+On other Macs, or when the user chooses the password alternative, use the macOS administrator
+dialog. The user only types the password into the system dialog.
 
 ```bash
 osascript -e 'do shell script "bash /Users/<user>/netguard/macos/install.sh 2>&1" with administrator privileges'

@@ -7,9 +7,9 @@ echo "将关闭高级防护与基础断网保护，并解除 NetGuard 的 Claude
 echo "真实 IP 可能暴露。请先退出浏览器和 Claude。若只想暂停高级防护，请关闭此窗口并使用菜单栏的「暂停 15 分钟」。"
 echo "不会改动 FlClash、ClaudeGuard、DNS、系统防火墙配置文件。"
 echo
-echo "请输入本机登录密码后回车（输入时屏幕不显示，这是正常的）："
+echo "请按系统提示用 Touch ID 或管理员密码确认。确认前请核对以上风险。"
 if [ -x /Library/NetGuard/bin/netguard-recover ]; then
-    /usr/bin/sudo /Library/NetGuard/bin/netguard-recover
+    /usr/bin/sudo -k -- /Library/NetGuard/bin/netguard-recover
     result=$?
 elif [ -e /Library/NetGuard/claude-held.json ] || [ -L /Library/NetGuard/claude-held.json ]; then
     echo "发现暂停的 Claude 会话且恢复脚本缺失，未移除任何规则。"
@@ -19,7 +19,7 @@ elif [ -e /Library/NetGuard/strict.required ] || [ -L /Library/NetGuard/strict.r
     result=1
 else
     # NetGuard files are gone but rules might remain: remove only NetGuard's anchor.
-    /usr/bin/sudo /sbin/pfctl -a 'com.apple/zz.NetGuard' -F rules
+    /usr/bin/sudo -k -- /sbin/pfctl -a 'com.apple/zz.NetGuard' -F rules
     result=$?
 fi
 echo
