@@ -1,11 +1,11 @@
 // NetGuard for macOS — menu bar icon and workbench window.
 // Built on the user's Mac by install.sh:  xcrun swiftc -O -swift-version 5 -parse-as-library NetGuardApp.swift
 // The app runs as the normal user and only READS /Library/NetGuard/status.json and events.jsonl.
-// Every change goes through /Library/NetGuard/bin/netguard behind the macOS administrator prompt
-// (the equivalent of UAC on Windows).
+// Admin actions use system authentication. Checked release uses the narrow local helper.
 
 import AppKit
 import SwiftUI
+import IOKit.ps
 
 // Keep the property wrapper on SDKs where @State also names a macro
 // whose compiler plugin ships with Xcode but not Command Line Tools.
@@ -14,6 +14,68 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 let ngRoot = "/Library/NetGuard"
 let ngCLI = "/Library/NetGuard/bin/netguard"
 let recoverCommand = "/Applications/NetGuard 紧急恢复.command"
+
+// A conservative lower bound for the supported macOS releases. Advisory only.
+func clockWarning(at now: TimeInterval) -> String? {
+    guard now < 1_577_836_800 else { return nil }  // 2020-01-01 UTC
+    return "系统日期异常。请在“系统设置 → 通用 → 日期与时间”核对日期和时区。隧道未就绪时自动校时可能受限。离线时可对照可信设备按本机时区校准，再等待出口复核。请保留断网保护。"
+}
+
+func withdrawalWarning(at now: TimeInterval, emergency: Bool) -> String {
+    let risk = emergency
+        ? "紧急恢复会移除 NetGuard 的全部过滤规则并解除 Claude 锁定。真实 IP 可能暴露，请先退出 Claude 和浏览器。"
+        : "关闭断网保护会同时解除 Claude 的锁定与隔离，代理断开时可能暴露真实 IP。"
+    guard clockWarning(at: now) != nil else { return risk }
+    return "系统日期异常，建议先取消。断网时也能在“日期与时间”中对照可信设备按本机时区校准。关闭保护无法纠正系统日期。\n\n" + risk
+}
+
+// A local advisory only. Do not couple battery status to network policy.
+enum PowerNotice: Equatable {
+    case low, critical
+
+    var title: String {
+        self == .critical ? "电量极低，请立即接电" : "正在使用电池，合盖前请接电"
+    }
+    var detail: String {
+        self == .critical ? "请先保存工作。电池接近耗尽，持续运行可能会导致意外关机。"
+                          : "熄屏后，保持唤醒的 Mac 仍会耗电。如需长时间运行，请接好电源并确认充电状态。"
+    }
+
+    static func percentage(_ source: [String: Any]) -> Int? {
+        guard source[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              source[kIOPSIsPresentKey] as? Bool == true,
+              source[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue,
+              source[kIOPSIsChargingKey] as? Bool == false,
+              let current = source[kIOPSCurrentCapacityKey] as? Int,
+              let maximum = source[kIOPSMaxCapacityKey] as? Int,
+              maximum > 0, (0...maximum).contains(current) else { return nil }
+        return Int(100 * Double(current) / Double(maximum))
+    }
+
+    static func readPercentage() -> Int? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef]
+        else { return nil }
+        return sources.compactMap { item -> Int? in
+            guard let data = IOPSGetPowerSourceDescription(info, item)?.takeUnretainedValue()
+                    as? [String: Any] else { return nil }
+            return percentage(data)
+        }.min()
+    }
+
+    // Hysteresis prevents a fluctuating estimate from repeating the alert.
+    static func next(_ percent: Int?, previous: PowerNotice?) -> PowerNotice? {
+        guard let percent, (0...100).contains(percent) else { return nil }
+        if percent <= 10 || (previous == .critical && percent <= 12) { return .critical }
+        if percent <= 30 || (previous != nil && percent <= 32) { return .low }
+        return nil
+    }
+}
+
+// Do not replay a future cleanup timestamp as a new incident.
+func freshCleanup(at: TimeInterval, now: TimeInterval) -> Bool {
+    at > 0 && at <= now && now - at < 60
+}
 
 // MARK: - Data (every field optional: an unexpected value must never blank the whole UI)
 
@@ -888,6 +950,72 @@ func shellQuote(_ s: String) -> String {
     return sh.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 }
 
+/// Keep admin authentication separate from the existing restricted release helper.
+/// The system verifies the calling user. No app-supplied authorization result,
+/// saved password, cached sudo ticket, third-party executable or automatic retry.
+struct NGAdminInvocation: Equatable {
+    let executable: String
+    let arguments: [String]
+    let usesFingerprint: Bool
+
+    static let preference = "NetGuardPreferTouchID"
+
+    static func configured(_ text: String) -> Bool {
+        let rows = text.split(whereSeparator: { $0.isNewline }).map {
+            $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        }.filter { !$0.isEmpty && !$0[0].hasPrefix("#") }
+        return rows == [["auth", "sufficient", "pam_tid.so"]]
+    }
+
+    static var supported: Bool {
+        let local = "/private/etc/pam.d/sudo_local"
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: local),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.ownerAccountID] as? NSNumber)?.intValue == 0,
+              let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+              mode & 0o022 == 0, let value = try? String(contentsOfFile: local, encoding: .utf8)
+        else { return false }
+        return configured(value)
+    }
+
+    static var preferFingerprint: Bool {
+        UserDefaults.standard.object(forKey: preference) as? Bool ?? true
+    }
+
+    /// No free-form program or command string is accepted. The CLI performs
+    /// the authoritative IP, configuration and state checks after authorization.
+    static func make(_ args: [String], fingerprint: Bool) -> NGAdminInvocation? {
+        let command: [String]
+        switch args {
+        case ["verify"], ["enable"], ["disable"], ["isolate"], ["unisolate"],
+             ["guard-on"], ["guard-off"], ["drill"], ["strict", "off"], ["strict", "pause"],
+             ["cleanup", "desktop"], ["cleanup", "full"], ["cleanup", "off"],
+             ["update", "now"], ["update", "enable"], ["update", "disable"],
+             ["proxy-down", "block"], ["proxy-down", "direct"], ["whitelist", "import-claudeguard"]:
+            command = [ngCLI] + args
+        case ["uninstall"]:
+            command = ["/bin/bash", "/Library/NetGuard/uninstall.sh"]
+        default:
+            guard args.count == 3, args[0] == "whitelist",
+                  ["add", "remove", "sync-claudeguard"].contains(args[1]) else { return nil }
+            let ip = args[2].trimmingCharacters(in: .whitespaces)
+            guard !ip.isEmpty, ip.utf8.count <= 64, ip.contains(".") || ip.contains(":"),
+                  ip.utf8.allSatisfy({ "0123456789abcdefABCDEF.:/".utf8.contains($0) }) else { return nil }
+            command = [ngCLI, "whitelist", args[1], ip]
+        }
+        if fingerprint {
+            return NGAdminInvocation(executable: "/usr/bin/sudo",
+                                     arguments: ["-k", "-S", "-p", "", "--"] + command,
+                                     usesFingerprint: true)
+        }
+        let script = command.map(shellQuote).joined(separator: " ")
+        return NGAdminInvocation(executable: "/usr/bin/osascript",
+                                 arguments: ["-e", "do shell script \"\(script) 2>&1\" with administrator privileges"],
+                                 usesFingerprint: false)
+    }
+}
+
+
 enum WorkbenchPage: String, CaseIterable, Identifiable {
     case overview = "监控台"
     case processes = "进程明细"
@@ -923,6 +1051,7 @@ struct VerificationResult: Identifiable {
 }
 
 final class Model: ObservableObject {
+    @Published var powerNotice: PowerNotice?
     @Published var status: NGStatus?
     @Published var decodeError: String?
     @Published var events: [NGEvent] = []
@@ -998,11 +1127,12 @@ final class Model: ObservableObject {
 
     /// On-screen alert after a cleanup (from ClaudeExitGuard): no notification permission needed.
     private func announceCleanup() {
-        guard let c = status?.claude?.last_cleanup, let at = c.at, at > lastCleanupSeen else { return }
-        let fresh = Date().timeIntervalSince1970 - at < 60
+        let now = Date().timeIntervalSince1970
+        guard let c = status?.claude?.last_cleanup, let at = c.at, at > 0, at <= now,
+              at > lastCleanupSeen || lastCleanupSeen > now else { return }
         lastCleanupSeen = at
         UserDefaults.standard.set(at, forKey: "lastCleanupSeen")
-        if fresh { showCleanupPanel(c) }
+        if freshCleanup(at: at, now: now) { showCleanupPanel(c) }
     }
 
     /// Direct mode with the proxy off: Claude is isolated on purpose and lifts itself later.
@@ -1302,29 +1432,31 @@ final class Model: ObservableObject {
     /// Refresh reads the latest state; the background continues checking every 10 s.
     func refreshStatus() { reload() }
 
-    /// Runs the root CLI through the macOS administrator prompt.
     func admin(_ args: [String], done: ((Bool, String) -> Void)? = nil) {
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/-")
-        for a in args where a.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-            finish(false, "参数含不允许的字符：\(a)", done)
+        guard !busy else { return }
+        let fingerprint = NGAdminInvocation.preferFingerprint && NGAdminInvocation.supported
+        guard let call = NGAdminInvocation.make(args, fingerprint: fingerprint) else {
+            finish(false, "不支持的管理操作或地址格式。", done)
             return
         }
-        adminShell(([ngCLI] + args).map { shellQuote($0) }.joined(separator: " "), done: done)
-    }
-
-    func adminShell(_ command: String, done: ((Bool, String) -> Void)? = nil) {
-        runProcess("/usr/bin/osascript",
-                   ["-e", "do shell script \"\(command) 2>&1\" with administrator privileges"], done: done)
+        runProcess(call.executable, call.arguments, fingerprint: call.usesFingerprint, done: done)
     }
 
     /// Runs a program as the logged-in user (no administrator rights).
-    func runProcess(_ exe: String, _ args: [String], done: ((Bool, String) -> Void)? = nil) {
+    func runProcess(_ exe: String, _ args: [String], fingerprint: Bool = false, done: ((Bool, String) -> Void)? = nil) {
         guard !busy else { return }
         busy = true
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: exe)
             p.arguments = args
+            if fingerprint {
+                // -S can only read EOF. Never supply a password, a terminal
+                // or an askpass program if Touch ID is cancelled/unavailable.
+                p.standardInput = FileHandle.nullDevice
+                p.currentDirectoryURL = URL(fileURLWithPath: "/")
+                p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"]
+            }
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
@@ -1338,6 +1470,10 @@ final class Model: ObservableObject {
                 ok = p.terminationStatus == 0
             } catch {
                 text = "无法启动 \(exe)：\(error)"
+            }
+            if fingerprint && !ok {
+                let hint = "没有自动重试。请先查看当前状态。指纹不可用时，可在维护设置中关闭 Touch ID 后使用系统授权。"
+                text = text.isEmpty ? hint : text + "\n" + hint
             }
             if text.contains("User canceled") || text.contains("(-128)") { text = "已取消（未输入密码）。" }
             DispatchQueue.main.async { self.finish(ok, text.trimmingCharacters(in: .whitespacesAndNewlines), done) }
@@ -1410,7 +1546,7 @@ final class Model: ObservableObject {
             if confirm("开启断网保护？", "会先预检代理和出口，加载规则后再次自检。任一项失败会自动恢复。请先关闭浏览器和 Claude。") {
                 admin(["enable"])
             }
-        } else if confirm("关闭断网保护？", "关闭后代理一旦断开，流量可能经真实 IP 发出；同时会解除 Claude 的锁定与隔离（不做检查）。") {
+        } else if confirm("关闭断网保护？", withdrawalWarning(at: Date().timeIntervalSince1970, emergency: false)) {
             admin(["disable"])
         }
     }
@@ -1439,7 +1575,7 @@ final class Model: ObservableObject {
 
     func uninstall() {
         if !confirm("卸载 NetGuard？", "会移除断网规则、后台、菜单栏程序和紧急恢复入口，配置与保护记录保留一份副本。卸载后代理断开时可能经真实 IP 联网。") { return }
-        adminShell("/bin/bash /Library/NetGuard/uninstall.sh") { ok, text in
+        admin(["uninstall"]) { ok, text in
             showResult(ok, text)
             if ok { NSApp.terminate(nil) }
         }
@@ -2672,6 +2808,18 @@ struct OverviewView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if let warning = clockWarning(at: Date().timeIntervalSince1970) {
+                    Label(warning, systemImage: "clock.badge.exclamationmark")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                        .card(tint: .orange)
+                }
+                if let power = model.powerNotice {
+                    Label(power.title + "。" + power.detail, systemImage: "battery.25")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                        .card(tint: power == .critical ? .red : .orange)
+                }
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 14) {
                         ProcessCard(model: model, sample: sample).frame(minWidth: 345)
@@ -3202,6 +3350,7 @@ struct WhitelistView: View {
 }
 
 struct MaintenanceView: View {
+    @AppStorage(NGAdminInvocation.preference) private var preferFingerprint = true
     @ObservedObject var model: Model
     @Binding var showWizard: Bool
     @AppStorage(appearanceKey) private var appearance = "system"
@@ -3227,6 +3376,16 @@ struct MaintenanceView: View {
                     SettingRow(title: "在 Dock 显示 NetGuard", detail: "角标显示 Claude 进程数。右键可打开明细和置顶窗。", last: true) {
                         Toggle("在 Dock 显示 NetGuard", isOn: Binding(get: { model.dockVisible }, set: model.changeDock))
                             .labelsHidden().toggleStyle(.switch)
+                    }
+                }
+                if NGAdminInvocation.supported {
+                    SettingsGroup(title: "管理操作授权") {
+                        SettingRow(title: "优先使用 Touch ID",
+                                   detail: "每次管理操作单独确认。取消后不会重试。关闭后使用系统管理员授权，核验并解锁仍免密。",
+                                   last: true) {
+                            Toggle("优先使用 Touch ID", isOn: $preferFingerprint)
+                                .labelsHidden().toggleStyle(.switch).disabled(model.busy)
+                        }
                     }
                 }
                 SettingsGroup(title: "保护设置") {
@@ -3308,7 +3467,7 @@ struct MaintenanceView: View {
                     }
                     SettingRow(title: "紧急恢复", detail: "移除 NetGuard 的全部规则并关闭断网保护。没有网络时也可以双击“应用程序”里的“NetGuard 紧急恢复”。") {
                         Button("紧急恢复…") {
-                            if confirm("执行紧急恢复？", "会移除 NetGuard 的全部 pf 规则并关闭断网保护。只在断网且无法恢复时使用。") {
+                            if confirm("执行紧急恢复？", withdrawalWarning(at: Date().timeIntervalSince1970, emergency: true)) {
                                 NSWorkspace.shared.open(URL(fileURLWithPath: recoverCommand))
                             }
                         }
@@ -3842,6 +4001,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
     var window: NSWindow?
     var monitorPanel: NSPanel?
+    private var powerSource: CFRunLoopSource?
+    private var noticePanel: NSPanel?
+    private var activeNotice: String?
     var compactMenu: Bool { UserDefaults.standard.bool(forKey: compactMenuKey) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -3856,10 +4018,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if UserDefaults.standard.bool(forKey: showDockKey) { setDockVisible(true) }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wokeUp(_:)),
                                                            name: NSWorkspace.didWakeNotification, object: nil)
+        powerSource = IOPSNotificationCreateRunLoopSource({ _ in
+            DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.readPower() }
+        }, nil)?.takeRetainedValue()
+        if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes) }
+        readPower()
         updateIcon()
     }
 
-    @objc func wokeUp(_ note: Notification) { model.reload() }
+    func applicationWillTerminate(_ notification: Notification) {
+        if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
+    }
+
+    private func readPower() {
+        let next = PowerNotice.next(PowerNotice.readPercentage(), previous: model.powerNotice)
+        guard model.powerNotice != next else { return }
+        model.powerNotice = next
+        updateIcon()
+    }
+
+    @objc func wokeUp(_ note: Notification) {
+        readPower()
+        model.reload()
+    }
+
+    // One non-activating panel per change. The menu remains available after
+    // dismissal; closing it never affects a lockdown or authorization.
+    private func presentNotice(_ text: String?) {
+        guard text != activeNotice else { return }
+        activeNotice = text
+        noticePanel?.close()
+        noticePanel = nil
+        guard let text, let frame = NSScreen.main?.visibleFrame else { return }
+        let content = NSHostingView(rootView: Label(text, systemImage: "exclamationmark.triangle")
+            .font(.callout).fixedSize(horizontal: false, vertical: true)
+            .padding(14).frame(width: min(380, frame.width - 24), alignment: .leading))
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: content.fittingSize),
+                            styleMask: [.titled, .closable, .nonactivatingPanel, .utilityWindow],
+                            backing: .buffered, defer: false)
+        panel.title = "NetGuard"
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.contentView = content
+        panel.setFrameTopLeftPoint(NSPoint(x: frame.maxX - panel.frame.width - 12, y: frame.maxY - 12))
+        panel.orderFrontRegardless()
+        noticePanel = panel
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18) { [weak self, weak panel] in
+            if self?.noticePanel === panel { panel?.close(); self?.noticePanel = nil }
+        }
+    }
 
     func setDockVisible(_ enabled: Bool) {
         guard NSApp.setActivationPolicy(enabled ? .regular : .accessory) else { return }
@@ -3882,6 +4090,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateIcon() {
         guard let button = item.button else { return }
+        let notice = clockWarning(at: Date().timeIntervalSince1970)
+            ?? model.powerNotice.map { $0.title + "。" + $0.detail }
+        presentNotice(notice)
         let o = model.indicator
         let symbol = model.lockCause == nil ? o.symbol : "lock.shield.fill"
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "NetGuard")
@@ -3895,6 +4106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.contentTintColor = o == .ok ? nil : NSColor(model.displayColor)
         let count = sample.count == nil ? "进程数未知" : "\(sample.countText) 个进程"
         let description = "NetGuard · Claude \(count) · \(sample.desktopLabel)\n\(model.badge) · \(model.summaryTitle)"
+            + (notice.map { "\n" + $0 } ?? "")
         button.toolTip = description + (sample.checked == nil ? "" : "\n进程采样 \(fmtTime(sample.checked))")
         button.setAccessibilityLabel(description)
         let badge: String? = model.dockVisible ? sample.countText : nil
@@ -3910,6 +4122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
         header.view = host
         menu.addItem(header)
+        if clockWarning(at: Date().timeIntervalSince1970) != nil {
+            menu.addItem(withTitle: "系统日期异常，请检查“日期与时间”", action: nil, keyEquivalent: "")
+        }
+        if let power = model.powerNotice {
+            menu.addItem(withTitle: power.title, action: nil, keyEquivalent: "")
+        }
         menu.addItem(.separator())
         addMenuItem("打开监控台", symbol: "square.grid.2x2", action: #selector(openOverview), key: "1", to: menu)
         addMenuItem("查看进程明细", symbol: "waveform.path.ecg", action: #selector(openProcesses), key: "2", to: menu)
@@ -4051,12 +4269,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func releaseLockdown() { model.releaseWithoutPassword() }
     @objc func refreshNow() { model.refreshStatus() }
     @objc func recoverNow() {
-        if confirm("执行紧急恢复？", "会移除 NetGuard 的全部 pf 规则并关闭断网保护。") {
+        if confirm("执行紧急恢复？", withdrawalWarning(at: Date().timeIntervalSince1970, emergency: true)) {
             NSWorkspace.shared.open(URL(fileURLWithPath: recoverCommand))
         }
     }
     @objc func quitApp() { NSApp.terminate(nil) }
 }
+
+#if NETGUARD_UI_TESTS
+extension AppDelegate {
+    @MainActor static func testGuestPanels() {
+        let env = ProcessInfo.processInfo.environment
+        precondition(env["GITHUB_ACTIONS"] == "true" && env["RUNNER_ENVIRONMENT"] == "github-hosted")
+        precondition(env["RUNNER_OS"] == "macOS" && !FileManager.default.fileExists(atPath: ngRoot))
+        _ = NSApplication.shared
+        let app = AppDelegate()
+        precondition(NSScreen.main != nil)
+        let power = PowerNotice.next(26, previous: nil)!
+        let warning = clockWarning(at: 197_164_800)!
+        for text in [power.title + "。" + power.detail, PowerNotice.critical.title, warning] {
+            let prior = app.noticePanel
+            app.presentNotice(text)
+            guard let panel = app.noticePanel, let content = panel.contentView else {
+                preconditionFailure("missing notice")
+            }
+            precondition(panel.isVisible && !panel.isKeyWindow && panel !== prior)
+            precondition(prior?.isVisible != true && content.frame.width > 100 && content.frame.height > 20)
+            precondition(content.fittingSize.height <= content.frame.height + 1)
+            app.presentNotice(text)
+            precondition(app.noticePanel === panel)
+        }
+        let old = app.noticePanel
+        app.presentNotice(nil)
+        precondition(app.noticePanel == nil && old?.isVisible == false)
+        print("PASS guest panels: battery, clock reset, layout, deduplication and dismissal")
+    }
+}
+#endif
 
 #if !NETGUARD_UI_TESTS
 @main

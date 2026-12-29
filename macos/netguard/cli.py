@@ -6,7 +6,7 @@ import sys
 import time
 
 from . import VERSION, config, events, paths, policy, state as snapshots, strict, util
-from .service import Service, UserError
+from .service import GRACE_SECONDS, Service, UserError
 
 ROOT_COMMANDS = {"strict", "strict-watch", "enable", "disable", "release", "guard-on", "guard-off", "isolate", "unisolate",
                  "recover", "watch", "verify", "refresh", "whitelist", "drill", "proxy-down", "cleanup"}
@@ -24,11 +24,17 @@ def _fmt_time(ts):
 
 
 def print_status(status, out=print):
-    status = policy.status_view(status, time.time())
+    now = time.time()
+    # The supported macOS releases all postdate 2020. Advisory only.
+    if now < 1_577_836_800:
+        out("系统日期异常，请核对“系统设置 → 通用 → 日期与时间”。"
+            "代理隧道未就绪时，断网保护可能限制自动校时。"
+            "离线时可对照可信设备按本机时区校准，再等待出口复核。请保留断网保护。")
+    status = policy.status_view(status, now)
     if not status:
         out("还没有状态文件：NetGuard 后台可能没有运行（sudo launchctl print system/com.netguard.daemon）。")
         return 1
-    age = int(time.time() - status.get("updated_at", 0))
+    age = now - status.get("updated_at", 0)
     guard = status.get("guard") or {}
     phase = status.get("phase")
     label = {"initializing": "等待首次核验", "protected": "核验通过", "unverified": "出口待核验",
@@ -50,7 +56,9 @@ def print_status(status, out=print):
         ks = "已开启且完整" if status.get("killswitch_complete") else "已开启但不完整！"
     else:
         ks = "未开启"
-    out("NetGuard %s（状态 %d 秒前更新%s）" % (status.get("version"), age, "，可能已停止" if age > 60 else ""))
+    age_text = ("状态时间晚于系统时间，等待重新核验" if age < 0 else
+                "状态 %d 秒前更新%s" % (age, "，可能已停止" if age > 60 else ""))
+    out("NetGuard %s（%s）" % (status.get("version"), age_text))
     out("  断网保护：%s   pf=%s 锚点引用=%s 规则 %s 条 token=%s" % (
         ks, integ.get("pf_enabled"), integ.get("main_anchor_ref"), integ.get("rule_count"), integ.get("token_live")))
     out("  自动防护：%s   锁定：%s%s" % ("开" if guard.get("enabled") else "关",
@@ -110,7 +118,7 @@ def print_status(status, out=print):
             out("    ClaudeGuard 单独测到的出口 %s 不在其白名单" % cg["ip"])
     if obs.get("exempt_others"):
         out("  注意：%s 与 FlClash 内核共用放行身份联网" % "、".join(obs["exempt_others"]))
-    if guard.get("grace_until") and guard["grace_until"] > time.time():
+    if guard.get("grace_until") and 0 < guard["grace_until"] - now <= GRACE_SECONDS:
         out("  开机/登录/唤醒宽限期至 %s（期间中危异常不锁定）" % _fmt_time(guard["grace_until"]))
     findings = guard.get("last_findings") or []
     out("  当前异常：" + ("；".join(findings) if findings else "无"))

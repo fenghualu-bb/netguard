@@ -4,6 +4,12 @@
 
 macOS 与 Windows 独立编号。以下日期按源码提交或预发行日期记录。ClaudeGuard 的镜像使用单独的标签。
 
+## 未发布 · macOS
+
+- 系统日期异常时提供离线校时提示。检测到时钟回退后重新核验出口、隔离地址表和代理权限，校时跳变不会单独触发唤醒宽限期。
+- 菜单应用在使用内置电池且电量降至 30% 和 10% 时分级提醒，接电后撤下。不会改动休眠或自动校时设置。
+- 对配置了系统 Touch ID 的 Mac，管理操作可通过指纹确认，并保留系统密码选项。恢复入口提示解除保护的风险。
+
 ## macOS 2.1.0-dev-mac · 2026-12-26
 
 **预发行 · 源码**　[发布说明](https://github.com/fenghualu-bb/netguard/releases/tag/v2.1.0-dev-mac) · [与上一版比较](https://github.com/fenghualu-bb/netguard/compare/v2.0.0-dev-mac...v2.1.0-dev-mac) · [安装与升级](macos/README.md#安装)

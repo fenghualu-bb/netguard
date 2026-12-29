@@ -14,7 +14,7 @@ def send(probes, title, message, key=None, every=300):
     """Show a notification in the console user's session; throttled per key."""
     key = key or (title + message)
     now = time.time()
-    if now - _last.get(key, 0) < every:
+    if key in _last and 0 <= now - _last[key] < every:
         return False
     user = probes.console_user()
     if not user:

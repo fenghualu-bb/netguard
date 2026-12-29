@@ -232,7 +232,9 @@ def main():
             assert re.fullmatch("[0-9a-f]{32}", report[2])
             row = procs.current(child.pid)
             assert row and row["uid"] == user.pw_uid and row["start"]
-            assert Path(row["path"]).resolve() == chrome.resolve()
+            # A path alias is acceptable only for the very same executable.
+            assert os.path.samefile(row["path"], chrome), (
+                "Unexpected browser executable: " + Path(row["path"]).name)
             current = (row["pid"], row["start"])
             if identity is None:
                 identity, page_id = current, report[2]

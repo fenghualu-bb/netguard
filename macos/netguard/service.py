@@ -491,7 +491,7 @@ class Service:
                         state.get("iso_tun") != self.probes.tun_interface() or
                         state.get("iso_identity") != self.inspector().identity() or
                         state.get("iso_binding") != self.probes.tun_binding(state.get("iso_tun")) or
-                        self.clock() - self._claude_table["at"] >= CLAUDE_TABLE_EVERY):
+                        not 0 <= self.clock() - self._claude_table["at"] < CLAUDE_TABLE_EVERY):
                     self.fill_claude_table(state, reloaded=not integ.get("table_match"))
                     self.write_state(state)
                     integ = self.integrity(state)
@@ -578,7 +578,10 @@ class Service:
             if key not in keys:
                 del self._first_seen[key]
         for key in keys:
-            self._first_seen.setdefault(key, now)
+            if self._first_seen.setdefault(key, now) > now:
+                # A persistent path fault must not gain a new repair window
+                # on rollback, even if the clock is corrected on the next tick.
+                self._first_seen[key] = now - CLAUDE_PATH_SETTLE
         return [x for x in findings
                 if x["key"] != "claude_path" or now - self._first_seen[x["key"]] >= CLAUDE_PATH_SETTLE]
 
@@ -591,8 +594,11 @@ class Service:
         login = self.probes.login_time(user[1])
         if login:
             anchors.append(float(login))
-        anchor = max(anchors)
-        return {"active": now - anchor < GRACE_SECONDS, "until": anchor + GRACE_SECONDS,
+        # A timestamp from before a clock rollback may now be in the future.
+        # Ignore it without masking a legitimate recent login or wake.
+        anchor = max((at for at in anchors if 0 < at <= now), default=0)
+        return {"active": anchor > 0 and now - anchor < GRACE_SECONDS,
+                "until": anchor + GRACE_SECONDS if anchor else 0,
                 "anchor": int(anchor), "reason": "开机 / 登录 / 唤醒"}
 
     # ------------------------------------------------------------------ watch
@@ -637,7 +643,7 @@ class Service:
         if not state.get("killswitch") or not state.get("core_gid") or state.get("direct"):
             return
         now = self.clock()
-        if now - self._last_exempt_check < EXEMPT_CHECK_EVERY:
+        if 0 <= now - self._last_exempt_check < EXEMPT_CHECK_EVERY:
             obs["exempt_others"] = sorted(self._exempt_seen)
             return
         self._last_exempt_check = now
@@ -1304,9 +1310,12 @@ class Service:
 
     def _enforce_block(self):
         killed = self.kill_claude()
-        if killed and self.clock() - self._last_kill_event > 60:
+        if not killed:
+            return killed
+        now = self.clock()
+        if not 0 <= now - self._last_kill_event <= 60:
             events.add("kill", "隔离期间结束了 %d 个重新启动的 Claude 进程" % killed)
-            self._last_kill_event = self.clock()
+            self._last_kill_event = now
         return killed
 
     def write_status(self):
@@ -1458,14 +1467,26 @@ class Service:
             reason = "核验出错"
         return events.finding("unverified", "快速核验未能确认 Claude 出口（%s），保持隔离" % reason)
 
+    def _clock_rolled_back(self, now, previous=None):
+        # A future fast-check stamp would suppress probes until the old date.
+        # Route the rollback through normal invalidation and a full check.
+        if now < self._last_fast or (previous is not None and now < previous):
+            self._last_fast = now
+            self._path_changed = True
+            return True
+        return False
+
     def fast_egress_due(self):
         """Cheap exit re-check between full checks. True = run a full check now.
 
         Only while protection could still act: guard on, not locked, Claude not isolated.
         """
-        if self.clock() - self._last_fast < EGRESS_FAST:
+        now = self.clock()
+        if self._clock_rolled_back(now):
+            return True
+        if now - self._last_fast < EGRESS_FAST:
             return False
-        self._last_fast = self.clock()
+        self._last_fast = now
         self.reload_config()
         version = recheck.revision()
         state, guard, issued = snapshots.read_with_grant()
@@ -1549,6 +1570,7 @@ class Service:
     def watch(self, forever=True, route_events=None):
         self._route_events = route_events
         prev = None
+        prev_elapsed = None
         if forever:
             try:
                 advanced = strict.required() or "strict" in self.read_state()
@@ -1561,10 +1583,18 @@ class Service:
             self.start_enforcer()
         while True:
             start = self.clock()
-            if prev and start - prev > 60:
-                self.resume_at = start  # slept: restart the grace period
-                self._path_changed = True
-            prev = start
+            # On macOS CLOCK_MONOTONIC includes sleep and ignores date changes.
+            # Never turn an NTP step into a new post-wake grace period.
+            elapsed_at_start = time.clock_gettime(time.CLOCK_MONOTONIC)
+            self._clock_rolled_back(start, prev)
+            if prev is not None:
+                wall_gap = start - prev
+                elapsed_gap = elapsed_at_start - prev_elapsed
+                if wall_gap > 60 or elapsed_gap > 60:
+                    self._path_changed = True
+                    if elapsed_gap > 60 and abs(wall_gap - elapsed_gap) <= 2:
+                        self.resume_at = start
+            prev, prev_elapsed = start, elapsed_at_start
             try:
                 self.tick()
             except Exception as exc:
