@@ -167,6 +167,27 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(self.s.read_guard()["manual_required"])
         self.assertIsNone(self.s._timeout_recovery)
 
+    def test_control_release_uses_full_sample_across_process_boundary(self):
+        self.lock()
+        # The release caller and the already running sampler share disk
+        # state but no Python attributes or in-memory resample flag.
+        cli = service.Service(cfg=self.s.cfg, probes=self.p, pf=self.s.pf, clock=self.clock, engine=self.s.engine)
+        cli.sessions._manager = self.tree
+        cli.release(out=lambda *_: None)
+        self.assertTrue(cli._resample)
+        self.assertFalse(self.s._resample)
+        self.assertFalse(state.read_with_grant()[2])
+        self.clock.advance(4)
+        with patch.object(self.p, "quick_trace", return_value=quick.Sample(timed_out=True)) as quick_trace:
+            self.assertTrue(self.s.fast_egress_due())
+            quick_trace.assert_not_called()
+            self.assertIsNone(self.s._fast_finding)
+            self.s.tick()
+        self.tree.resume.assert_called_once()
+        self.tree.terminate.assert_not_called()
+        self.assertTrue(state.read_with_grant()[2])
+        self.assertEqual(self.s.read_guard()["triggers"], 1)
+
     def test_wait_before_release_does_not_lift_pf_or_terminate(self):
         self.lock()
         original = self.s.read_guard()

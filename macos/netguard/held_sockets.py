@@ -168,13 +168,21 @@ def before_release(manager, seconds=2.0):
     reads so the watchdog can keep enforcing the stop. Never signal here.
     The sampler checks every descriptor again before publishing a TUN grant.
     """
-    until = time.monotonic() + seconds
-    while manager.pending():
+    def snapshot():
         with freeze._locked(manager.engine):
             _require(not freeze._maintenance())
             held, changing = freeze._read()
             _require(not changing)
-            _, reason = _inspect(held, manager.engine)
+            return held
+
+    until = time.monotonic() + seconds
+    while manager.pending():
+        held = snapshot()
+        # A separate daemon may need the journal every 250 ms. Never hold
+        # it across libproc I/O. If the cohort changed, discard the result.
+        _, reason = _inspect(held, manager.engine)
+        if held != snapshot():
+            reason = "unreadable"
         if not reason:
             return
         if time.monotonic() >= until:

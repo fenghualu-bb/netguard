@@ -205,6 +205,28 @@ class PrepareTests(unittest.TestCase):
         self.assertNotIn("sensitive detail", str(pending.exception))
         self.engine.sender.assert_not_called()
 
+    def test_scan_does_not_block_watchdog_or_accept_changed_journal(self):
+        from contextlib import contextmanager
+        active = []
+
+        @contextmanager
+        def enter(_):
+            active.append(1)
+            try:
+                yield
+            finally:
+                active.pop()
+
+        def sockets(_):
+            self.assertFalse(active)
+            return False
+        self.context.side_effect = enter
+        self.sockets.side_effect = sockets
+        self.read.side_effect = [(self.held, False), ({10: self.main}, False)]
+        with self.assertRaises(hs.Waiting):
+            hs.before_release(self.manager, seconds=0)
+        self.engine.sender.assert_not_called()
+
     def test_live_socket_cannot_hide_a_changed_process(self):
         self.sockets.side_effect = lambda _: True
         self.stopped.side_effect = [True, True, False]

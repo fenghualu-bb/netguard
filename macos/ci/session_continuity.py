@@ -228,7 +228,11 @@ def main():
         paused(True)
         svc.release(out=lambda *_: None)
         assert events.read()[-1]["type"] == "release_pending"
+        svc._resample = False  # Emulate a separate workbench release process.
         clock.advance(4)
+        with patch.object(pr, "quick_trace", return_value=timeout) as veto_only:
+            assert svc.fast_egress_due() and svc._fast_finding is None
+            veto_only.assert_not_called()
         with patch.object(held_sockets, "prepare", side_effect=held_sockets.Waiting("mixed")):
             svc.tick()
         paused(True)

@@ -1541,6 +1541,11 @@ class Service:
         wl = self.cfg["whitelist"]
         if not guard["enabled"] or guard["lockdown"] or not wl or state["claude_block"]:
             return False
+        # A control request runs in another process. Its _resample flag is
+        # not visible here. The committed hold is the cross-process handoff:
+        # no launch grant, no cached TUN baseline, no veto-only quick probe.
+        if state.get("session_hold") and not issued:
+            return True
         tun = self.probes.tun_interface()
         if not tun or self.probes.route_interface() != tun:
             if self.direct_on(state):
