@@ -615,6 +615,10 @@ enum StrictAction: String {
     }
 }
 
+enum SessionRecovery {
+    case checking, waiting
+}
+
 struct NGStatus: Decodable {
     var strict: NGStrict?
     private var egressReview: EgressReview?
@@ -748,6 +752,7 @@ struct NGStatus: Decodable {
 
     /// A partial secondary DNS report is a warning, independent of the daemon's launch decision.
     var authorizationIssue: String? {
+        if sessionHold == true || sessionWaiting == true { return "暂停的会话尚未恢复" }
         if !proxyVerified { return "代理或 TUN 路由未确认" }
         if direct == true && directCheck?.primaryVerified != true { return directSummary.text }
         if status_version != 2 || flow_authorized == nil { return "尚未收到新连接授权状态" }
@@ -759,6 +764,24 @@ struct NGStatus: Decodable {
 
     func ready(at now: Double) -> Bool {
         strictConfigured ? strictState(at: now) == .active : baseReady(at: now)
+    }
+
+    /// A release can clear the lock before the next TUN check. The CLI's
+    /// status write has no process sample and may report a count of zero.
+    /// Only a live, consistent snapshot identifies a recovery in progress.
+    func sessionRecovery(at now: Double) -> SessionRecovery? {
+        guard status_version == 2, sessionHold == true, flow_authorized == false,
+              let stamp = updatedAt, stamp > 0, stamp <= now, now - stamp < 30,
+              rulesVerified, guardInfo?.enabled == true, guardInfo?.check_error == nil,
+              !strictConfigured, direct == false, directCheck?.anomaly != true else { return nil }
+        if sessionWaiting == true {
+            guard phase == "isolated", claudeBlock == true, guardInfo?.lockdown == true,
+                  Set(guardInfo?.reason_codes ?? []).isSubset(of: ["unverified", "session_waiting"]) else { return nil }
+            return .waiting
+        }
+        guard phase == "initializing" || phase == "unverified",
+              claudeBlock == false, guardInfo?.lockdown == false else { return nil }
+        return .checking
     }
 
     private func baseReady(at now: Double) -> Bool {
@@ -841,6 +864,8 @@ struct NGStatus: Decodable {
     var quick_checks: [NGQuick]?
     var sessionHold: Bool?
     var sessionCount: Int?
+    var sessionWaiting: Bool?
+    var sessionWaitReason: String?
     var timeoutRecovery: Int?
     var timeoutReviewUntil: Double?
     var desktopContinuity: Bool?
@@ -854,6 +879,8 @@ struct NGStatus: Decodable {
         case proxyDown = "proxy_down"
         case sessionHold = "session_hold"
         case sessionCount = "session_count"
+        case sessionWaiting = "session_waiting"
+        case sessionWaitReason = "session_wait_reason"
         case timeoutRecovery = "timeout_recovery"
         case timeoutReviewUntil = "timeout_review_until"
         case desktopContinuity = "desktop_continuity"
@@ -918,7 +945,8 @@ let eventNames: [String: String] = [
     "trigger": "触发保护", "suspect": "发现异常", "recovered": "已恢复", "release": "解除锁定",
     "release_refused": "解除被拒", "grace": "宽限暂缓", "config": "设置", "isolate": "隔离 Claude",
     "unisolate": "解除隔离", "rules_restored": "规则恢复", "rollback": "自动回滚", "recover": "紧急恢复",
-    "session_resumed": "会话已恢复", "hold_failed": "暂停未确认",
+    "release_pending": "等待会话恢复", "session_waiting": "旧连接待确认",
+    "session_resumed": "会话已恢复", "session_network": "回收网络辅助进程", "hold_failed": "暂停未确认",
     "kill": "结束 Claude", "guard_error": "检查出错", "info": "信息", "dns_relaxed": "放行局域网 DNS",
     "exempt": "放行身份被占用", "cleanup": "清理 Claude 残留", "anthropic_moved": "主站地址变化",
 ]
@@ -1158,8 +1186,12 @@ final class Model: ObservableObject {
         return count
     }
 
+    var sessionRecovery: SessionRecovery? {
+        status?.sessionRecovery(at: Date().timeIntervalSince1970)
+    }
+
     var timeoutProgress: Int? {
-        guard let s = status, s.phase == "isolated", lockCause == .timeout || lockCause == .missing,
+        guard let s = status, s.sessionWaiting != true, s.phase == "isolated", lockCause == .timeout || lockCause == .missing,
               s.claudeBlock == true, s.flow_authorized == false, s.rulesVerified,
               s.directCheck?.anomaly != true, s.guardInfo?.check_error == nil,
               s.guardInfo?.manual_required != true, let step = s.timeoutRecovery,
@@ -1211,6 +1243,8 @@ final class Model: ObservableObject {
         guard overall != .stale else { return overall.word }
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
         if strictState == .blocked { return "已请求阻断" }
+        if sessionRecovery == .waiting { return "仍在隔离" }
+        if sessionRecovery == .checking { return "恢复核验中" }
         if heldCount != nil { return "会话已暂停" }
         if timeoutProgress != nil { return "隔离复核中" }
         if reviewingDNS { return "主站解析待复核" }
@@ -1269,6 +1303,13 @@ final class Model: ObservableObject {
         if !s.rulesVerified || g.check_error != nil || s.phase == "degraded" {
             return "保持隔离，先完成自检并确认保护规则完整。"
         }
+        if sessionRecovery == .waiting {
+            let reason = s.sessionWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)) ?? ""
+            return (reason.isEmpty ? "旧连接状态未确认" : reason) + "。会话仍暂停，可点“核验并解锁”重试。"
+        }
+        if sessionRecovery == .checking {
+            return "正在复核隧道和旧连接。会话尚未恢复，请等待。"
+        }
         if let n = heldCount {
             let text = "已暂停 \(n) 个 Claude 相关进程。"
             if let step = timeoutProgress { return text + "仍在隔离，原出口复核 \(step)/2。核验通过并取得新授权后恢复。" }
@@ -1304,7 +1345,7 @@ final class Model: ObservableObject {
         if strictState == .blocked { return .bad }
         if strictState == .unknown { return .stale }
         if s.phase == "protected" && !s.verificationFresh(at: Date().timeIntervalSince1970) { return .stale }
-        if s.phase == "isolated" && age >= 30 { return .stale }
+        if (s.phase == "isolated" || s.sessionHold == true || s.sessionWaiting == true) && age >= 30 { return .stale }
         if s.phase == "unverified" && s.continuityPending == true && s.guardInfo?.lockdown != true &&
             s.claudeBlock != true && !s.checksFresh(at: Date().timeIntervalSince1970) { return .stale }
         if s.directCheck?.anomaly == true { return .bad }
@@ -1324,6 +1365,7 @@ final class Model: ObservableObject {
         if overall == .stale { return "上次验证已过期，正在等待可信出口" }
         if s.directCheck?.anomaly == true { return s.directSummary.text }
         if s.wantedKillswitch == true && !s.rulesVerified { return "断网保护未完整核验" }
+        if sessionRecovery != nil { return resolution }
         if s.phase == "initializing" { return "等待首次完整核验" }
         if proxyOffIsolation { return "代理已断开：Claude 已隔离，其他程序可直连" }
         if heldCount != nil || timeoutProgress != nil { return resolution }
@@ -1360,6 +1402,8 @@ final class Model: ObservableObject {
         if status?.directCheck?.anomaly == true { return "Claude 主站地址异常" }
         if status?.phase == "degraded" { return "保护未完整核验" }
         if strictState == .blocked { return "已请求阻断整机公网" }
+        if sessionRecovery == .waiting { return "会话暂停 · 旧连接待确认" }
+        if sessionRecovery == .checking { return "正在检查会话恢复条件" }
         if status?.phase == "initializing" { return "正在核验保护" }
         if status?.guardInfo?.check_error != nil { return "后台核验异常" }
         if reviewingDNS { return (reviewDetail ?? "出口未确认") + " · 暂停启动" }
@@ -1425,8 +1469,12 @@ final class Model: ObservableObject {
     // NETGUARD_LOCAL_RELEASE_V1
     /// The local root helper accepts only release and retains all original checks.
     func releaseWithoutPassword() {
-        guard strictState != .blocked && strictState != .unknown else { return }
-        runProcess("/Library/NetGuard/bin/netguard-control", ["release"])
+        guard !busy, status?.guardInfo?.lockdown == true, strictState != .blocked && strictState != .unknown else { return }
+        runProcess("/Library/NetGuard/bin/netguard-control", ["release"]) { ok, text in
+            // A zero exit status only acknowledges the release request.
+            // Show progress in the live workbench instead of a modal success.
+            if !ok { showResult(false, text) }
+        }
     }
 
     /// Refresh reads the latest state; the background continues checking every 10 s.
@@ -2276,6 +2324,10 @@ func chainNodes(_ s: NGStatus?, overall: Overall) -> [ChainNode] {
         claude = ("状态待核实", .neutral)
     } else if strict == .blocked {
         claude = ("已请求阻断", .bad)
+    } else if s?.sessionRecovery(at: now) == .waiting {
+        claude = ("暂停 · 仍隔离", .warn)
+    } else if s?.sessionRecovery(at: now) == .checking {
+        claude = ("恢复核验中", .warn)
     } else if s?.guardInfo?.lockdown == true {
         claude = ("已锁定", .bad)
     } else if s?.claudeBlock == true {
@@ -2703,7 +2755,7 @@ struct LockPanel: View {
             if let first = g?.reasons?.first, !first.isEmpty {
                 Text(first).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
-            if cause == .timeout || cause == .missing {
+            if model.sessionRecovery != .waiting && (cause == .timeout || cause == .missing) {
                 Text(cause == .timeout ? "出口核验超时，已预防性锁定。仅凭超时无法判断出口 IP 是否变化。"
                                        : "未能确认出口，已预防性锁定。仅凭这次检查无法判断出口 IP 是否变化。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -3172,6 +3224,7 @@ struct RecordsView: View {
 
     var filtered: [NGEvent] {
         let keep: Set<String> = ["trigger", "release", "release_refused", "rollback", "recover", "rules_restored",
+                                 "release_pending", "session_waiting", "session_resumed", "session_network", "hold_failed",
                                  "config", "dns_relaxed", "exempt", "isolate", "unisolate", "cleanup", "anthropic_moved"]
         let selected = filter == "all" ? model.events : model.events.filter {
             if filter == "process" { return $0.type == "cleanup" || $0.type == "kill" }
@@ -3845,7 +3898,7 @@ struct MenuHeader: View {
         if model.strictState == .blocked || model.strictState == .unknown {
             Text(model.strictState == .blocked ? "请查看监控台的旧版出口限制。恢复网络可能改变出口，现有 Claude 锁定保留。" : model.strictState.message)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-        } else if model.overall == .stale || model.lockCause != nil || model.reviewingTimeout || model.checkingContinuity {
+        } else if model.overall == .stale || model.lockCause != nil || model.reviewingTimeout || model.checkingContinuity || model.sessionRecovery != nil {
             Text(model.overall == .stale ? model.headline : model.resolution)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         } else {
@@ -4139,7 +4192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if model.canLaunchClaude {
             addMenuItem("核验并启动 Claude", symbol: "play.shield", action: #selector(launchClaude), to: menu)
         }
-        if s?.guardInfo?.lockdown == true && model.strictState != .blocked && model.strictState != .unknown {
+        if !model.busy && s?.guardInfo?.lockdown == true && model.strictState != .blocked && model.strictState != .unknown {
             addMenuItem("核验并解锁…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
         addMenuItem("保护记录", symbol: "list.bullet.rectangle", action: #selector(openRecords), key: "3", to: menu)

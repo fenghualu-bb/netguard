@@ -17,6 +17,22 @@ class Error(RuntimeError):
     pass
 
 
+# These codes describe a stalled read or real socket, never a permission.
+# They contain no address, executable name, arguments or descriptor number.
+WAIT = {"cli": "Claude Code 的旧连接仍在",
+        "desktop": "桌面会话的旧连接仍在",
+        "mixed": "桌面版和 Claude Code 的旧连接仍在",
+        "unreadable": "暂时无法读全旧连接状态"}
+
+
+class Waiting(Error, freeze.Error):
+    """The entire journal is still safely stopped, but not ready to resume."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(WAIT[code])
+
+
 # <sys/proc_info.h>. ci/held_sockets_vm.py asserts these offsets using the SDK.
 PROC_PIDLISTFDS = 1
 PROX_FDTYPE_SOCKET = 2
@@ -119,6 +135,53 @@ def _gone(row):
     return procs.stopped_if_same(row) is None
 
 
+def _inspect(held, engine):
+    """A socket failure can delay recovery only with verified ownership and stops."""
+    workers, live = [], set()
+    unreadable = False
+    for row in held.values():
+        stopped = procs.stopped_if_same(row)
+        if stopped is None:
+            continue
+        _require(stopped)
+        try:
+            active = _sockets(row["pid"])
+        except (Error, OSError):
+            # Never mistake a short libproc read for an empty fd table.
+            unreadable = True
+        else:
+            if active:
+                if _worker(row, held, engine):
+                    workers.append(row)
+                else:
+                    live.add(row["origin"])
+        _require(procs.stopped_if_same(row))
+    reason = ("unreadable" if unreadable else "mixed" if len(live) > 1
+              else next(iter(live), None))
+    return workers, reason
+
+
+def before_release(manager, seconds=2.0):
+    """Read-only, while *both* PF isolation and the original lock still apply.
+
+    CLI and watch can be different processes. Drop the journal lock between
+    reads so the watchdog can keep enforcing the stop. Never signal here.
+    The sampler checks every descriptor again before publishing a TUN grant.
+    """
+    until = time.monotonic() + seconds
+    while manager.pending():
+        with freeze._locked(manager.engine):
+            _require(not freeze._maintenance())
+            held, changing = freeze._read()
+            _require(not changing)
+            _, reason = _inspect(held, manager.engine)
+        if not reason:
+            return
+        if time.monotonic() >= until:
+            raise Waiting(reason)
+        time.sleep(.10)
+
+
 def _check(manager):
     held, changing = freeze._read()
     _require(not changing)
@@ -126,22 +189,11 @@ def _check(manager):
     # extend the grant's lifetime or accept a still-writable half-close.
     until = time.monotonic() + .55
     while True:
-        workers = []
-        live = False
-        for row in held.values():
-            stopped = procs.stopped_if_same(row)
-            if stopped is None:
-                continue
-            _require(stopped)
-            if _sockets(row["pid"]):
-                if _worker(row, held, manager.engine):
-                    workers.append(row)
-                else:
-                    live = True
-            _require(procs.stopped_if_same(row))
-        if not live:
+        workers, reason = _inspect(held, manager.engine)
+        if not reason:
             break
-        _require(time.monotonic() < until)
+        if time.monotonic() >= until:
+            raise Waiting(reason)
         time.sleep(.025)
 
     if not workers:
@@ -167,7 +219,7 @@ def _check(manager):
 
 def prepare(manager):
     """Under the service's session mutex, before publishing a new grant.
-    Any error requires the existing hard-isolation fallback, never SIGCONT.
+    A verified stop can wait under isolation. Never SIGCONT on an error.
     """
     try:
         if not manager.pending():
@@ -175,5 +227,7 @@ def prepare(manager):
         with freeze._locked(manager.engine):
             _require(not freeze._maintenance())
             return _check(manager)
+    except Waiting:
+        raise
     except (freeze.Error, OSError) as exc:
         raise Error("无法确认暂停进程的连接状态，继续隔离") from exc

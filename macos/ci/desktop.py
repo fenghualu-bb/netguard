@@ -370,6 +370,7 @@ def main():
             and os.environ.get('GITHUB_REF') in (
                 'refs/heads/test/macos-pf-ne-20261217',
                 'refs/heads/codex/clock-acceptance-20261229',
+                'refs/heads/codex/session-reliability-20261228',
                 'refs/heads/codex/single-egress-hold-20261226',
                 'refs/heads/codex/single-egress-session-20261226',
                 'refs/heads/codex/single-egress-compatible-20261223')

@@ -3,7 +3,7 @@ import hashlib
 import unittest
 from unittest.mock import Mock, patch
 from fakes import make_service
-from netguard import config, freeze, policy, quick, service, state, strict
+from netguard import config, events, freeze, held_sockets, policy, quick, service, state, strict
 
 
 class SessionTests(unittest.TestCase):
@@ -17,6 +17,9 @@ class SessionTests(unittest.TestCase):
         p.egress_ip = p.claude_ip = p.cg["ip"] = self.ip
         svc._killer = None
         self.tree = Mock()
+        scan = patch("netguard.held_sockets.before_release", return_value=None)
+        self.scan = scan.start()
+        self.addCleanup(scan.stop)
         retired = patch("netguard.session_hold.held_sockets.prepare", return_value=0)
         self.prepare = retired.start()
         self.addCleanup(retired.stop)
@@ -163,6 +166,73 @@ class SessionTests(unittest.TestCase):
         self.tree.terminate.assert_called_once()
         self.assertTrue(self.s.read_guard()["manual_required"])
         self.assertIsNone(self.s._timeout_recovery)
+
+    def test_wait_before_release_does_not_lift_pf_or_terminate(self):
+        self.lock()
+        original = self.s.read_guard()
+        self.scan.side_effect = held_sockets.Waiting("cli")
+        with patch.object(self.s, "apply_rules", side_effect=AssertionError("premature PF change")):
+            for _ in range(2):
+                with self.assertRaisesRegex(service.UserError, "旧连接仍在"):
+                    self.s.release(out=lambda *_: None)
+        self.held()
+        status = self.s.write_status()
+        self.assertTrue(status["session_waiting"])
+        self.assertFalse(status["flow_authorized"])
+        self.assertEqual(status["guard"]["triggers"], original["triggers"])
+        self.assertEqual(status["guard"]["since"], original["since"])
+        self.assertEqual([e["type"] for e in events.read() if e["type"].startswith("session")],
+                         ["session_waiting"])
+        self.prepare.assert_not_called()
+        self.scan.side_effect = None
+        messages = []
+        self.s.release(out=messages.append)
+        self.assertIn("尚未恢复", messages[0])
+        self.assertEqual(events.read()[-1]["type"], "release_pending")
+        self.assertFalse(state.read_with_grant()[2])
+        self.assertTrue(self.paused)
+        self.clock.advance(4)
+        self.s.tick()
+        self.assertEqual([e["type"] for e in events.read()[-2:]], ["session_resumed", "release"])
+        self.assertFalse(self.paused)
+        self.assertTrue(state.read_with_grant()[2])
+
+    def test_late_active_socket_reinstalls_original_isolation_without_killing(self):
+        self.lock()
+        count = self.s.read_guard()["triggers"]
+        self.s.release(out=lambda *_: None)
+        self.prepare.side_effect = held_sockets.Waiting("mixed")
+        self.clock.advance(4)
+        self.s.tick()
+        self.held()
+        self.assertTrue(self.s.read_guard()["manual_required"])
+        self.assertTrue(self.s.write_status()["session_waiting"])
+        self.assertEqual(self.s.read_guard()["triggers"], count)
+        self.assertEqual(events.read()[-1]["type"], "session_waiting")
+        self.prepare.side_effect = None
+        self.s.release(out=lambda *_: None)
+        self.clock.advance(4)
+        self.s.tick()
+        self.tree.resume.assert_called_once()
+        self.tree.terminate.assert_not_called()
+
+    def test_late_wait_with_lost_isolation_still_forces_hard_containment(self):
+        self.lock()
+        self.s.release(out=lambda *_: None)
+        self.prepare.side_effect = held_sockets.Waiting("unreadable")
+        self.clock.advance(4)
+        with patch.object(self.s.sessions, "cut", return_value=False):
+            self.s.tick()
+        self.tree.terminate.assert_called_once()
+        self.assertFalse(state.read_with_grant()[2])
+        self.assertFalse(self.s.write_status().get("session_waiting"))
+
+    def test_socket_wait_cannot_extend_verification_lifetime(self):
+        self.lock()
+        self.scan.side_effect = lambda *_: self.clock.advance(31)
+        with self.assertRaisesRegex(service.UserError, "核验条件发生变化"):
+            self.s.release(out=lambda *_: None)
+        self.held()
 
     def test_preexisting_flow_blocks_resume(self):
         self.lock()

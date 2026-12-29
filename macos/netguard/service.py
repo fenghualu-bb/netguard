@@ -19,8 +19,8 @@ import time
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
 from . import egress_review, strict, continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
-from . import session_hold
-from .inspection import Inspector
+from . import freeze, held_sockets, session_hold
+from .inspection import Inspector, enrolled_exit
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
 
@@ -905,6 +905,12 @@ class Service:
             return False
         if grant:
             changed = self.inspector().confirm_path(obs)
+            pinned = enrolled_exit(self.cfg, state)
+            if ((pinned is not None or obs.get("claude_pinned"))
+                    and (not pinned or obs.get("claude_egress") != pinned)):
+                changed.append(events.finding("exit_changed", "发布前未能确认 Claude 原登记出口"))
+            elif pinned:
+                state["claude_pin_required"] = True
             if self._config_stamp() != self._cfg_stamp or not policy.fresh(obs["checked_at"], self.clock()):
                 changed.append(events.finding("unverified", "设置变化或出口核验过期"))
             if review and (changed or not review.valid() or review.remaining() <= 0):
@@ -959,6 +965,9 @@ class Service:
 
         def valid():
             nonlocal last_integrity
+            if retry_empty and strict.target(self.cfg) != candidate.exit_ip:
+                reject("复核期间登记出口发生变化", "exit_changed")
+                return False
             if (self._direct.pending or not self._recheck_current(candidate)
                     or not policy.fresh(guard["last_verified"], self.clock())):
                 reject("出口复核期间配置、解析或授权变化")
@@ -977,8 +986,9 @@ class Service:
                 return False
             return True
 
+        retry_empty = session_hold.supported(self, state) and strict.target(self.cfg) == candidate.exit_ip
         review = recheck.SessionReview(candidate, guard["last_verified"], self.clock,
-                                      self.probes, self.cfg, valid)
+                                      self.probes, self.cfg, valid, retry_empty=retry_empty)
         if (review.remaining() < 1 or not tun or (previous.get("flclash") or {}).get("mode") != "global"
                 or not candidate.same_path(previous)):
             return "invalid"
@@ -1211,7 +1221,8 @@ class Service:
         except UserError:
             events.add("release_refused", "最终核验未通过，保持隔离，请手动复核")
             return False
-        self.notify("NetGuard：已解除临时隔离", "原出口已恢复并通过完整核验。Claude 不会自动启动。")
+        if not state.get("session_hold"):
+            self.notify("NetGuard：已解除临时隔离", "原出口已恢复并通过完整核验。Claude 不会自动启动。")
         return True
 
     def _release_checked(self, state, guard, kind, message, *, retry=None, enrolled=None):
@@ -1219,6 +1230,11 @@ class Service:
         The on-disk state keeps enforcing isolation until verified commit.
         """
         self._require_admin_mode(state, release=kind == "release")
+        pinned = enrolled_exit(self.cfg, state)
+        if pinned is not None:
+            if not pinned or (enrolled is not None and enrolled != pinned):
+                raise UserError("登记出口缺失或已变更，保持锁定")
+            enrolled = pinned
         if state.get("session_hold"):
             enrolled = strict.target(self.cfg)
             if not enrolled or not session_hold.supported(self, state):
@@ -1259,9 +1275,26 @@ class Service:
                 events.add("release_refused", "解除被拒绝，保持隔离", findings)
             raise UserError("仍有异常，保持隔离：" + "；".join(guard["last_findings"]))
 
+        if state.get("session_hold") and self.sessions.pending():
+            # Do not open the browser path while another suspended client
+            # still holds an old connection. This never extends a grant.
+            try:
+                held_sockets.before_release(self.sessions.manager())
+            except held_sockets.Waiting as exc:
+                self.sessions.waiting(state, guard, exc)
+                raise UserError(str(exc) + "，保留隔离与会话，稍后可再次核验并解锁。") from None
+            except (held_sockets.Error, freeze.Error, OSError):
+                raise UserError("暂停状态无法确认，保留原隔离，请检查守护进程。") from None
+            if (not policy.verified(obs, self.clock()) or self._cfg_stamp != self._config_stamp()
+                    or strict.target(self.cfg) != enrolled or not self.integrity(state)["complete"]
+                    or not self.token_live() or self.inspector().confirm_path(obs)
+                    or not self.sessions.validate(state, guard, integ)
+                    or (retry and not self._recheck_current(retry))):
+                raise UserError("等待旧连接时核验条件发生变化，保留隔离")
         self._require_admin_mode(state, release=kind == "release")
         target = dict(state, claude_block=False)
         released = dict(guard)
+        released.pop("session_wait", None)
         policy.clear(released)
         released["last_verified"] = obs["checked_at"]
         try:
@@ -1299,6 +1332,9 @@ class Service:
         # no TUN baseline and no grant yet. Give the first full TUN sample
         # priority over quick checks for every in-daemon recovery path.
         self._resample = True
+        if state.get("session_hold"):
+            message = "登记出口核验通过，正在检查旧连接，暂停的会话尚未恢复。"
+            kind = "release_pending"
         events.add("release" if kind == "auto" else kind, message)
         util.log(message, kind)
 
@@ -1350,6 +1386,10 @@ class Service:
         if state.get("session_hold") and not (error or issued or self.sessions.broken):
             details["session_hold"] = True
             details["session_count"] = self.sessions.count
+            wait = guard.get("session_wait")
+            if (state["claude_block"] and guard["lockdown"] and isinstance(wait, str)
+                    and wait in held_sockets.WAIT and integ.get("complete") and integ.get("token_live")):
+                details.update(session_waiting=True, session_wait_reason=held_sockets.WAIT[wait])
         if "timeout_review_until" in state and not (error or issued or state["claude_block"]):
             details["timeout_review_until"] = state["timeout_review_until"]
         retry = self._timeout_recovery
@@ -1434,7 +1474,12 @@ class Service:
             # A different allowed node also invalidates the current decision.
             # Don't wait for a slow peer before returning that veto.
             previous = obs.get("claude_egress")
-            allowed = [previous] if config.ip_in_whitelist(previous, whitelist) else whitelist
+            pinned = enrolled_exit(self.cfg, state)
+            if ((pinned is not None or obs.get("claude_pinned"))
+                    and (not pinned or (previous and previous != pinned))):
+                return events.finding("exit_changed", "快速核验未能确认 Claude 原登记出口")
+            expected = pinned or previous
+            allowed = [expected] if config.ip_in_whitelist(expected, whitelist) else whitelist
             # Keep the short legacy schedule for direct/continuity policies.
             shared = (not self.direct_on(state) and self.cfg["proxy_down"] == "block")
             result = quick.check(attempt, allowed, still_valid=still_valid, stats=stats, rescue=True,
@@ -1444,6 +1489,9 @@ class Service:
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
                 return events.finding("egress_claude", "快速核验发现 Claude 出口不在白名单")
+            if ((pinned and result.ip and result.ip != pinned)
+                    or enrolled_exit(self.cfg, state) != pinned):
+                return events.finding("exit_changed", "快速核验发现 Claude 出口与原登记地址不一致")
             if not result.ip:
                 reason = result.reason
             elif ((not initializing and obs.get("policy_key") != policy.config_key(self.cfg))
@@ -1732,6 +1780,11 @@ class Service:
             return "取不到claude.ai 出口"
         if not config.ip_in_whitelist(ip, self.cfg["whitelist"]):
             return "claude.ai 出口 %s 不在白名单" % ip
+        # During a policy transition the old state can still carry direct=True.
+        # Check against the proposed configuration before applying its rules.
+        pinned = enrolled_exit(self.cfg, dict(self.read_state(), direct=False))
+        if pinned is not None and ip != pinned:
+            return "Claude 出口与原登记地址不一致或登记无效"
         return None
 
     def direct_canary(self, probe=None):
@@ -1978,7 +2031,7 @@ class Service:
                                       enrolled=enrolled)
             else:
                 self._release_checked(state, guard, "release", "检查全部通过，已解除自动防护锁定")
-        out("已解除锁定，等待新的隧道核验后恢复暂停的进程。" if state.get("session_hold") else "已解除锁定，Claude 可以重新打开。")
+        out("登记出口核验通过，正在检查旧连接，暂停的会话尚未恢复。" if state.get("session_hold") else "已解除锁定，Claude 可以重新打开。")
 
     def set_guard(self, enabled, out=print):
         with util.StateLock():

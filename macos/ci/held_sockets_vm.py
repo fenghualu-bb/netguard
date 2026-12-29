@@ -86,10 +86,20 @@ def run(root, runner):
             assert manager.hold() == 1
             assert procs.stopped_if_same(row)
             if mode != "empty":
+                # Both CLI-side preflight and daemon-side final gate see a
+                # real live stream. Neither can grant, signal or lose the PID.
+                for _ in range(2):
+                    try:
+                        held_sockets.before_release(manager, seconds=0)
+                    except held_sockets.Waiting as exc:
+                        assert exc.code == "cli", exc.code
+                        assert procs.stopped_if_same(row) and manager.count() == 1
+                    else:
+                        raise AssertionError("old socket passed release preflight")
                 try:
                     held_sockets.prepare(manager)
-                except held_sockets.Error:
-                    assert procs.stopped_if_same(row) and manager.count() == 1
+                except held_sockets.Waiting as exc:
+                    assert exc.code == "cli" and procs.stopped_if_same(row) and manager.count() == 1
                 else:
                     raise AssertionError("live old socket accepted")
             if mode == "udp":
@@ -99,6 +109,7 @@ def run(root, runner):
             if mode == "relay":
                 peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 peer.close()
+            held_sockets.before_release(manager)
             assert held_sockets.prepare(manager) == 0
             assert manager.resume(lambda: True) == 1 and procs.stopped_if_same(row) is False
             assert not manager.pending() and child.poll() is None

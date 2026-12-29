@@ -4,7 +4,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from fakes import Clock, FakeProbes, make_service
+from fakes import Clock, FakeProbes, make_service, use_temp_root
 from netguard import config, policy, probes, quick, state
 from netguard.inspection import Inspector
 
@@ -15,6 +15,7 @@ OTHER = "192.0.2.57"
 
 class ParallelInspection(unittest.TestCase):
     def setUp(self):
+        use_temp_root(self)
         self.cfg = config.validate(dict(whitelist=[GOOD], exit_check="claude", require_claudeguard=False))
         self.p = FakeProbes(self.cfg)
         self.clock = Clock()

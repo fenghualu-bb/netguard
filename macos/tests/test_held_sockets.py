@@ -188,6 +188,30 @@ class PrepareTests(unittest.TestCase):
             hs.prepare(self.manager)
         self.sockets.assert_not_called()
 
+    def test_preflight_keeps_live_connections_isolated_without_side_effects(self):
+        self.held[10]["origin"] = "cli"
+        self.sockets.side_effect = lambda pid: pid == 10
+        with self.assertRaises(hs.Waiting) as busy:
+            hs.before_release(self.manager, seconds=0)
+        self.assertEqual(busy.exception.code, "cli")
+        self.engine.sender.assert_not_called()
+        self.save.assert_not_called()
+
+    def test_incomplete_descriptor_read_never_authorizes_even_when_stopped(self):
+        self.sockets.side_effect = OSError("sensitive detail")
+        with self.assertRaises(hs.Waiting) as pending:
+            hs.prepare(self.manager)
+        self.assertEqual(pending.exception.code, "unreadable")
+        self.assertNotIn("sensitive detail", str(pending.exception))
+        self.engine.sender.assert_not_called()
+
+    def test_live_socket_cannot_hide_a_changed_process(self):
+        self.sockets.side_effect = lambda _: True
+        self.stopped.side_effect = [True, True, False]
+        with self.assertRaises(hs.Error) as error:
+            hs.prepare(self.manager)
+        self.assertNotIsInstance(error.exception, hs.Waiting)
+
     def test_relay_reset_before_timeout_preserves_cli(self):
         self.held.pop(11)
         self.main.update(origin="cli", path="/tmp/fixture/claude")

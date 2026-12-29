@@ -597,6 +597,49 @@ struct StatusTests {
         try expect(.bad, held.merging(["session_count": 0]) { _, v in v }, guardChanges: timeout)
         precondition(model.heldCount == nil)
 
+        // The control helper can return before the sampler grants new flows.
+        // A zero count in that CLI snapshot is not a session recovery.
+        for phase in ["initializing", "unverified"] {
+            let transition: [String: Any] = ["session_hold": true, "session_count": 0, "phase": phase,
+                                            "flow_authorized": false, "observations": [:],
+                                            "last_event": ["type": "release_pending", "ts": now]]
+            try expect(.warn, transition, guardChanges: ["last_check": 0])
+            precondition(model.sessionRecovery == .checking && model.badge == "恢复核验中")
+            precondition(model.headline.contains("尚未恢复") && !model.headline.contains("解锁"))
+            precondition(chainNodes(model.status, overall: .warn).last?.detail == "恢复核验中")
+            try expect(.stale, transition.merging(["updated_at": now - 31]) { _, v in v })
+            precondition(model.sessionRecovery == nil)
+        }
+        var waiting = held
+        waiting["session_waiting"] = true
+        waiting["session_wait_reason"] = "仍有可用的旧连接。"
+        waiting["timeout_recovery"] = 1
+        for count in [0, 3] {
+            waiting["session_count"] = count
+            try expect(.bad, waiting, guardChanges: timeout)
+            precondition(model.sessionRecovery == .waiting && model.badge == "仍在隔离")
+            precondition(model.summaryTitle.contains("旧连接") && model.timeoutProgress == nil)
+            precondition(model.resolution.contains("仍有可用的旧连接。会话仍暂停"))
+            precondition(model.headline.contains("核验并解锁") && !model.headline.contains("自动解锁"))
+            precondition(model.exitVerdict.tone != .ok && !model.canLaunchClaude)
+        }
+        waiting.removeValue(forKey: "session_wait_reason")
+        try expect(.bad, waiting, guardChanges: ["lockdown": true, "reason_codes": ["session_waiting"]])
+        precondition(model.resolution.contains("旧连接状态未确认"))
+        try expect(.bad, waiting, guardChanges: ["lockdown": true, "reason_codes": ["egress_claude"]])
+        precondition(model.sessionRecovery == nil && model.summaryTitle == "出口不在白名单")
+        try expect(.bad, waiting.merging(["killswitch_complete": false]) { _, v in v }, guardChanges: timeout)
+        precondition(model.sessionRecovery == nil && model.headline.contains("断网保护"))
+        try expect(.stale, waiting.merging(["updated_at": now - 31]) { _, v in v }, guardChanges: timeout)
+        precondition(model.sessionRecovery == nil && model.heldCount == nil)
+        for flag in ["session_hold", "session_waiting"] {
+            try expect(.warn, [flag: true])
+            precondition(!model.canLaunchClaude && model.sessionRecovery == nil)
+        }
+        // Historical events alone must not drive the action buttons or current status.
+        try expect(.ok, ["last_event": ["type": "session_waiting", "ts": now]])
+        precondition(model.sessionRecovery == nil && model.canLaunchClaude)
+
         var automatic = isolated
         automatic["flow_authorized"] = false
         automatic["quick_checks"] = [third]

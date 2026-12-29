@@ -47,14 +47,19 @@ class Sample(NamedTuple):
     inconclusive: bool = False  # Transport failure with no contradictory exit evidence.
     interrupted: bool = False  # Empty, classified transfer failure. Never a positive observation.
     reviewable: bool = False  # Empty response with explicit transport evidence. Not a timeout.
+    headers_only: bool = False  # Verified HTTP 200 headers with a transport cut and no body.
+
+    def verified_header_cut(self):
+        return (self.headers_only and self.changed and self.interrupted and self.reviewable
+                and not (self.ip or self.timed_out or self.inconclusive))
 
 
 class Transfer:
     """Keep negative evidence from outstanding workers after an immediate veto.
 
-    This object lives only in the current daemon. Do not wait for an outstanding
-    worker before isolating, or let that worker release a lock. Once isolated,
-    the sampler can discard a recovery attempt if any response was ambiguous.
+    The sampler may collect other replies within the original deadline
+    after a known empty transfer. A veto never waits for another reply.
+    Workers cannot release a lock or supply a late positive result.
     """
     def __init__(self):
         self._lock = Lock()
@@ -91,6 +96,8 @@ class Transfer:
             return False
         eligible = False
         for row in rows:
+            if session and row.changed and not row.verified_header_cut():
+                return False
             if row.ip:
                 if row.changed or row.ip != original or row.interrupted or row.timed_out or row.reviewable:
                     return False
@@ -210,7 +217,11 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                     stats["timeouts"] = stats.get("timeouts", 0) + 1
             if sample.ip and not config.ip_in_whitelist(sample.ip, whitelist):
                 return sample
-            if sample.changed:
+            # A verified header-only cut still vetoes the quick check. Drain
+            # any peer already in flight within this round so that a fresh
+            # full review can distinguish it from a missing/conflicting peer.
+            drain = transfer and sample.verified_header_cut() and len(deadlines) > len(results) + 1
+            if sample.changed and not drain:
                 if transfer and sample.interrupted and stats is not None:
                     stats["transfer"] = transfer
                 return Sample(reason=sample.reason, changed=True, interrupted=sample.interrupted)
@@ -247,6 +258,8 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
             if len(results) == len(deadlines):
                 if 2 not in deadlines and not sample.ip:
                     continue
+                if any(s.verified_header_cut() for s in results.values()):
+                    return failure()
                 if 3 in results and not results[2].ip and not results[2].timed_out:
                     # A third result can only rescue two actual timeouts.
                     return failure()

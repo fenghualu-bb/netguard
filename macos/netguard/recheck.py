@@ -93,12 +93,13 @@ class SessionReview:
     An incomplete, cancelled or late result cannot issue permission.
     """
 
-    def __init__(self, candidate, verified, clock, probes, cfg, valid):
+    def __init__(self, candidate, verified, clock, probes, cfg, valid, *, retry_empty=False):
         self.candidate = candidate
         self.clock = clock
         self.probes = probes
         self.cfg = cfg
         self.valid = valid
+        self.retry_empty = retry_empty
         self.until = min(verified + policy.EXIT_TTL, candidate.started + REVIEW_SECONDS)
         self.deadline = candidate.timer + (self.until - candidate.started)
         self.sample = None
@@ -123,8 +124,9 @@ class SessionReview:
         results = queue.Queue()
         # Reserve time for final local integrity and identity checks. If
         # the first connection stalls, try a different TLS negotiation in
-        # parallel. Both must finish and neither can override a veto.
-        deadline = self.deadline - .75
+        # parallel. Every launched request must finish without a veto.
+        reserve = .75
+        deadline = self.deadline - reserve
         second_at = time.monotonic() + SECOND_TRACE_AFTER
         rounds = []
 
@@ -170,28 +172,41 @@ class SessionReview:
                 if kind == "ordinary":
                     ip = result
                     continue
-                # A repeated handshake failure or empty reset has no positive
-                # value. Allow the independent TLS attempt within the same
-                # deadline, but never overrule a veto or a partial response.
-                empty = (self.candidate.transfer is not None and result.reviewable and not result.changed
+                # Only the original, enrolled path can treat a verified 200
+                # with no body as a transport interruption here. A partial
+                # body, path change, certificate error or unknown result vetoes.
+                cut = self.retry_empty and result.verified_header_cut()
+                empty = ((self.retry_empty or self.candidate.transfer is not None)
+                         and result.reviewable and not result.changed and not result.inconclusive
                          and not result.ip and not result.timed_out)
-                if result.changed or (result.ip and result.ip != self.candidate.exit_ip):
+                if (result.changed and not cut) or (result.ip and result.ip != self.candidate.exit_ip):
                     self.sample = result
                     break
-                if (not result.ip and not result.timed_out and not empty) or completed >= deadline:
+                if ((not result.ip and not (result.timed_out or empty or cut))
+                        or completed >= deadline):
                     self.sample = result
                     self.interrupted = True
                     break
                 answers.append(result)
-                if empty and len(rounds) == 1 and time.monotonic() < deadline - 1:
-                    if not self.valid():
-                        self.interrupted = True
-                        break
-                    launch(False)
-                if len(answers) == len(rounds):
-                    self.sample = next((a for a in answers if a.ip),
-                                       next((a for a in answers if not a.timed_out), answers[0]))
+                if len(answers) != len(rounds):
+                    continue
+
+                # Never turn an interruption into a successful sample or a
+                # pure timeout. A positive observation has to be independent.
+                match = next((a for a in answers if a.ip), None)
+                failure = next((a for a in answers if not a.timed_out), answers[0])
+                if match or failure.timed_out or len(rounds) >= (3 if self.retry_empty else 2):
+                    self.sample = match or failure
                     break
+                # One final fresh transport after two empty attempts. All
+                # share the original deadline, grant lifetime and path.
+                if not self.valid():
+                    self.interrupted = True
+                    break
+                if self.remaining() <= reserve + 1:
+                    self.sample = failure
+                    break
+                launch(len(rounds) == 2)
         finally:
             for stop in rounds:
                 stop.set()

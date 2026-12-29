@@ -580,14 +580,17 @@ class Probes:
                      and summary.endswith(" 0.000000"))
             if result.stdout and not empty:
                 # A structured HTTP 200 with no body may be a transfer cut
-                # immediately after headers. Still veto this round. Never
-                # classify a partial body, certificate error or killed curl.
+                # immediately after headers. Always veto the quick check.
+                # A fresh review can use an independent complete reply only
+                # for this exact category, never a body or certificate error.
                 headers_only = (result.returncode in (18, 28, 56, 92)
                                 and separator and not body and code == "200"
                                 and "tls_ms" in stages and "first_byte_ms" in stages
                                 and probe.route_interface(addr) == tun)
-                return quick.Sample(stages=stages, reason="检测页响应不完整", changed=True,
-                                    interrupted=bool(headers_only), reviewable=bool(headers_only and verify == "0"))
+                cut = bool(headers_only and verify == "0")
+                reason = "检测页只返回了响应头，未收到正文" if cut else "检测页响应不完整"
+                return quick.Sample(stages=stages, reason=reason, changed=True,
+                                    interrupted=bool(headers_only), reviewable=cut, headers_only=cut)
             if result.returncode in (28, 124):
                 # A subprocess deadline (124) may have truncated curl's
                 # output. Only curl itself can confirm a transport timeout

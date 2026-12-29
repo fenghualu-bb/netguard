@@ -189,7 +189,7 @@ class Transport(unittest.TestCase):
         empty = "\n000 0.001000 0.000000 0.000000|0"
         for rc in (18, 28, 56, 92):
             cut = self.trace(rc, headers)
-            self.assertTrue(cut.changed and cut.interrupted)
+            self.assertTrue(cut.changed and cut.interrupted and cut.verified_header_cut())
             self.assertFalse(cut.ip or cut.timed_out)
             self.assertFalse(self.trace(rc, headers, final_route="en0").interrupted)
         for rc in (7, 52, 56):
@@ -202,6 +202,7 @@ class Transport(unittest.TestCase):
                      b"ip=192.", "\n" + headers, headers.replace("200", "403"),
                      headers.replace("1.450000", "0.000000"), headers + " unrelated"):
             self.assertFalse(self.trace(28, data).interrupted)
+            self.assertFalse(self.trace(28, data).verified_header_cut())
 
     def test_session_review_needs_structured_no_body_and_no_certificate_error(self):
         handshake = "\n000 0.000342 0.000000 0.000000|0"

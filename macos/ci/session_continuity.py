@@ -157,11 +157,16 @@ def main():
         import route_continuity_vm
         route_continuity_vm.run(svc, pr, clock, check_alive, identities)
 
-        for name, failure in (
-                ("timeout", quick.Sample(timed_out=True, reason="超时")),
-                ("tls_no_response", quick.Sample(reviewable=True, reason="TLS 握手失败")),
-                ("headers_only", quick.Sample(changed=True, interrupted=True, reviewable=True,
-                                              reason="检测页响应不完整"))):
+        timeout = quick.Sample(timed_out=True, reason="超时")
+        tls = quick.Sample(reviewable=True, reason="TLS 握手失败")
+        headers = quick.Sample(changed=True, interrupted=True, reviewable=True,
+                               headers_only=True, reason="检测页响应不完整")
+        for name, failure, interruptions in (
+                ("timeout", timeout, ()),
+                ("tls_no_response", tls, ()),
+                ("headers_only", headers, ()),
+                ("timeout_then_headers", timeout, (headers,)),
+                ("repeat_empty_then_fresh", tls, (tls, headers))):
             before = state.read_with_grant()[2]
             assert before and before["verified"]
             clock.advance(5)
@@ -174,11 +179,13 @@ def main():
                 # Check it outside the worker, where failures can't be swallowed.
                 seen.append((state.read_with_grant(), json.loads(Path(paths.STATUS).read_bytes()),
                              pf.anchor_rules()))
+                if len(seen) <= len(interruptions):
+                    return interruptions[len(seen) - 1]
                 return quick.Sample(ip=target)
 
             with patch.object(pr, "quick_trace", side_effect=retry):
                 svc.tick()
-            assert seen, name
+            assert len(seen) == len(interruptions) + 1, name
             for (snap, guard, grant), status, rules in seen:
                 assert grant is None and not status["flow_authorized"] and status["phase"] == "unverified"
                 assert snap["killswitch"] and not snap["claude_block"] and not guard["lockdown"]
@@ -204,6 +211,32 @@ def main():
         assert snap["session_hold"] and snap["claude_block"] and not grant and guard["lockdown"]
         assert svc.write_status()["session_count"] == 2 and svc.integrity(snap)["complete"]
         paused(True)
+        # Real identities, pf and journal. Inject a busy descriptor at
+        # each distinct gate. The companion test uses real TCP and UDP.
+        from netguard import held_sockets, events
+        triggers = guard["triggers"]
+        deny_rules = pf.anchor_rules()
+        with patch.object(held_sockets, "before_release", side_effect=held_sockets.Waiting("cli")):
+            try:
+                svc.release(out=lambda *_: None)
+            except service.UserError:
+                assert svc.write_status()["session_waiting"]
+            else:
+                raise AssertionError("busy socket cleared the deny anchor")
+        assert pf.anchor_rules() == deny_rules and not state.read_with_grant()[2]
+        assert svc.read_guard()["triggers"] == triggers
+        paused(True)
+        svc.release(out=lambda *_: None)
+        assert events.read()[-1]["type"] == "release_pending"
+        clock.advance(4)
+        with patch.object(held_sockets, "prepare", side_effect=held_sockets.Waiting("mixed")):
+            svc.tick()
+        paused(True)
+        snap, guard, grant = state.read_with_grant()
+        assert guard["triggers"] == triggers and guard["lockdown"] and not grant
+        assert snap["claude_block"] and snap["session_hold"] and svc.integrity(snap)["complete"]
+        assert pf.anchor_rules() == deny_rules and svc.write_status()["session_waiting"]
+        assert events.read()[-1]["type"] == "session_waiting"
         svc.release(out=lambda *_: None)
         paused(True)
         assert state.read_with_grant()[2] is None

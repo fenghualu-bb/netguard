@@ -144,6 +144,34 @@ class Sessions:
             snapshots.commit(state, guard)
         return False
 
+    def waiting(self, state, guard, exc, *, restore=False):
+        """Never count a failed continuation as a second path incident.
+
+        Before release the original restriction is still committed. A late
+        socket after switching to the normal TUN rules requires reinstating
+        the restrictive anchor. _restrict independently verifies the freeze,
+        firewall, token, path and flow revocation or applies hard containment.
+        """
+        s = self.svc
+        message = held_sockets.WAIT[exc.code]
+        s._last_origin = None
+        s._timeout_recovery = None
+        repeat = guard.get("session_wait") == exc.code
+        guard.update(session_wait=exc.code, last_verified=0)
+        if restore:
+            state["session_hold"] = True
+            guard.update(lockdown=True, manual_required=True, reason_codes=["unverified"],
+                         reasons=[message], last_findings=[message])
+            _, ok = s._restrict(state, guard, check_base=True)
+            if not ok or self.broken or not state.get("session_hold"):
+                return False
+        else:
+            snapshots.commit(state, guard)
+        if not repeat:
+            events.add("session_waiting", message + "，继续隔离并保留暂停的进程",
+                       detail={"reason": exc.code})
+        return False
+
     def publish(self, state, guard, grant):
         """Called under StateLock only after the regular final path check."""
         s = self.svc
@@ -170,8 +198,10 @@ class Sessions:
                     retired = held_sockets.prepare(self.manager())
                     if retired:
                         events.add("session_network", "已关闭 %d 个仍持有旧连接的网络辅助进程" % retired)
+                except held_sockets.Waiting as exc:
+                    return self.waiting(state, guard, exc, restore=True)
                 except Exception:
-                    self.fail("无法确认原连接已断开")
+                    self.fail("暂停记录、进程身份或网络辅助进程回收未确认")
                     s._lock(state, guard, [events.finding("unverified", "旧连接未可靠撤销，拒绝恢复会话")])
                     return False
                 if (not s.integrity(state)["complete"] or not s.token_live()
@@ -180,7 +210,7 @@ class Sessions:
                         or policy.flow_grant(state, guard, s.cfg, s._cfg_stamp, s.clock()) != grant):
                     s._lock(state, guard, [events.finding("unverified", "核对旧连接期间原授权已失效")])
                     return False
-            state.pop("session_hold", None)
+            releasing = state.pop("session_hold", None)
             snapshots.commit(state, guard, flow_grant=grant)
 
             def authorized():
@@ -201,4 +231,6 @@ class Sessions:
             self.count = 0
             if n:
                 events.add("session_resumed", "登记出口与新隧道授权已核验，已恢复 %d 个原进程" % n)
+            if releasing:
+                events.add("release", "登记出口与新隧道核验通过，会话恢复检查完成")
             return True
