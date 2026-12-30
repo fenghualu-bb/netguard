@@ -249,6 +249,58 @@ def online():
     require(check.returncode == 0 and b'Success' in check.stdout, 'ordinary HTTPS')
 
 
+def verify_clean_handoff(app):
+    """Keep a real, logged-out Desktop alive across two independent samplers.
+
+    This no-TUN guest is a *negative* live path. Exercise the separate
+    healthy handoff on a synthetic enrolled route with the real process
+    inventory. The live installed daemon below must reject its own path.
+    """
+    import hashlib
+    import unittest
+    from netguard import config, recovery, service, state, strict
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+    from fakes import make_service
+    require(not ROOT.exists() and os.geteuid() != 0 and app.poll() is None, 'clean guest expected')
+    original = procs.current(app.pid)
+    require(original and procs.stopped_if_same(original) is False, 'Desktop missing before restart')
+    before_cpu = user_cpu(app.pid)
+    case = unittest.TestCase()
+    try:
+        target = config.DEFAULTS['bypass_probe_targets'][0]  # fixture, never contacted
+        svc, _, probe, clock, kills, _ = make_service(
+            case, whitelist=[target], proxy_down='block', exit_check='claude', require_claudeguard=False,
+            require_global_mode=True, claude_cleanup='full', claude_app_paths=[str(BUNDLE)])
+        probe.egress_ip = probe.claude_ip = probe.cg['ip'] = target
+        svc.engine = claude.Engine(svc.cfg, snapshot=desktop)
+        config.save(svc.cfg)
+        svc.reload_config()
+        svc.enable(out=lambda *_: None)
+        svc.tick()
+        strict.enroll(svc, hashlib.sha256(target.encode('ascii')).hexdigest())
+        svc.cleanup_claude()
+        prior = state.read_with_grant()[2]
+        require(prior and svc.engine.status()['main_running'], 'initial logged-out guest inventory')
+        svc.set_cleanup('desktop', out=lambda *_: None)
+        nxt = service.Service(probes=probe, pf=svc.pf, clock=clock, sleeper=clock.advance,
+                              notifier=lambda *_: None, killer=svc._killer,
+                              engine=claude.Engine(config.load(), snapshot=desktop))
+        recovery.restart(nxt)
+        clock.advance(4)
+        nxt.tick()
+        nxt.cleanup_claude()
+        fresh = state.read_with_grant()[2]
+        require(fresh and fresh['config'] != prior['config'] and fresh['verified'] > prior['verified']
+                and strict.target(nxt.cfg) == target and nxt.engine.status()['main_running']
+                and nxt.engine.status()['policy'] == 'desktop' and not kills, 'warm sampler handoff')
+    finally:
+        case.doCleanups()
+    wait(lambda: procs.stopped_if_same(original) is False and user_cpu(app.pid) > before_cpu,
+         12, 'Desktop failed to continue after sampler restart')
+    require(app.poll() is None and procs.current(app.pid) == original, 'Desktop replaced by restart')
+    print('PASS signed Desktop identity and CPU, warm sampler with simulated healthy exit and PF', flush=True)
+
+
 def exercise(core, port, pid, upstream, tmp):
     mark('mixed-port HTTPS trace through the selected loopback hop')
     proxy = f'http://{LOOP}:{port}'
@@ -317,32 +369,11 @@ def exercise(core, port, pid, upstream, tmp):
         core.call('listener.start')
         require(private_run(request).returncode == 0, 'guest proxy did not recover')
         print('PASS guest proxy HTTPS after restart')
+        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/recovery-20261230':
+            mark('warm healthy sampler handoff with signed Desktop and a simulated path')
+            verify_clean_handoff(app)
         mark('real daemon, unverified launch refusal, forced non-whitelisted egress')
         require(private_run(['sudo', 'bash', 'install.sh', '--ci', '--no-app'], 120).returncode == 0, 'install')
-        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/recovery-20261230':
-            mark('desktop-only cleanup and warm restart of the guest daemon')
-            original = procs.current(app.pid)
-            require(original and procs.stopped_if_same(original) is False, 'Desktop missing before restart')
-            require(private_run(['sudo', NG, 'cleanup', 'desktop']).returncode == 0, 'narrow cleanup')
-            require(json.loads((ROOT / 'config.json').read_text())['claude_cleanup'] == 'desktop',
-                    'wrong cleanup policy')
-            restart = time.time()
-            require(private_run(['sudo', '/bin/launchctl', 'kickstart', '-k',
-                                 'system/com.netguard.daemon']).returncode == 0, 'warm restart')
-            def sampled():
-                if not (ROOT / 'status.json').exists():
-                    return False
-                s = json.loads((ROOT / 'status.json').read_bytes())
-                return (s['updated_at'] > restart and s.get('claude', {}).get('checked_at', 0) > restart
-                        and s['claude']['policy'] == 'desktop' and not s['guard'].get('lockdown'))
-            # Require evidence of the first inventory from the replacement
-            # daemon. kickstart itself only acknowledges the launch request.
-            wait(sampled, 35, 'no fresh guest daemon sample after restart')
-            before_cpu = user_cpu(app.pid)
-            wait(lambda: procs.stopped_if_same(original) is False and user_cpu(app.pid) > before_cpu,
-                 12, 'Desktop failed to continue after daemon restart')
-            require(app.poll() is None and procs.current(app.pid) == original, 'Desktop replaced by restart')
-            print('PASS signed Desktop identity and CPU progress across cleanup change and daemon restart')
         # No GUARD overrides, no artificial grant. With a nonmatching documentation address
         # the next real ordinary egress observation must trigger a lockdown.
         require(app.poll() is None, 'app still live before mismatch')
@@ -377,6 +408,32 @@ def exercise(core, port, pid, upstream, tmp):
         require(not desktop(), 'unexpected relaunch')
         require(private_run(['sudo', NG, 'release']).returncode != 0 and locked(), 'unsafe release')
         print('PASS protected launch refused, unsafe unlock refused')
+        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/recovery-20261230':
+            mark('real daemon restart under an unsafe exit must retain the existing lockdown')
+            def daemon_pid():
+                info = private_run(['sudo', '/bin/launchctl', 'print', 'system/com.netguard.daemon'])
+                for line in info.stdout.splitlines():
+                    if line.strip().startswith(b'pid = '):
+                        return int(line.split()[-1])
+            old_daemon = daemon_pid()
+            require(old_daemon and locked(), 'live isolated daemon')
+            require(private_run(['sudo', NG, 'cleanup', 'desktop']).returncode == 0, 'narrow cleanup')
+            require(json.loads((ROOT / 'config.json').read_text())['claude_cleanup'] == 'desktop',
+                    'wrong cleanup policy')
+            restart = time.time()
+            require(private_run(['sudo', '/bin/launchctl', 'kickstart', '-k',
+                                 'system/com.netguard.daemon']).returncode == 0, 'restart')
+            def sampled():
+                require(locked(), 'restart cleared the existing lock')
+                if not (ROOT / 'status.json').exists():
+                    return False
+                s = json.loads((ROOT / 'status.json').read_bytes())
+                return (s['updated_at'] > restart and s['guard']['lockdown'] and not s['flow_authorized']
+                        and s['claude']['policy'] == 'desktop')
+            wait(sampled, 45, 'fresh locked status from replacement daemon')
+            current = daemon_pid()
+            require(current and current != old_daemon and locked(), 'daemon handoff identity')
+            print('PASS replacement launchd daemon published fresh locked status, no grant, cleanup desktop')
         # Relaunch the signed client while locked. The daemon must act even outside the launcher.
         start = time.monotonic()
         retry = subprocess.Popen([str(BUNDLE / 'Contents/MacOS/Claude'), '--proxy-server=' + proxy],
