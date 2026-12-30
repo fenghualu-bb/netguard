@@ -637,9 +637,10 @@ struct SessionChoice: Decodable, Identifiable {
     let count: Int
     let late: Bool
     let blocked: Bool
+    let started: Double?
     var id: String { ticket }
     var name: String? {
-        ["desktop": "桌面版及其子进程", "embedded": "内置 Code",
+        ["desktop": "桌面版及其子进程", "embedded": "内置 Code 及其子进程",
          "cli": "独立 Code 及其子进程", "detached": "桌面残留进程"][kind]
     }
     var valid: Bool {
@@ -648,7 +649,8 @@ struct SessionChoice: Decodable, Identifiable {
     }
     var title: String {
         let when = late ? "后加入" : "首次暂停"
-        return "\(name ?? "未确认") · \(count) 个进程 · \(when)" + (blocked ? " · 正在等待" : "")
+        let stamp = started.map { " · " + fmtTime($0) + " 启动" } ?? ""
+        return "\(name ?? "未确认") · \(count) 个进程 · \(when)" + stamp + (blocked ? " · 正在等待" : "")
     }
 }
 
@@ -732,7 +734,8 @@ struct NGStatus: Decodable {
 
     var versionLabel: String {
         let suffix = localCommit.map { " · " + $0.prefix(7) } ?? ""
-        return (version ?? "版本未知") + suffix
+        let number = build.map { " · 构建 " + String($0) } ?? ""
+        return (version ?? "版本未知") + number + suffix
     }
 
     // A live sampler can be retrying for longer than the last successful verification.
@@ -882,6 +885,7 @@ struct NGStatus: Decodable {
     }
 
     var version: String?
+    var build: Int?
     var updatedAt: Double?
     var wantedKillswitch: Bool?
     var killswitchComplete: Bool?
@@ -923,7 +927,7 @@ struct NGStatus: Decodable {
         case status_version, flow_authorized, strict
         case exitCheck = "exit_check"
         case egressReview = "egress_review"
-        case phase, verification_ttl, version, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
+        case phase, verification_ttl, version, build, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
         case sessionHold = "session_hold"
         case sessionCount = "session_count"
@@ -1001,6 +1005,7 @@ let eventNames: [String: String] = [
     "unisolate": "解除隔离", "rules_restored": "规则恢复", "rollback": "自动回滚", "recover": "紧急恢复",
     "release_check": "开始核验", "recheck_cancelled": "复核已取消", "isolation_risk": "隔离期间风险",
     "tun_probe_failed": "隧道未确认", "tunnel_waiting": "等待隧道", "flow_rechecked": "连接表复查",
+    "journal_restored": "暂停记录已复原", "reference_waiting": "普通出口待复查",
     "session_close": "主动结束", "session_close_refused": "结束未确认", "session_drained": "旧连接已消失",
     "release_pending": "等待会话恢复", "session_waiting": "旧连接待确认",
     "session_resumed": "会话已恢复", "session_network": "回收网络辅助进程", "hold_failed": "暂停未确认",
@@ -2950,7 +2955,9 @@ struct RecoveryCard: View {
                         }
                     }
                     .fixedSize().disabled(model.busy)
-                    Text("优先等待自动复核。只有需要放弃某个会话时才强制结束，未保存的内容可能丢失。")
+                    let action = s.pendingRecovery(at: Date().timeIntervalSince1970)
+                        ? "后台正在复核，无需重复点击。" : "可先点“核验并解锁”，尝试保留会话。"
+                    Text(action + "强制结束会丢失未保存的内容，请核对选中的会话和启动时间。")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -3353,7 +3360,7 @@ struct RecordsView: View {
 
     var filtered: [NGEvent] {
         let keep: Set<String> = ["trigger", "release", "release_refused", "rollback", "recover", "rules_restored",
-                                 "release_check", "recheck_cancelled", "isolation_risk", "session_drained",
+                                 "journal_restored", "reference_waiting", "release_check", "recheck_cancelled", "isolation_risk", "session_drained",
                                  "tun_probe_failed", "tunnel_waiting", "flow_rechecked", "session_close", "session_close_refused",
                                  "release_pending", "session_waiting", "session_resumed", "session_network", "hold_failed",
                                  "config", "dns_relaxed", "exempt", "isolate", "unisolate", "cleanup", "anthropic_moved"]

@@ -179,7 +179,7 @@ def main():
         stack.callback(pf.flush)
         stack.callback(signal.alarm, 0)
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(45)
+        signal.alarm(100)
 
         def install(block):
             # No off-machine traffic in the browser fixture, including any
@@ -213,6 +213,23 @@ def main():
         identity, page_id = None, None
         for step, endpoint in endpoints.items():
             blocked = step == "blocked"
+            if step == "after":
+                # A cancelled fetch does not necessarily cancel a queued
+                # TCP open. Require the same pre-release gate as production.
+                isolated = dict(killswitch=True, claude_block=True, direct=False, iso_unverified=False,
+                                iso_identity="guest", iso_tun="utun1", iso_binding="test", iso_addresses=[target])
+                queued = 0
+                deadline_at = time.monotonic() + 60
+                while True:
+                    outcome = probe.handoff_tcp(isolated)
+                    assert outcome != "unknown", "guest TCP queue view could not be verified"
+                    if outcome == "clear":
+                        break
+                    queued += 1
+                    assert time.monotonic() < deadline_at and child.poll() is None
+                    time.sleep(.3)
+                assert not endpoints["blocked"].accepted and not endpoints["blocked"].hits
+                print("PASS pre-release TCP queue gate, pending reads=%d" % queued)
             if step != "before":
                 install(blocked)
             count = pf.packet_count("ng_claude") if blocked else 0
@@ -247,7 +264,11 @@ def main():
             else:
                 assert endpoint.accepted and endpoint.hits == ["/probe/" + step]
                 print("PASS Chrome %s: real target and control HTTP, same PID and page" % step)
-        assert not endpoints["blocked"].accepted and not endpoints["blocked"].hits
+        time.sleep(1.25)
+        retired = endpoints["blocked"]
+        print("Chrome retired endpoint after release: accepts=%d, HTTP=%d" %
+              (len(retired.accepted), len(retired.hits)))
+        assert not retired.accepted and not retired.hits
         assert site.hits.count("/") == 1
     assert not pf.anchor_rules().strip() and baseline() == original
     print("PASS guest browser cleanup and firewall baseline")

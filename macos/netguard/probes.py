@@ -337,6 +337,10 @@ class Probes:
         return found
 
     # ---- network checks ----
+    def handoff_tcp(self, state):
+        from . import flow_cut
+        return flow_cut.handoff_tcp(self.runner, self.cfg, state)
+
     def held_tun(self, service, state, obs):
         from . import sealed
         return sealed.measure(service, state, obs)

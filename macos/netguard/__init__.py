@@ -5,3 +5,4 @@ library only. Root-owned code lives in /Library/NetGuard/lib.
 """
 
 VERSION = "2.2.0-dev-mac"
+BUILD = 17

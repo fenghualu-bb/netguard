@@ -77,6 +77,27 @@ class FlowCut(unittest.TestCase):
     def cut(self, **override):
         return flow_cut.revoke(self.pf, self.cfg, dict(self.state, **override))
 
+    def test_queued_browser_connects_and_unsent_data_veto_handoff(self):
+        header = "Active Internet connections (including servers)\nProto Recv-Q Send-Q Local Address Foreign Address (state)\n"
+        quiet = header + "tcp46 0 0 *.5000 *.* LISTEN\n" + "tcp4 0 0 198.18.0.1.4000 198.18.0.58.443 TIME_WAIT\n"
+        self.assertFalse(flow_cut.queued_tcp(quiet + "tcp4 0 3 192.0.2.1.54 192.0.2.15.80 SYN_SENT", self.cfg, self.state))
+        for row in ("tcp4 0 0 198.18.0.1.5001 198.18.0.58.443 SYN_SENT",
+                    "tcp6 0 0 fdfe:dcba:9876::1.5001 fdfe:dcba:9876::58.443 SYN_RECEIVED",
+                    "tcp6 0 0 ::1.5001 ::ffff:198.18.0.58.443 SYN_SENT",
+                    "tcp4 0 1 198.18.0.1.5001 198.18.0.58.443 ESTABLISHED"):
+            with self.subTest(phase=row.split()[-1]), patch.object(flow_cut.time, "sleep"):
+                self.assertTrue(flow_cut.queued_tcp(quiet + row, self.cfg, self.state))
+                def get(text):
+                    return subprocess.CompletedProcess([], 0, text, "")
+                with patch.object(self, "runner", side_effect=[get(quiet), get(quiet + row)]) as runner:
+                    self.assertEqual(flow_cut.handoff_tcp(runner, self.cfg, self.state), "pending")
+                    self.assertEqual(runner.call_count, 2)
+        for malformed in ("", "unrecognized", quiet + "tcp4 0", quiet + "tcp6 0 0 ::1.5001 ??? SYN_SENT"):
+            self.assertEqual(flow_cut.handoff_tcp(lambda *a, **kw: get(malformed), self.cfg, self.state), "unknown")
+        with patch.object(self, "runner", return_value=get(quiet)) as runner, patch.object(flow_cut.time, "sleep"):
+            self.assertEqual(flow_cut.handoff_tcp(runner, self.cfg, self.state), "clear")
+            self.assertEqual(runner.call_count, 3)
+
     def test_both_families_and_protocols_exact_pairs_unrelated_and_proxy_preserved(self):
         self.before += """ALL udp 198.18.0.1:333 -> 198.18.0.58:443 MULTIPLE:SINGLE
 ALL tcp 198.18.0.1:400 -> 203.0.113.254:443

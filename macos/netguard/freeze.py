@@ -130,12 +130,43 @@ def _restore_primary():
     return True
 
 
+def _presence(value=None):
+    # The lock inode is never replaced. One boot UUID (no process data)
+    # distinguishes an empty cohort from the loss of both record files.
+    # The journal lock is held by the caller, including across fsync.
+    try:
+        fd = os.open(_path() + ".lock", (os.O_RDONLY if value is None else os.O_RDWR)
+                     | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if value is None:
+            return False
+        raise
+    try:
+        _check_file(fd)
+        if value is None:
+            marker = os.read(fd, 37)
+            if not marker:
+                return False
+            boot = marker.decode("ascii")
+            if str(uuid.UUID(boot)) != boot:
+                raise Error("暂停标记损坏")
+            return boot == _boot()
+        data = _boot().encode("ascii") if value else b""
+        if os.read(fd, 37) != data:
+            if data and os.pwrite(fd, data, 0) != len(data):
+                raise Error("无法标记暂停事务")
+            os.ftruncate(fd, len(data))
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _read():
     witness = _witness()
     try:
         fd = os.open(_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        if witness and witness[0] == _boot():
+        if (witness and witness[0] == _boot()) or _presence():
             raise Error("暂停记录遗失，拒绝恢复")
         return {}, False
     with os.fdopen(fd, "rb") as f:
@@ -161,7 +192,9 @@ def _read():
         keys |= {"family", "role", "late"}
     for row in data["rows"]:
         if not isinstance(row, dict) or set(row) != keys:
-            raise Error("暂停记录不完整")
+            if not (data["version"] == 2 and isinstance(row, dict) and set(row) == keys | {"unit"}
+                    and uuid.UUID(row["unit"]).hex == row["unit"] and row["origin"] == "desktop"):
+                raise Error("暂停记录不完整")
         row["start"] = tuple(row["start"])
         if (not procs._signal_identity(row) or not 1 < row["pid"] < 2**31 or row["pid"] == os.getpid()
                 or row["pid"] in rows or row["origin"] not in ("desktop", "cli") or claude.excluded(row["path"])):
@@ -182,6 +215,7 @@ def _save(rows, changing=False):
         data = dict(version=2, boot=_boot(), changing=changing, rows=list(rows.values()))
         text = json.dumps(data, ensure_ascii=True)
         stamp = data["boot"] + " " + hashlib.sha256(text.encode("ascii")).hexdigest()
+        _presence(True)
         util.write_text(_path() + ".required", stamp + "\n" + text, mode=0o600)
         util.write_text(_path(), text, mode=0o600)
     else:
@@ -189,6 +223,7 @@ def _save(rows, changing=False):
             os.unlink(_path())
         with contextlib.suppress(FileNotFoundError):
             os.unlink(_path() + ".required")
+        _presence(False)
 
 
 def _group(batch, owned, targets, late):
@@ -217,8 +252,16 @@ def _group(batch, owned, targets, late):
             pid = parent
         root = owned.get(pid) or batch[pid]
         key = root.get("family") or uuid.uuid4().hex
-        for child in trail:
-            batch[child].update(family=key, late=root["late"])
+        unit = root.get("unit")
+        for child in reversed(trail):
+            entry = batch[child]
+            entry.update(family=key, late=root["late"])
+            # One independently selectable embedded tree, even after
+            # reparenting. A sibling in the same window is never implied.
+            if entry["role"] == "embedded" and not unit:
+                unit = uuid.uuid4().hex
+            if unit:
+                entry["unit"] = unit
 
 
 def _confirm(rows, stopped):
@@ -249,7 +292,11 @@ class Hold:
                     return True
                 except FileNotFoundError:
                     pass
-            return False
+            try:
+                marker = os.lstat(_path() + ".lock")
+            except FileNotFoundError:
+                return False
+            return not stat.S_ISREG(marker.st_mode) or bool(marker.st_size)
         except OSError as exc:
             raise Error("无法读取暂停记录") from exc
 

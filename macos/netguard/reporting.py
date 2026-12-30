@@ -1,5 +1,5 @@
 """Pure status projection. Never issue a grant or refresh its lifetime here."""
-from . import VERSION, config, policy
+from . import BUILD, VERSION, config, policy
 
 
 def project(state, guard, issued, cfg, stamp, integ, now, details):
@@ -15,7 +15,7 @@ def project(state, guard, issued, cfg, stamp, integ, now, details):
     wanted = bool(state["killswitch"])
     return {
         **details,
-        "status_version": 2, "platform": "macos", "version": VERSION, "updated_at": int(now),
+        "status_version": 2, "platform": "macos", "version": VERSION, "build": BUILD, "updated_at": int(now),
         "phase": phase, "flow_authorized": authorized,
         "verification_ttl": policy.EXIT_TTL,
         "wanted_killswitch": wanted,

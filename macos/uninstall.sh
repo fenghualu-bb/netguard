@@ -28,7 +28,8 @@ if [ -x "$ROOT/bin/netguard-recover" ]; then
     "$ROOT/bin/netguard-recover" --stop || { echo "未能确认恢复，已停止卸载。"; exit 1; }
 else
     if [ -e "$ROOT/claude-held.json" ] || [ -L "$ROOT/claude-held.json" ] ||
-            [ -e "$ROOT/claude-held.json.required" ] || [ -L "$ROOT/claude-held.json.required" ]; then
+            [ -e "$ROOT/claude-held.json.required" ] || [ -L "$ROOT/claude-held.json.required" ] ||
+            [ -s "$ROOT/claude-held.json.lock" ] || [ -L "$ROOT/claude-held.json.lock" ]; then
         echo "发现暂停的 Claude 会话且恢复脚本缺失，保留保护与程序。"
         exit 1
     fi

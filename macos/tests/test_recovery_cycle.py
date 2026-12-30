@@ -21,6 +21,7 @@ HELP = ROOT + held_sockets.HELPER
 ARGS = [HELP, "--type=utility", "--utility-sub-type=network.mojom.NetworkService"]
 MODELS = {10: (MAIN, 1), 11: (HELP, 10), 12: (EMBED, 10), 13: (CLI, 1), 14: ("/bin/zsh", 13),
           15: ("/usr/bin/python3", 12), 16: (WEB, 1), 17: (MAIN, 1), 18: (HELP, 17),
+          21: (EMBED, 10), 22: ("/bin/sh", 21), 23: ("/bin/sh", 15),
           19: ("/usr/bin/true", 10), 20: ("/Applications/NetGuard.app/Contents/MacOS/NetGuard", 10)}
 
 
@@ -214,6 +215,30 @@ class RecoveryCycle(unittest.TestCase):
             self.assertEqual(lab.marked(signal.SIGKILL), [12])
             lab.resume()
             self.assertEqual(set(lab.marked(signal.SIGCONT)), {13, 17, 18})
+
+    def test_same_window_embedded_groups_do_not_share_a_close_ticket(self):
+        with Lab(10, 12, 13, 15, 16, 21, 22) as lab:
+            lab.trigger()
+            lab.add(23)
+            lab.live.add(23)
+            lab.s.sessions.enforce()
+            # Orphaned grandchild still belongs to the first embedded tree.
+            lab.drop(15)
+            lab.s.sessions.enforce()
+            with self.assertRaises(service.UserError):
+                lab.release()
+            menu = lab.status()["session_choices"]
+            self.assertEqual([m["kind"] for m in menu].count("embedded"), 2)
+            self.assertEqual(len({m["ticket"] for m in menu}), len(menu))
+            self.assertEqual(menu[0]["kind"], "embedded")
+            self.assertTrue(menu[0]["blocked"])
+            self.assertEqual(menu[0]["count"], 2)
+            session_actions.close(lab.controller(), menu[0]["ticket"], quiet)
+            self.assertEqual(set(lab.marked(signal.SIGKILL)), {12, 23})
+            lab.blocked()
+            lab.advance()
+            self.assertTrue(lab.grant())
+            self.assertEqual(set(lab.marked(signal.SIGCONT)), {10, 13, 21, 22})
 
     def test_reused_identity_or_woken_target_cannot_be_closed_from_an_old_menu(self):
         for changed in ({"start": (1900000000, 0)}, {"uid": 502}, {"stopped": False}, {"traced": True}):
@@ -497,6 +522,34 @@ class RecoveryCycle(unittest.TestCase):
                 else:
                     lab.blocked()
 
+    def test_queued_tcp_remains_under_pf_until_a_fresh_check(self):
+        for result in ("pending", "unknown", None):
+            with self.subTest(queue=result), Lab(10, 13, 16) as lab:
+                lab.trigger()
+                lab.release()
+                with patch.object(lab.p, "handoff_tcp", return_value=result):
+                    lab.advance()
+                    lab.blocked()
+                    self.assertFalse(lab.marked(signal.SIGCONT))
+                    self.assertEqual(lab.s.read_guard()["session_stage"], "transport_wait")
+                lab.advance()
+                self.assertTrue(lab.grant())
+                self.assertEqual(lab.marked(signal.SIGCONT), [10, 13])
+
+    def test_invalid_tunnel_response_cannot_become_a_retry(self):
+        with Lab(10, 13, 16) as lab:
+            lab.trigger()
+            lab.release()
+            with patch.object(lab.p, "held_tun", side_effect=ValueError("mixed response")):
+                lab.advance()
+            lab.blocked()
+            self.assertFalse(lab.s.read_guard().get("session_request"))
+            self.assertTrue(lab.s.read_guard()["manual_required"])
+            lab.advance()
+            lab.blocked()
+            self.assertFalse(lab.marked(signal.SIGCONT))
+            lab.resume()
+
     def test_no_journal_still_needs_independent_tunnel_proof(self):
         for result in (ALT, None):
             with self.subTest(result=result), Lab(16) as lab:
@@ -546,13 +599,19 @@ class RecoveryCycle(unittest.TestCase):
                 lab.blocked()
 
     def test_untrusted_journal_never_reports_false_release(self):
-        for loss in ("witness", "both", "mode"):
+        for loss in ("witness", "both", "lost_pair", "mode"):
             with self.subTest(loss=loss), Lab(10, 12, 13) as lab:
                 lab.trigger()
                 primary = Path(freeze._path())
                 witness = Path(freeze._path() + ".required")
                 if loss == "witness":
                     witness.unlink()
+                elif loss == "lost_pair":
+                    primary.unlink()
+                    witness.unlink()
+                    self.assertTrue(lab.s.sessions.pending())
+                    with self.assertRaises(freeze.Error):
+                        lab.s.sessions.manager().resume(lambda: True)
                 elif loss == "both":
                     primary.write_bytes(b"{")
                     witness.write_bytes(b"?")

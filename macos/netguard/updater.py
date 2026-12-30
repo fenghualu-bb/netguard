@@ -69,6 +69,14 @@ def _pinned():
 
 
 def _suspended():
+    marker = Path(paths.STATE).with_name("claude-held.json.lock")
+    try:
+        if marker.is_symlink() or marker.lstat().st_size:
+            return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
     return any(os.path.lexists(Path(paths.STATE).with_name("claude-held.json" + suffix))
                for suffix in ("", ".required"))
 

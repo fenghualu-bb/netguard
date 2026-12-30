@@ -58,7 +58,8 @@ def print_status(status, out=print):
         ks = "未开启"
     age_text = ("状态时间晚于系统时间，等待重新核验" if age < 0 else
                 "状态 %d 秒前更新%s" % (age, "，可能已停止" if age > 60 else ""))
-    out("NetGuard %s（%s）" % (status.get("version"), age_text))
+    build = " · 构建 %s" % status["build"] if status.get("build") else ""
+    out("NetGuard %s%s（%s）" % (status.get("version"), build, age_text))
     out("  断网保护：%s   pf=%s 锚点引用=%s 规则 %s 条 token=%s" % (
         ks, integ.get("pf_enabled"), integ.get("main_anchor_ref"), integ.get("rule_count"), integ.get("token_live")))
     out("  自动防护：%s   锁定：%s%s" % ("开" if guard.get("enabled") else "关",

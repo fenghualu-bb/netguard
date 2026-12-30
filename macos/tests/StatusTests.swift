@@ -629,12 +629,15 @@ struct StatusTests {
         try expect(.bad, waiting.merging(["session_count": 0]) { _, v in v }, guardChanges: timeout)
         precondition(model.sessionRecovery == nil && !model.headline.contains("旧连接"))
         let choice: [String: Any] = ["ticket": String(repeating: "a", count: 64),
-                                      "kind": "embedded", "count": 1, "late": false, "blocked": true]
+                                      "kind": "embedded", "count": 1, "late": false, "blocked": true,
+                                      "started": now - 170]
         let checking = held.merging(["session_stage": "tunnel", "session_until": now + 50,
-                                     "session_choices": [choice]]) { _, v in v }
+                                     "build": 17, "session_choices": [choice]]) { _, v in v }
         try expect(.bad, checking, guardChanges: timeout)
         precondition(model.sessionRecovery == .checking && !model.canLaunchClaude)
         precondition(model.sessionChoices.count == 1 && model.sessionChoices[0].title.contains("内置 Code"))
+        precondition(model.sessionChoices[0].title.contains(fmtTime(now - 170)))
+        precondition(model.status?.versionLabel.contains("构建 17") == true)
         try expect(.bad, checking.merging(["session_risk": "出口发生变化", "session_waiting": true]) { _, v in v },
                    guardChanges: timeout)
         precondition(model.sessionRecovery == nil && model.headline.contains("出口发生变化"))

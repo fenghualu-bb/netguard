@@ -156,7 +156,7 @@ def progress(svc, state, guard, req):
     except UserError:
         # Waiting and rejection are different outcomes. A fresh verification
         # after an old socket disappears is still required in either case.
-        if guard.get("session_request") and guard.get("session_stage") in ("wait", "tun_wait", "reference_wait"):
+        if guard.get("session_request") and guard.get("session_stage") in ("wait", "tun_wait", "reference_wait", "transport_wait"):
             if retry:
                 retry.version = recheck.revision()
         elif guard.get("session_request"):
@@ -229,6 +229,15 @@ def prepare(svc, state, guard, obs, req, enrolled):
         raise UserError("暂停记录或连接检查失败") from None
     if not valid() or not svc.sessions.validate(state, guard, dict(svc.integrity(state), token_live=svc.token_live())):
         raise UserError("旧连接检查期间恢复条件变化")
+    queues = svc.probes.handoff_tcp(state)
+    if queues != "clear":
+        text = ("受保护目标仍有连接正在建立或有待发送数据" if queues == "pending" else "尚未确认受保护目标的连接队列")
+        guard.update(session_stage="transport_wait", session_note=text + "，保持隔离并重新检查")
+        note(guard, "transport_waiting", guard["session_note"])
+        snapshots.commit(state, guard)
+        raise UserError(text)
+    if not valid():
+        raise UserError("检查连接队列时保护条件变化")
     # Keep the OLDER measurement timestamp. No new TTL for this handoff.
     obs.update(claude_egress=result, claude_egress_ok=True, claude_egress_why=None,
                tunnel_verified=True)
@@ -242,7 +251,8 @@ def verify_empty(svc, state, guard, obs, enrolled):
     try:
         if svc.sessions.cut(state) and not svc.sessions.pending() and route_stable(svc):
             result = svc.probes.held_tun(svc, state, dict(obs))
-            ok = bool(result == enrolled == strict.target(svc.cfg) and policy.verified(obs, svc.clock())
+            ok = bool(result == enrolled == strict.target(svc.cfg) and svc.probes.handoff_tcp(state) == "clear"
+                      and policy.verified(obs, svc.clock())
                       and svc._cfg_stamp == svc._config_stamp() and svc.token_live()
                       and svc.integrity(state)["complete"] and svc.sessions.cut(state)
                       and not svc.sessions.pending() and not svc.inspector().confirm_path(obs)

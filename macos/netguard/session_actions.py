@@ -28,19 +28,22 @@ def _groups(held, guard, uid):
     blocked = guard.get("session_blockers", [])
     for group in sorted(families.values(), key=lambda seq: min(r["start"] for r in seq)):
         rows = sorted(group, key=lambda r: r["pid"])
-        embedded = [r for r in rows if r["role"] == "embedded"]
-        kind = ("cli" if rows[0]["origin"] == "cli" else
-                "desktop" if any(r["role"] == "main" for r in rows) else
-                "embedded" if embedded == rows else "detached")
-        options = [(kind, rows)]
-        if embedded and embedded != rows:
-            options.append(("embedded", embedded))
+        units = defaultdict(list)
+        for row in rows:
+            if "unit" in row or row["role"] == "embedded":
+                units[row.get("unit", row["pid"])].append(row)
+        options = [("embedded", subset) for subset in units.values()]
+        if not any(subset == rows for _, subset in options):
+            kind = ("cli" if rows[0]["origin"] == "cli" else
+                    "desktop" if any(r["role"] == "main" for r in rows) else "detached")
+            options.append((kind, rows))
         for scope, subset in options:
             # A confirmation is invalid after any change to the family,
             # incident or console user, even if the displayed count is equal.
-            value = [guard["triggers"], guard["since"], uid, scope, rows]
+            value = [guard["triggers"], guard["since"], uid, scope, rows, [r["pid"] for r in subset]]
             ticket = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
             yield dict(ticket=ticket, kind=scope, count=len(subset), late=rows[0]["late"],
+                       started=min(r["start"][0] for r in subset),
                        blocked=any(block_key(r) in blocked for r in subset)), subset
 
 
@@ -51,7 +54,9 @@ def block_key(row):
 
 def describe(manager, probe, guard):
     rows = manager.snapshot()
-    return len(rows), [item for item, _ in _groups(rows, guard, _console(probe))]
+    choices = [item for item, _ in _groups(rows, guard, _console(probe))]
+    choices.sort(key=lambda item: (not item["blocked"], item["count"], item["started"], item["ticket"]))
+    return len(rows), choices
 
 
 def _close(manager, probe, guard, ticket):

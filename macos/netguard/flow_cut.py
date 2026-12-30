@@ -49,6 +49,56 @@ def _scope(cfg, state):
     return targets, configured
 
 
+def queued_tcp(text, cfg, state):
+    """A denied TCP open can still be awaiting retransmission even with
+    an empty PF state table. Read only numeric kernel queues. Never retain
+    addresses, ports, process names or contents in status or event records.
+    """
+    targets, networks = _scope(cfg, state)
+    header = "Proto Recv-Q Send-Q Local Address Foreign Address (state)"
+    found = False
+    _require(isinstance(text, str) and len(text) <= 8 * 1024 * 1024)
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields or line.startswith("Active Internet connections"):
+            continue
+        if " ".join(fields) == header:
+            _require(not found)
+            found = True
+            continue
+        _require(found and len(fields) == 6 and fields[0] in ("tcp4", "tcp6", "tcp46")
+                 and fields[1].isdigit() and fields[2].isdigit())
+        phase = fields[5].rstrip("*")
+        _require(phase in {"CLOSED", "LISTEN", "SYN_SENT", "SYN_RECEIVED", "SYN_RCVD", "ESTABLISHED",
+                           "CLOSE_WAIT", "FIN_WAIT_1", "FIN_WAIT_2", "CLOSING", "LAST_ACK", "TIME_WAIT"})
+        if phase not in ("SYN_SENT", "SYN_RECEIVED", "SYN_RCVD") and not int(fields[2]):
+            continue
+        host, _, port = fields[4].rpartition(".")
+        _require(port.isdigit() and 0 < int(port) < 65536 and host)
+        peer = ipaddress.ip_address(host.partition("%")[0])
+        if peer.version == 6 and peer.ipv4_mapped:
+            peer = peer.ipv4_mapped
+        if peer in targets or any(peer in network for network in networks):
+            return True
+    _require(found)
+    return False
+
+
+def handoff_tcp(runner, cfg, state):
+    """An additional veto only. Never infer an exit or permission from it."""
+    try:
+        for attempt in range(3):
+            if attempt:
+                time.sleep(.15)
+            row = runner(["/usr/sbin/netstat", "-anWl", "-p", "tcp"], timeout=1)
+            _require(row.returncode == 0 and not row.stderr)
+            if queued_tcp(row.stdout, cfg, state):
+                return "pending"
+        return "clear"
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return "unknown"
+
+
 def _read_pairs(pf, targets, networks):
     text = pf._pf("-s", "states").stdout
     # NAT can display an extra, parenthesized address. We cannot infer

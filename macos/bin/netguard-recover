@@ -60,6 +60,7 @@ if [ -d "$ROOT" ]; then
     (umask 077; : > "$ROOT/strict.maintenance") || exit 1
     # Drain a concurrent watchdog STOP before examining the journal. Do not
     # authorize a SIGCONT when removing protection or uninstalling NetGuard.
+    if [ -L "$ROOT/claude-held.json.lock" ]; then echo "暂停锁异常，保留规则。"; exit 1; fi
     if [ -f "$ROOT/claude-held.json.lock" ]; then
         exec 6>>"$ROOT/claude-held.json.lock"
         /usr/bin/lockf -s -t 5 6 || { echo "进程保护尚未完成，保留当前规则。"; exit 1; }
@@ -67,7 +68,7 @@ if [ -d "$ROOT" ]; then
     fi
     held="$ROOT/claude-held.json"
     if [ -L "$held.required" ]; then echo "暂停凭据异常，保留规则。"; exit 1; fi
-    if [ -e "$held.required" ] && [ ! -e "$held" ]; then
+    if { [ -e "$held.required" ] || [ -s "$held.lock" ]; } && [ ! -e "$held" ]; then
         /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from netguard import freeze; freeze.discard()' "$ROOT/lib" ||
             { echo "暂停记录缺失，请重启后再试紧急恢复。"; exit 1; }
     fi

@@ -45,7 +45,8 @@ die() { printf '\033[31m失败：%s\033[0m\n' "$*" >&2; exit 1; }
 # A timed pause still requires the watchdog. Refuse before building or touching the installation.
 refuse_strict() {
     if [ -e "$ROOT/claude-held.json" ] || [ -L "$ROOT/claude-held.json" ] ||
-            [ -e "$ROOT/claude-held.json.required" ] || [ -L "$ROOT/claude-held.json.required" ]; then
+            [ -e "$ROOT/claude-held.json.required" ] || [ -L "$ROOT/claude-held.json.required" ] ||
+            [ -s "$ROOT/claude-held.json.lock" ] || [ -L "$ROOT/claude-held.json.lock" ]; then
         die "存在暂停的 Claude 会话。请先完成核验与恢复，再更新程序。"
     fi
     if [ -e "$ROOT/strict.required" ] || [ -L "$ROOT/strict.required" ] ||
