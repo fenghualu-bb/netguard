@@ -184,7 +184,7 @@ def _inspect(held, engine, blockers=None):
         blockers = []
     unreadable = False
     for row in held.values():
-        stopped = procs.stopped_if_same(row)
+        stopped = procs.held_if_same(row)
         if stopped is None:
             continue
         _require(stopped)
@@ -193,7 +193,7 @@ def _inspect(held, engine, blockers=None):
             worker = active and _worker(row, held, engine)
         except (Error, OSError):
             active, worker = "unknown", False
-        after = procs.stopped_if_same(row)
+        after = procs.held_if_same(row)
         if after is None:
             continue  # kernel confirmed exit, including during an fd read
         _require(after)
@@ -258,7 +258,7 @@ def _check(manager):
     freeze._save(held, changing=True)
     count = 0
     for row in workers:
-        stopped = procs.stopped_if_same(row)
+        stopped = procs.held_if_same(row)
         if stopped is None:
             continue
         _require(stopped and _worker(row, held, manager.engine))

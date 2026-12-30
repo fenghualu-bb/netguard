@@ -165,6 +165,66 @@ class TemporaryHold(unittest.TestCase):
         self.assertEqual(call.call_count, 3)
         self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
 
+    def test_run_before_zombie_does_not_send_cont_to_exiting_worker(self):
+        call, info = self._unreadable_child()
+        self._patch(procs, "current", side_effect=lambda pid, **_: self.rows.get(pid))
+        self.rows[12]["stopped"] = False
+        lookup = call.side_effect
+
+        def run_before_death(*args):
+            info.status = procs.SZOMB if call.call_count >= 4 else 2
+            info.flags = procs.PROC_FLAG_INEXIT if call.call_count > 1 else 0
+            return lookup(*args)
+
+        call.side_effect = run_before_death
+        with patch.object(procs.time, "monotonic", return_value=3.0):
+            self.assertEqual(self.h.resume(lambda: True), 3)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
+        self.assertFalse(self.h.pending())
+
+    def test_unexpected_run_must_not_become_a_stop_or_permission(self):
+        call, info = self._unreadable_child()
+        self._patch(procs, "current", side_effect=lambda pid, **_: self.rows.get(pid))
+        self.rows[12]["stopped"] = False
+        for phase, traced, start in ((2, 0, 12), (procs.SSTOP, 0, 12), (procs.SZOMB, 2, 12),
+                                     (procs.SZOMB, 0, 13)):
+            with self.subTest(status=phase, traced=traced, start=start):
+                info.status, info.flags, info.start_tvusec = phase, traced, start
+                with patch.object(procs.time, "sleep", side_effect=AssertionError("waited on a live task")):
+                    with self.assertRaisesRegex(freeze.Error, "外部恢复"):
+                        self.h.resume(lambda: self.fail("grant requested after external resume"))
+                self.assertTrue(self.h.pending())
+                self.assertFalse(any(sig == signal.SIGCONT for _, sig in self.signals))
+        self.assertGreaterEqual(call.call_count, 4)
+
+    def test_already_running_at_last_signal_check_needs_terminal_proof(self):
+        call, _ = self._unreadable_child()
+        inject = self.engine.sender
+        refused = []
+        self._patch(procs, "current", side_effect=lambda pid, **_: None if pid in refused else self.rows.get(pid))
+
+        def signal_boundary(row, sig):
+            if row["pid"] == 12:
+                refused.append(12)
+                return errno.EALREADY
+            return inject(row, sig)
+
+        self.engine.sender = signal_boundary
+        self.assertEqual(self.h.resume(lambda: True), 3)
+        self.assertFalse(self.h.pending())
+        self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
+        self.assertEqual(refused, [12])
+        self.assertEqual(call.call_count, 2)  # before skipping the signal, and the final cohort check
+
+    def test_already_running_still_live_at_last_signal_boundary_aborts(self):
+        self.h.hold()
+        self.engine.sender = lambda row, sig: errno.EALREADY
+        with patch.object(procs, "exited_while_held", return_value=False), self.assertRaises(freeze.Error):
+            self.h.resume(lambda: True)
+        self.assertTrue(self.h.pending())
+        self.assertFalse(any(sig == signal.SIGCONT for _, sig in self.signals))
+
     def test_missing_record_with_no_exit_proof_never_wakes_a_sibling(self):
         call, _ = self._unreadable_child()
         call.side_effect = None
@@ -265,7 +325,7 @@ class TemporaryHold(unittest.TestCase):
     def test_external_continue_during_hold_fails_closed(self):
         self.h.hold()
         self.rows[10]["stopped"] = False
-        with self.assertRaises(freeze.Error):
+        with patch.object(procs, "_libproc", side_effect=PermissionError()), self.assertRaises(freeze.Error):
             self.h.hold()
         self.assertEqual(self.h.terminate(), 4)
 

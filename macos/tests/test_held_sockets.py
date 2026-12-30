@@ -126,6 +126,9 @@ class PrepareTests(unittest.TestCase):
         self.save = install(hs.freeze, "_save", side_effect=lambda rows, changing=False:
                             self.journals.append((set(rows), changing)))
         self.stopped = install(hs.procs, "stopped_if_same", return_value=True)
+        # Synthetic PIDs must never be looked up on the host. A simulated
+        # wake stays a veto unless the fake kernel separately proves death.
+        self.exited = install(hs.procs, "exited_while_held", return_value=False)
         self.current = install(hs.procs, "current", return_value=dict(self.worker, ppid=10))
         self.sockets = install(hs, "_sockets", side_effect=lambda pid: pid == 11)
         self.gone = install(hs, "_gone", return_value=True)
@@ -236,6 +239,15 @@ class PrepareTests(unittest.TestCase):
         with self.assertRaises(hs.Error) as error:
             hs.prepare(self.manager)
         self.assertNotIsInstance(error.exception, hs.Waiting)
+
+    def test_terminal_confirmation_after_live_read_skips_only_the_dead_helper(self):
+        self.stopped.side_effect = [True, True, False]
+        self.exited.side_effect = lambda row: row is self.worker
+        self.assertEqual(hs.prepare(self.manager), 0)
+        self.exited.assert_called_once_with(self.worker)
+        self.sockets.assert_called_once_with(10)
+        self.engine.sender.assert_not_called()
+        self.save.assert_not_called()
 
     def test_relay_reset_before_timeout_preserves_cli(self):
         self.held.pop(11)

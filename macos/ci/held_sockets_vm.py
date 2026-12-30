@@ -42,7 +42,7 @@ def run(root, runner):
     """
     subprocess.run(["/usr/bin/clang", "-x", "c", "-fsyntax-only", "-"], input=src.encode(),
                    check=True, timeout=10)
-    for mode in ("empty", "relay", "udp", "desktop"):
+    for mode in ("empty", "relay", "udp", "wake", "desktop"):
         with ExitStack() as stack:
             listen = stack.enter_context(socket.socket())
             listen.bind(("127.0.0.1", 0))
@@ -86,6 +86,27 @@ def run(root, runner):
             manager = freeze.Hold(claude.Engine(config.validate({}), snapshot=lambda: [row]))
             assert manager.hold() == 1
             assert procs.stopped_if_same(row)
+            if mode == "wake":
+                # Separate control case: a truly resumed process is alive,
+                # not a SIGKILL in transit. Never treat it as retired.
+                assert procs.signal_if_same(row, signal.SIGCONT) == 0
+                end = time.monotonic() + 1
+                while procs.stopped_if_same(row):
+                    assert time.monotonic() < end
+                    time.sleep(.005)
+                assert child.poll() is None and procs.current(child.pid) == row
+                called = []
+                try:
+                    manager.resume(lambda: called.append(True) or True)
+                except freeze.Error as exc:
+                    assert "外部恢复" in str(exc)
+                else:
+                    raise AssertionError("external CONT mistaken for worker death")
+                assert manager.pending() and not called and child.poll() is None
+                assert manager.terminate() == 1 and not manager.pending()
+                assert child.wait(timeout=3) == -signal.SIGKILL
+                print("PASS live external CONT refused before authorization, strict fallback retained")
+                continue
             if mode != "empty":
                 # Both CLI-side preflight and daemon-side final gate see a
                 # real live stream. Neither can grant, signal or lose the PID.
@@ -154,7 +175,7 @@ def _desktop(root, runner, inherited, peer, stack):
     #include <unistd.h>
     int main(int argc, char **argv) {
         if (argc != 3) return 1;
-        for (int pass = 0; pass < 13; ++pass) {
+        for (int pass = 0; pass < 97; ++pass) {
             pid_t pid = fork();
             if (pid < 0) return 2;
             if (!pid) {
@@ -233,7 +254,7 @@ def _desktop(root, runner, inherited, peer, stack):
     # A worker can die exactly between descriptor validation and resume.
     # The frozen parent will reap it and finish normally, without an
     # assumption that a missing/short record alone proves its death.
-    for trial in range(12):
+    for trial in range(96):
         if trial:
             rows[1] = next_worker()
             assert procs.current(proc.pid) == window
@@ -241,4 +262,4 @@ def _desktop(root, runner, inherited, peer, stack):
         assert procs.signal_if_same(rows[1], signal.SIGKILL) == 0
         assert manager.resume(lambda: True) in (1, 2) and not manager.pending()
     assert proc.wait(timeout=3) == 0
-    print("PASS 12 worker exits at continuation boundary, same parent resumed and reaped every worker")
+    print("PASS 96 worker exits at continuation boundary, same parent resumed and reaped every worker")

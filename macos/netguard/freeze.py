@@ -352,7 +352,7 @@ class Hold:
             for _ in range(5):
                 before = set(owned)
                 for pid, row in list(owned.items()):
-                    stopped = procs.stopped_if_same(row)
+                    stopped = procs.held_if_same(row)
                     if stopped is None:
                         del owned[pid]
                     elif not stopped:
@@ -363,9 +363,11 @@ class Hold:
                 batch = {}
                 for target in targets:
                     row = target["row"]
-                    stopped = procs.stopped_if_same(row)
+                    prior = owned.get(row["pid"])
+                    stopped = (procs.held_if_same(prior) if prior and claude.identity(prior) == claude.identity(row)
+                               else procs.stopped_if_same(row))
                     if stopped is False:
-                        if row["pid"] in owned:
+                        if prior:
                             raise Error("已暂停的进程发生变化")
                         batch[row["pid"]] = {k: row[k] for k in ("pid", "uid", "ruid", "start", "path")}
                         batch[row["pid"]]["origin"] = target["origin"]
@@ -407,7 +409,7 @@ class Hold:
                 raise Error("进程操作中断，拒绝恢复")
             live = []
             for row in owned.values():
-                stopped = procs.stopped_if_same(row)
+                stopped = procs.held_if_same(row)
                 if stopped is False:
                     raise Error("进程已由外部恢复")
                 if stopped:
@@ -425,6 +427,8 @@ class Hold:
                 result = self.engine.sender(row, signal.SIGCONT)
                 if result == 0:
                     count += 1
+                elif result == errno.EALREADY and procs.exited_while_held(row):
+                    continue
                 elif result != errno.ESRCH:
                     raise Error("恢复进程失败")
             try:

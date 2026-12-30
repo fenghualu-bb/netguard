@@ -393,15 +393,22 @@ with util.StateLock():
     util.write_text(strict.path('required'), '1', mode=0o600)"
 # Use two actual interpreter launches. A process-relative clock used to make
 # the watchdog close immediately, which an eventual-block-only check missed.
-sleep 7
+# Start the second interpreter before the observation window. A slow VM
+# can take over a second just to import. Still require the last second of
+# the SAME pause, then wait for its original deadline; never renew it.
+sleep 4
 check "相隔七秒的新进程确认监测心跳已更新、暂停未提前结束且基础规则仍在" py "
 import os, time
 from netguard import pfrules, state, strict
-st, _ = state.read()
-rec = st['strict']
-now = time.time()
+initial, _ = state.read()
+rec = initial['strict']
 expires = rec['since'] + strict.PAUSE
-assert 0 < expires - now <= 1
+assert strict.mode(initial) == 'paused' and strict.current(rec, time.time())
+time.sleep(max(0, expires - 1 - time.time()))
+st, _ = state.read()
+now = time.time()
+assert st['strict'] == rec
+assert 0 < expires - now <= 1, ('pause observation missed', expires-now)
 assert strict.mode(st) == 'paused' and strict.current(rec, now)
 beat = os.stat(strict.path('heartbeat')).st_mtime
 assert beat > expires - 8 and strict.alive(time.time())

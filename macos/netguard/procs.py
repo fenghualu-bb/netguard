@@ -193,13 +193,20 @@ def _signal_identity(row):
             and isinstance(path, str) and os.path.isabs(path) and "\0" not in path)
 
 
-def _same_zombie(row):
+def _same_zombie(row, *, was_running=False):
     # A stopped parent cannot reap a dead helper. kill(pid, 0) may still
     # succeed, and normal libproc lookups omit zombies. Ask for them explicitly.
     info = _BSDInfo()
     try:
         lib = _libproc()
-        for attempt in range(EXIT_SAMPLES):
+        # XNU kern_sig.c sets SRUN for SIGKILL even on a frozen task,
+        # before the exit flag and zombie become visible. A real external
+        # CONT must still fail: never sleep on an unexpected live record.
+        # Only an irrevocable exit can be followed through the normal
+        # bounded wait. A second stop does not undo an observed wake.
+        until = time.monotonic() + .001 if was_running else 0
+        reads = attempt = 0
+        while attempt < EXIT_SAMPLES:
             size = lib.proc_pidinfo(row["pid"], PROC_PIDTBSDINFO, 1,
                                     ctypes.byref(info), ctypes.sizeof(info))
             if size:
@@ -210,7 +217,15 @@ def _same_zombie(row):
                     return False
                 if info.status == SZOMB:
                     return True
-            if attempt + 1 == EXIT_SAMPLES:
+                if was_running and info.status == SSTOP:
+                    return False
+                if was_running and not info.flags & PROC_FLAG_INEXIT:
+                    reads += 1
+                    if reads >= 96 or time.monotonic() >= until:
+                        return False
+                    continue
+            attempt += 1
+            if attempt == EXIT_SAMPLES:
                 return False
             # During exit the live path may already be unreadable but the
             # full BSD record still reports the same process as running.
@@ -264,6 +279,23 @@ def stopped_if_same(row):
     if error:
         raise OSError(error, "Cannot confirm process identity or stop state")
     return fresh["stopped"]
+
+
+def exited_while_held(row):
+    """Only after an exact, owned stop was seen running or CONT returned
+    EALREADY. Never signal, revive, or count a live/ambiguous identity as
+    gone. Reaping by the parent is also possible during a group resume.
+    """
+    return (_signal_identity(row) and 1 < row["pid"] < 2**31 and row["pid"] != os.getpid()
+            and _same_zombie(row, was_running=True))
+
+
+def held_if_same(row):
+    """Journal entries only. An observed run is a veto unless death is proved."""
+    stopped = stopped_if_same(row)
+    if stopped is False and exited_while_held(row):
+        return None
+    return stopped
 
 
 def reassert_stop(row):
