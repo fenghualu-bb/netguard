@@ -8,8 +8,10 @@ import hashlib
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -25,12 +27,31 @@ def run(runner, pf, start_children):
                                                       "/Library/LaunchDaemons/com.netguard.daemon.plist"))):
         raise RuntimeError("Only for a disposable guest under session_continuity.py")
     import fakes
-    from netguard import claude, config, freeze, paths, policy, procs, service, state, strict
+    from netguard import claude, config, freeze, held_sockets, paths, policy, procs, service, state, strict
 
     assert not pf.anchor_rules().strip()
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
-        children, snapshot, replace_cli = start_children(stack, root, runner, procs, include_browser=True)
+        # A real half-closed socket with unread data, held only by the
+        # desktop-bundled worker. The peer is outside all synthetic targets.
+        listener = stack.enter_context(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(3)
+        stream = stack.enter_context(socket.create_connection(listener.getsockname(), timeout=3))
+        peer = stack.enter_context(listener.accept()[0])
+        listener.close()
+        peer.settimeout(3)
+        peer.sendall(b"x" * 512)
+        peer.shutdown(socket.SHUT_WR)
+        assert stream.recv(1, socket.MSG_PEEK) == b"x"
+        children, snapshot, replace_cli = start_children(stack, root, runner, procs, embedded_fd=stream.fileno())
+        stream.close()
+        worker = children["embedded"].pid
+        end = time.monotonic() + 3
+        while held_sockets._sockets(worker) != "half":
+            assert time.monotonic() < end
+            time.sleep(.01)
         identities = {r["pid"]: r for r in snapshot()}
         case = unittest.TestCase()
         stack.callback(case.doCleanups)
@@ -44,9 +65,9 @@ def run(runner, pf, start_children):
         sent = []
 
         def deliver(row, sig):
-            # Never forward a signal to anything but the two exact targets.
+            # Never forward a signal to anything but the exact targets.
             pid = row["pid"]
-            assert pid in (children["main"].pid, children["cli"].pid)
+            assert pid in (children["main"].pid, children["cli"].pid, worker)
             assert claude.identity(row) == claude.identity(identities[pid])
             snap, guard, grant = state.read_with_grant()
             assert snap["claude_block"] and guard["lockdown"] and grant is None
@@ -100,7 +121,7 @@ def run(runner, pf, start_children):
         assert config.load()["claude_risk_action"] == "exit"
 
         for explicit in (False, True):
-            roles = ("main", "cli")
+            roles = ("main", "embedded", "cli")
             if explicit:
                 # A newly launched independent Code must still be protected
                 # after the first incident, without reusing an old identity.
@@ -111,6 +132,9 @@ def run(runner, pf, start_children):
             assert {e["row"]["pid"] for e in svc.engine.classify()["entries"]} == wanted
             previous = state.read_with_grant()[2]
             assert previous and strict.target(svc.cfg) == target
+            if not explicit:
+                assert held_sockets._sockets(worker) == "half"
+                assert "127.0.0.1" not in pr.fake_ips
             sent.clear()
             clock.advance(5)
             svc._fast_finding = {"key": "unverified", "text": "fixture deadline"}
@@ -124,6 +148,13 @@ def run(runner, pf, start_children):
             assert "unverified" in svc.read_guard()["reason_codes"]
             isolated()
             restrictive = pf.anchor_rules()
+            if not explicit:
+                assert "127.0.0.1" not in pf.table_addresses()
+                try:
+                    assert peer.recv(1) == b""
+                except ConnectionResetError:
+                    pass  # Darwin may reset on close with unread receive data.
+                print("PASS exit closed the real out-of-table CLOSE_WAIT worker with unread bytes")
 
             def release():
                 clock.advance(1)

@@ -26,7 +26,7 @@ def stop_child(child):
     child.wait(timeout=5)
 
 
-def start_children(stack, root, runner, procs, *, include_browser=False):
+def start_children(stack, root, runner, procs, *, embedded_fd=None):
     # Use canonical paths, as libproc returns /private/tmp rather than /tmp.
     app = root / "Claude.app"
     for directory in (root, app, app / "Contents", app / "Contents/MacOS"):
@@ -43,12 +43,15 @@ def start_children(stack, root, runner, procs, *, include_browser=False):
                    check=True, timeout=30)
     binaries = [("main", root / "Claude.app/Contents/MacOS/Claude"),
                 ("cli", root / "claude"), ("control", root / "unrelated")]
-    if include_browser:
+    if embedded_fd is not None:
+        (app / "Contents/Resources").mkdir(mode=0o755)
+        binaries.append(("embedded", app / "Contents/Resources/claude"))
         binaries.append(("browser", root / "Google Chrome"))
     for name, executable in binaries:
         shutil.copyfile(program, executable)
         executable.chmod(0o755)
-        child = subprocess.Popen([str(executable)], user=runner.pw_uid,
+        inherited = (embedded_fd,) if name == "embedded" else ()
+        child = subprocess.Popen([str(executable)], user=runner.pw_uid, pass_fds=inherited,
                                  group=runner.pw_gid, extra_groups=())
         stack.callback(stop_child, child)
         until = time.monotonic() + 5
@@ -157,6 +160,13 @@ def main():
     time.sleep(recheck.WINDOW + 1)
     assert util.elapsed() - launched >= recheck.WINDOW
     original = baseline()
+    # Separate real exit and legacy continuation exercises, both with a
+    # pristine guest PF baseline. Keep the full continuation stress suite.
+    sys.path.insert(0, str(src / "ci"))
+    import exit_vm
+    exit_vm.run(runner, pf, start_children)
+    assert not pf.anchor_rules().strip() and baseline() == original
+    print("PASS exit exercise restored the empty anchor and guest firewall baseline")
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
         children, snapshot, replace_cli = start_children(stack, root, runner, procs)
@@ -171,7 +181,6 @@ def main():
             case, whitelist=[target, alternate], proxy_down="block", exit_check="claude",
             require_claudeguard=False, require_global_mode=True, claude_cleanup="full",
             claude_app_paths=[str(root / "Claude.app")])
-        sys.path.insert(0, str(src / "ci"))
         import held_sockets_vm
         held_sockets_vm.run(root, runner)
         svc.pf = pf
@@ -448,12 +457,6 @@ def main():
         print("PASS enrolled release: rejected another allowed IP, required fresh grant on the original exit")
     assert not pf.anchor_rules().strip() and baseline() == original
     print("PASS empty anchor, original firewall state, main rules, configuration and hosts")
-    # Exercise the alternate policy from a fresh, empty state only after
-    # the original pause-and-resume drill has restored the guest baseline.
-    import exit_vm
-    exit_vm.run(runner, pf, start_children)
-    assert not pf.anchor_rules().strip() and baseline() == original
-    print("PASS exit exercise restored the empty anchor and guest firewall baseline")
 
 
 if __name__ == "__main__":
