@@ -51,6 +51,7 @@ class Sessions:
         self.broken = False
         self.count = 0
         self.cut_stage = None
+        self.repaired_at = 0.0
 
     def manager(self):
         if self._manager is None:
@@ -71,6 +72,12 @@ class Sessions:
                     m = self.manager()
                     try:
                         observed = m.hold()
+                        if getattr(m, "repaired", False) is True:
+                            self.repaired_at = time.monotonic()
+                            self.svc._timeout_recovery = None
+                            self.svc._isolation_failures += 1
+                            recovery.note(self.svc.read_guard(), "journal_restored",
+                                          "已从当前启动会话的完整备份恢复暂停记录，仍需重新核验")
                         count = getattr(m, "owned_count", None)
                         self.count = count if type(count) is int else observed
                     except freeze.Busy:
@@ -148,7 +155,8 @@ class Sessions:
                 flow_cut.revoke(s.pf, s.cfg, state, read_only=True)
                 recovery.note(s.read_guard(), "flow_rechecked", "已在隔离中重新读全连接表，未发现旧连接")
             self.cut_stage = "隔离后路径"
-            return (s.token_live() and s.probes.tun_interface() == state["iso_tun"]
+            return (s.token_live() and s.inspector().identity() == state["iso_identity"]
+                    and s.probes.tun_interface() == state["iso_tun"]
                     and s.probes.route_interface() == state["iso_tun"]
                     and s.probes.tun_binding(state["iso_tun"]) == state["iso_binding"])
         except Exception as exc:
@@ -257,6 +265,8 @@ class Sessions:
         with self.lock:
             if not state.get("session_hold") and not self.pending():
                 snapshots.commit(state, guard, flow_grant=grant)
+                if self._manager is not None:
+                    self._manager.late = False
                 self.broken = False
                 return bool(grant)
             if not grant:
@@ -311,6 +321,7 @@ class Sessions:
             self.broken = False
             self.count = 0
             self.manager().late = False
+            self.repaired_at = 0.0
             if n:
                 recovery.note(guard, "session_resumed", "登记出口与新隧道授权已核验，已恢复 %d 个原进程" % n,
                               resumed=n)

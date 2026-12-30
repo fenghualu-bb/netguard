@@ -491,8 +491,12 @@ class Service:
                         state.get("iso_identity") != self.inspector().identity() or
                         state.get("iso_binding") != self.probes.tun_binding(state.get("iso_tun")) or
                         not 0 <= self.clock() - self._claude_table["at"] < CLAUDE_TABLE_EVERY):
+                    previous = dict(state)
                     self.fill_claude_table(state, reloaded=not integ.get("table_match"))
-                    self.write_state(state)
+                    # Do not invalidate a live auto-review with our own
+                    # identical DNS refresh. A real change still cancels it.
+                    if state != previous or not integ["complete"] or not state.get("session_hold"):
+                        self.write_state(state)
                     integ = self.integrity(state)
                     integ["token_live"] = self.token_live()
                 return integ
@@ -741,7 +745,19 @@ class Service:
             integ = self.ensure_rules(state) if state["killswitch"] else None
             self.sessions.validate(state, guard, integ)
             if state.get("session_hold"):
-                req = guard.get("session_request")
+                with self.sessions.lock:
+                    req = guard.get("session_request")
+                    if self.sessions.repaired_at:
+                        # A watchdog may have already repaired and confirmed
+                        # every stop *before* the user started a new review.
+                        # No older or automatic consent survives repair.
+                        self._timeout_recovery = None
+                        if not (recovery.current(self, state, guard, req) and not req["auto"]):
+                            guard["manual_required"] = True
+                            recovery.cancel(guard, "暂停名单已复原，请重新核验")
+                            req = None
+                            snapshots.commit(state, guard)
+                        self.sessions.repaired_at = 0.0
                 if req and recovery.progress(self, state, guard, req):
                     return guard
                 self.sessions.refresh_wait(state, guard)
@@ -1146,6 +1162,8 @@ class Service:
             state["session_hold"] = True
         else:
             state.pop("session_hold", None)
+        if state.get("session_hold") and guard["manual_required"]:
+            guard["session_risk"] = guard["reason_codes"]
         killed, complete = self._restrict(state, guard, check_base=check_base)
         result = "隔离规则已核对" if complete else "网络隔离未完整核验，保留进程限制"
         if self._process_error:
@@ -1173,6 +1191,10 @@ class Service:
         with util.StateLock():
             state, guard = snapshots.read()
             guard.update(check_error=self._watch_error, observations={}, last_findings=[item["text"]])
+            if guard.get("session_request"):
+                recovery.cancel(guard, "后台检查中断，保持隔离，请重新核验")
+                guard["manual_required"] = True
+                guard["last_verified"] = 0
             interrupted = state.pop("timeout_review_until", None) is not None
             if (state["killswitch"] and guard["enabled"] and not state["claude_block"]
                     and (interrupted or not policy.fresh(guard["last_verified"], self.clock()))):
@@ -1300,7 +1322,13 @@ class Service:
                     guard["session_note"] = "普通出口尚无结果，正式解锁仍需取得此项结果"
                 elif not obs.get("claude_egress"):
                     guard["session_note"] = "尚未取得完整的 Claude 出口结果，继续保持隔离"
-                if guard.get("session_request") and not request:
+                if (recovery.reference_only(self, state, guard, obs, findings)
+                        and (not request or recovery.current(self, state, guard, request, obs))
+                        and (not retry or self._recheck_current(retry))):
+                    recovery.request(self, state, guard, obs, retry)
+                    guard.update(session_stage="reference_wait", session_note="普通出口超时，保持隔离并重新核验")
+                    recovery.note(guard, "reference_waiting", guard["session_note"])
+                elif guard.get("session_request") and not request:
                     recovery.cancel(guard, "本次手动核验未通过，保持隔离")
             if any(f["key"] in policy.MANUAL for f in findings):
                 guard["manual_required"] = True
@@ -1330,7 +1358,8 @@ class Service:
                 if (policy.verified(obs, self.clock()) and not self.inspector().confirm_path(obs)
                         and recovery.route_stable(self) and self.integrity(state)["complete"]
                         and self.token_live() and self._cfg_stamp == self._config_stamp()
-                        and strict.target(self.cfg) == enrolled and (not retry or self._recheck_current(retry))):
+                        and strict.target(self.cfg) == enrolled and (not retry or self._recheck_current(retry))
+                        and (not request or recovery.current(self, state, guard, request, obs))):
                     recovery.request(self, state, guard, obs, retry)
                 else:
                     recovery.cancel(guard, "等待期间核验条件发生变化，请重新核验")
@@ -1359,6 +1388,10 @@ class Service:
                 recovery.note(guard, "release_pending", "登记出口匹配，三端继续隔离，等待独立隧道核验")
                 return
             recovery.prepare(self, state, guard, obs, request, enrolled)
+        elif enrolled and session_hold.supported(self, state):
+            # A hard lock may have no journal. The browser still needs the
+            # same independent TUN proof before removal of its PF barrier.
+            recovery.verify_empty(self, state, guard, obs, enrolled)
         self._require_admin_mode(state, release=kind == "release")
         target = dict(state, claude_block=False)
         released = dict(guard)

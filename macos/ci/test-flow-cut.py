@@ -17,8 +17,89 @@ import struct
 import time
 import socket
 import subprocess
+import ssl
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import tempfile
+
+
+def local_tls(sealed):
+    """Only the test endpoint and its DNS name are mapped. No OS trust,
+    credentials, DNS, proxy, public TLS endpoint or browser is involved."""
+    with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(max_workers=1) as pool:
+        path = Path(d)
+        cert, key, cfg = map(lambda n: str(path / n), ("fixture.crt", "fixture.key", "fixture.cnf"))
+        Path(cfg).write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n"
+                             "[dn]\nCN=fixture.invalid\n[ext]\nsubjectAltName=DNS:fixture.invalid\n"
+                             "basicConstraints=critical,CA:TRUE\n")
+        subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-days", "1",
+                        "-nodes", "-config", cfg, "-keyout", key, "-out", cert],
+                       check=True, capture_output=True, timeout=15)
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(cert, key)
+        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client.load_verify_locations(cafile=cert)
+        client.minimum_version = ssl.TLSVersion.TLSv1_2
+
+        class FixtureContext:
+            check_hostname, verify_mode = client.check_hostname, client.verify_mode
+
+            def wrap_socket(self, stream, *, server_hostname, **kwargs):
+                assert server_hostname == "claude.ai"
+                return client.wrap_socket(stream, server_hostname="fixture.invalid", **kwargs)
+
+        with socket.socket() as local:
+            local.settimeout(7)
+            local.bind(("127.0.0.1", 0))
+            local.listen(4)
+
+            class LocalSocket(socket.socket):
+                def connect(self, address):
+                    assert address == ("127.0.0.1", 443)
+                    return super().connect(local.getsockname())
+
+                def getpeername(self):
+                    assert super().getpeername() == local.getsockname()
+                    return ("127.0.0.1", 443)
+
+            def serve(reply):
+                with local.accept()[0] as conn:
+                    conn.settimeout(6)
+                    try:
+                        stream = server.wrap_socket(conn, server_side=True)
+                    except ssl.SSLError:
+                        assert reply is None
+                        return
+                    with stream:
+                        data = b""
+                        while b"\r\n\r\n" not in data:
+                            part = stream.recv(2048)
+                            assert part and len(data) < 2048
+                            data += part
+                        assert data == (b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: claude.ai\r\n"
+                                        b"Accept: text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+                        stream.sendall(reply)
+
+            body = b"h=fixture.invalid\nip=192.0.2.44\ntls=TLSv1.3\n"
+            wire = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+            chunks = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n" % len(body) + body
+            for reply, expected in ((wire, True), (chunks + b"\r\n0\r\n\r\n", True),
+                                    (wire[:-1], False), (chunks, False), (None, False)):
+                task = pool.submit(serve, reply)
+                with LocalSocket() as raw:
+                    raw.bind(("127.0.0.1", 0))
+                    before = raw.getsockname()
+                    try:
+                        result = sealed._trace(raw, "127.0.0.1", client if reply is None else FixtureContext())
+                    except ssl.SSLCertVerificationError:
+                        assert reply is None
+                    except sealed.Unverified:
+                        assert not expected and reply is not None
+                    else:
+                        assert expected and result == "192.0.2.44"
+                    assert raw.getsockname() == before
+                task.result(7)
+        print("PASS loopback TLS accepted fixed and chunked trace, rejected truncations and wrong name, no cookies")
 
 
 def main():
@@ -39,6 +120,7 @@ def main():
     from strict_pf import wait_for_payload
     from netguard import config, flow_cut, paths, pfrules, probes, sealed, util
 
+    local_tls(sealed)
     pf = pfrules.PF()
     cfg = config.validate({})
     probe = probes.Probes(cfg)

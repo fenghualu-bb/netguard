@@ -43,7 +43,8 @@ def _basis(svc, state, guard):
 
 
 def request(svc, state, guard, obs, retry):
-    # A repeated click never renews an outstanding request.
+    # A repeated click never renews an outstanding manual request.
+    # The daemon cannot convert expired automatic evidence into a manual request.
     previous = guard.get("session_request")
     if previous and current(svc, state, guard, previous):
         return previous
@@ -66,6 +67,7 @@ def current(svc, state, guard, req, obs=None):
             or not 0 <= time.monotonic() - req["timer"] < recheck.WINDOW
             or not svc._cfg_stamp or svc._cfg_stamp != svc._config_stamp() or svc._path_changed
             or svc._watch_error or svc._process_error or svc._config_error or svc.sessions.broken
+            or (svc.sessions.repaired_at and req["timer"] <= svc.sessions.repaired_at)
             or not guard["lockdown"] or not guard["enabled"] or guard.get("check_error")
             or not state.get("session_hold") or not state.get("claude_block") or state.get("iso_unverified")
             or not supported(svc, state) or req["basis"] != _basis(svc, state, guard)
@@ -115,6 +117,7 @@ def restart(svc):
             cancel(guard, "守护进程已重启，请重新核验")
             snapshots.commit(state, guard)
 
+
 def fail_closed(svc, state, guard, stage):
     # The normal watchdog remains active. Durably refuse release and undo
     # any attempted switch. Never reuse an earlier "clean" state.
@@ -125,6 +128,20 @@ def fail_closed(svc, state, guard, stage):
     note(guard, "release_refused", guard["session_note"], stage=stage)
     snapshots.commit(state, guard)
     svc._timeout_recovery = None
+
+
+def reference_only(svc, state, guard, obs, findings):
+    """A missing ordinary reference cannot authorize release. The only
+    retryable kind is a confirmed empty timeout under continuous isolation."""
+    return (getattr(svc.probes, "reference_retryable", False) is True
+            and not obs.get("egress") and all(f["key"] == "unverified" for f in findings)
+            and not guard["manual_required"] and not guard.get("session_risk")
+            and guard["reason_codes"] == ["unverified"] and policy.verified(obs, svc.clock())
+            and obs["claude_egress"] == strict.target(svc.cfg) and not svc.inspector().confirm_path(obs)
+            and not svc._direct.pending and svc._cfg_stamp == svc._config_stamp()
+            and route_stable(svc) and svc.integrity(state)["complete"] and svc.token_live()
+            and state.get("iso_tun") == obs["tun"] and state.get("iso_identity") == obs["identity"]
+            and state.get("iso_binding") == obs["tun_binding"])
 
 
 def progress(svc, state, guard, req):
@@ -139,7 +156,7 @@ def progress(svc, state, guard, req):
     except UserError:
         # Waiting and rejection are different outcomes. A fresh verification
         # after an old socket disappears is still required in either case.
-        if guard.get("session_request") and guard.get("session_stage") in ("wait", "tun_wait"):
+        if guard.get("session_request") and guard.get("session_stage") in ("wait", "tun_wait", "reference_wait"):
             if retry:
                 retry.version = recheck.revision()
         elif guard.get("session_request"):
@@ -151,7 +168,7 @@ def progress(svc, state, guard, req):
 
 def prepare(svc, state, guard, obs, req, enrolled):
     """The original PF isolation must still be installed throughout this step."""
-    from . import freeze, held_sockets
+    from . import held_sockets
     from .service import UserError
     clear_wait(guard)
     guard["session_stage"] = "tunnel"
@@ -165,14 +182,23 @@ def prepare(svc, state, guard, obs, req, enrolled):
 
     if not valid():
         raise UserError("核验请求或路径已变化")
+    rejected = False
     try:
         result = svc.probes.held_tun(svc, state, dict(obs))
     except Exception as exc:
         # No exception text, addresses, or raw response in events.
         result = None
+        rejected = True
         note(guard, "tun_probe_failed", "隔离中未完成隧道核验", error=type(exc).__name__)
     if not valid():
+        # Restore an interrupted PF transaction immediately, even if the
+        # next ordinary tick is delayed. No release after a repaired change.
+        if not svc.integrity(state)["complete"] or not svc.token_live():
+            svc.sessions.validate(state, guard, svc.ensure_rules(state))
         raise UserError("核验期间隔离或路径发生变化")
+    if rejected:
+        fail_closed(svc, state, guard, "tunnel_invalid")
+        raise UserError("隧道结果或隔离条件异常，需重新核验")
     if not result:
         guard.update(session_stage="tun_wait", session_note="隧道核验未取得完整结果，保持隔离并重试")
         note(guard, "tunnel_waiting", guard["session_note"])
@@ -187,7 +213,7 @@ def prepare(svc, state, guard, obs, req, enrolled):
     # A second process may have appeared during the network measurements.
     # Keep isolation until every held descriptor and kernel state is checked.
     if not svc.sessions.stop():
-        svc.sessions.validate(state, guard, svc.integrity(state))
+        svc.sessions.validate(state, guard, dict(svc.integrity(state), token_live=svc.token_live()))
         raise UserError("会话暂停中断")
     try:
         if svc.sessions.pending():
@@ -207,3 +233,26 @@ def prepare(svc, state, guard, obs, req, enrolled):
     obs.update(claude_egress=result, claude_egress_ok=True, claude_egress_why=None,
                tunnel_verified=True)
     guard["session_stage"] = "resume"
+
+
+def verify_empty(svc, state, guard, obs, enrolled):
+    from .service import UserError
+    result = None
+    ok = False
+    try:
+        if svc.sessions.cut(state) and not svc.sessions.pending() and route_stable(svc):
+            result = svc.probes.held_tun(svc, state, dict(obs))
+            ok = bool(result == enrolled == strict.target(svc.cfg) and policy.verified(obs, svc.clock())
+                      and svc._cfg_stamp == svc._config_stamp() and svc.token_live()
+                      and svc.integrity(state)["complete"] and svc.sessions.cut(state)
+                      and not svc.sessions.pending() and not svc.inspector().confirm_path(obs)
+                      and route_stable(svc))
+    except Exception:
+        ok = False
+    if not ok:
+        if result and result != enrolled:
+            guard.update(manual_required=True, reasons=["隔离中隧道出口与登记地址不符"],
+                         reason_codes=["exit_changed"], last_verified=0)
+            snapshots.commit(state, guard)
+        svc.ensure_rules(state)
+        raise UserError("未确认隔离中的独立隧道出口，保持隔离")

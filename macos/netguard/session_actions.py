@@ -80,7 +80,7 @@ def _close(manager, probe, guard, ticket):
         until = time.monotonic() + .08
         pending = list(group)
         while pending:
-            pending = [r for r in pending if procs.stopped_if_same(r) is not None]
+            pending = [r for r in pending if not held_sockets.departed(r)]
             if not pending or time.monotonic() >= until:
                 break
             time.sleep(.005)

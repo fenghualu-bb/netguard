@@ -345,10 +345,12 @@ class Probes:
         """Still mandatory. Spend the existing budget on two independent
         attempts only if the first was a confirmed empty curl timeout."""
         self.empty_reference_timeout = False
+        self.reference_retryable = False
         value = self.egress(url, max_time=5)
         if (not value and self.empty_reference_timeout and self.tun_interface() == tun
                 and self.route_interface() == tun and binding and self.tun_binding(tun) == binding):
-            return self.egress(url, max_time=3)
+            value = self.egress(url, max_time=3)
+            self.reference_retryable = self.empty_reference_timeout and not value
         return value
 
     def egress(self, url, max_time=8, interface=None, resolve=None):

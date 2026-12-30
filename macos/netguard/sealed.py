@@ -120,6 +120,7 @@ class _Reader(io.RawIOBase):
         self.conn = conn
         self.deadline = deadline
         self.left = 24576
+        self.wire = bytearray()
 
     def readable(self):
         return True
@@ -129,6 +130,7 @@ class _Reader(io.RawIOBase):
         self.conn.settimeout(_remaining(self.deadline))
         n = self.conn.recv_into(buf, min(len(buf), self.left))
         self.left -= n
+        self.wire.extend(buf[:n])
         return n
 
     def makefile(self, mode):
@@ -138,7 +140,7 @@ class _Reader(io.RawIOBase):
 def _remaining(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise Unverified("隔离核验超时")
+        raise socket.timeout("隔离核验超时")
     return remaining
 
 
@@ -149,22 +151,48 @@ def _trace(raw, dst, context):
     _need(raw.getpeername() == (dst, 443))
     # Keep the original fd reserved while wrapping and closing the TLS copy.
     raw.settimeout(_remaining(deadline))
-    with context.wrap_socket(raw.dup(), server_hostname="claude.ai") as tls:
+    _need(context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED)
+    with context.wrap_socket(raw.dup(), server_hostname="claude.ai", suppress_ragged_eofs=False) as tls:
         tls.settimeout(_remaining(deadline))
         tls.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: claude.ai\r\n"
                     b"Accept: text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
-        with http.client.HTTPResponse(_Reader(tls, deadline)) as response:
+        return _response(tls, deadline)
+
+
+def _response(tls, deadline):
+    reader = _Reader(tls, deadline)
+    try:
+        with http.client.HTTPResponse(reader) as response:
             response.begin()
             sizes = response.headers.get_all("Content-Length", [])
-            _need(response.status == 200 and not response.getheader("Content-Encoding")
-                  and not response.getheader("Upgrade") and len(sizes) <= 1
-                  and (not sizes or (not response.chunked and response.length is not None
-                                     and 0 < response.length <= 8192))
-                  and response.getheader("Transfer-Encoding", "").lower() in ("", "chunked"))
+            encodings = response.headers.get_all("Transfer-Encoding", [])
+            _need(response.status == 200 and response.version in (10, 11) and not response.headers.defects
+                  and "Content-Encoding" not in response.headers and "Upgrade" not in response.headers
+                  and "Trailer" not in response.headers and "Content-Range" not in response.headers)
+            # A truncated response containing the right IP is insufficient.
+            # Require a single, unambiguous framing mode and a complete body.
+            if response.chunked:
+                _need(not sizes and [x.lower() for x in encodings] == ["chunked"])
+            else:
+                _need(not encodings and len(sizes) == 1 and re.fullmatch(r"[0-9]{1,5}", sizes[0])
+                      and response.length is not None and 0 < response.length <= 8192)
             body = response.read(8193)
-            _need(len(body) <= 8192 and response.length in (None, 0))
-            _remaining(deadline)
-            return probes.parse_trace(body.decode("utf8"))
+            head, sep, wire_body = bytes(reader.wire).partition(b"\r\n\r\n")
+            _need(sep and head.startswith((b"HTTP/1.1 200 ", b"HTTP/1.0 200 "))
+                  and not re.search(rb"\r\n[ \t]", head) and 0 < len(body) <= 8192)
+            if response.chunked:
+                _need(wire_body.endswith(b"\r\n0\r\n\r\n"))
+            else:
+                _need(response.length == 0 and int(sizes[0]) == len(body) and wire_body == body)
+            ip = probes.parse_trace(body.decode("utf8"))
+            _need(ip and _remaining(deadline))
+            return ip
+    except (socket.timeout, ConnectionError, ssl.SSLEOFError, http.client.RemoteDisconnected):
+        if reader.wire:
+            raise Unverified("隧道响应中断") from None
+        return None
+    except (http.client.HTTPException, UnicodeError, ValueError):
+        raise Unverified("未收到完整的隧道结果") from None
 
 
 def measure(svc, state, obs):
@@ -172,7 +200,9 @@ def measure(svc, state, obs):
     p, cfg = svc.probes, svc.cfg
     _need(cfg["claude_check_url"] == URL)
     target = p.claude_target(URL, continuity=True)
-    _need(target and target[0] == state["iso_tun"] and target[1] == "claude.ai" and target[2])
+    _need(target and target[0] == state["iso_tun"] and target[1] == "claude.ai")
+    if not target[2]:
+        return None
     dst = target[2]
 
     def valid():
@@ -186,6 +216,10 @@ def measure(svc, state, obs):
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cafile="/etc/ssl/cert.pem")
     with channel(svc.pf, cfg, state, p, dst, valid) as raw:
-        result = _trace(raw, dst, context)
+        try:
+            result = _trace(raw, dst, context)
+        except (socket.timeout, ConnectionError, ssl.SSLEOFError):
+            # No response bytes. Any partial reply is rejected in _response.
+            return None
     _need(p.claude_target(URL, continuity=True) == target and valid())
     return result

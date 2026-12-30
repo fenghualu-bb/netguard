@@ -166,6 +166,17 @@ def _gone(row):
     return procs.stopped_if_same(row) is None
 
 
+def departed(row):
+    # During a SIGKILL the kernel can briefly expose neither the live
+    # process nor its zombie. EAGAIN never proves that the target exited.
+    try:
+        return _gone(row)
+    except OSError as exc:
+        if exc.errno != errno.EAGAIN:
+            raise
+        return False
+
+
 def _inspect(held, engine, blockers=None):
     """A socket failure can delay recovery only with verified ownership and stops."""
     workers, live = [], set()
@@ -255,11 +266,11 @@ def _check(manager):
         _require(result in (0, errno.ESRCH))
         count += int(result == 0)
     until = time.monotonic() + .15
-    while not all(_gone(row) for row in workers):
+    while not all(departed(row) for row in workers):
         if time.monotonic() >= until:
             remaining = []
             for row in workers:
-                if _gone(row):
+                if departed(row):
                     held.pop(row["pid"], None)
                 else:
                     _require(procs.stopped_if_same(row))

@@ -1,5 +1,6 @@
 """The same synthetic kernel, PF, clock and probe fixtures across a full incident."""
 from contextlib import ExitStack
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -443,6 +444,106 @@ class RecoveryCycle(unittest.TestCase):
                 else:
                     self.assertFalse(lab.marked(signal.SIGKILL))
                     lab.resume()
+
+    def test_single_lost_record_recovers_only_through_verified_hold_pass(self):
+        for loss in ("missing", "truncated"):
+            with self.subTest(loss=loss), Lab(10, 12, 13) as lab:
+                lab.trigger()
+                primary = Path(freeze._path())
+                if loss == "missing":
+                    primary.unlink()
+                else:
+                    primary.write_bytes(b"{")
+                with self.assertRaises(freeze.Error):
+                    lab.s.sessions.manager().resume(lambda: True)
+                lab.s.sessions.enforce()
+                lab.blocked()
+                self.assertFalse(lab.marked(signal.SIGKILL) or lab.marked(signal.SIGCONT))
+                self.assertEqual(lab.status()["session_count"], 3)
+                self.assertIn("journal_restored", [e["type"] for e in events.read()])
+                lab.resume()
+
+    def test_prior_request_does_not_survive_journal_repair(self):
+        with Lab(10, 13, 16) as lab:
+            lab.trigger()
+            lab.release()
+            Path(freeze._path()).unlink()
+            lab.s.sessions.enforce()
+            lab.advance()
+            lab.blocked()
+            self.assertFalse(lab.marked(signal.SIGCONT) or lab.marked(signal.SIGKILL))
+            self.assertFalse(lab.s.read_guard().get("session_request"))
+            lab.resume()
+
+    def test_only_empty_reference_timeouts_can_wait_for_fresh_proof(self):
+        for bad in ("timeout", "error", "mismatch"):
+            with self.subTest(reason=bad), Lab(10, 13, 16) as lab:
+                lab.trigger()
+                lab.p.egress_ip = None
+                lab.p.reference_retryable = bad != "error"
+                if bad == "mismatch":
+                    lab.p.claude_ip = ALT
+                with self.assertRaises(service.UserError):
+                    lab.release()
+                lab.blocked()
+                self.assertEqual(bool(lab.s.read_guard().get("session_request")), bad == "timeout")
+                lab.advance()
+                lab.blocked()
+                self.assertFalse(lab.marked(signal.SIGKILL) or lab.marked(signal.SIGCONT))
+                lab.p.egress_ip = lab.p.claude_ip = PIN
+                lab.advance()
+                if bad == "timeout":
+                    self.assertTrue(lab.grant())
+                else:
+                    lab.blocked()
+
+    def test_no_journal_still_needs_independent_tunnel_proof(self):
+        for result in (ALT, None):
+            with self.subTest(result=result), Lab(16) as lab:
+                lab.trigger("core")
+                self.assertFalse(lab.s.sessions.pending())
+                with patch.object(lab.p, "held_tun", return_value=result) as check:
+                    with self.assertRaises(service.UserError):
+                        lab.release()
+                check.assert_called_once()
+                lab.blocked()
+                self.assertFalse(lab.signals)
+
+    def test_dns_refresh_in_live_automatic_wait_requires_identical_protection(self):
+        for changed in (False, True):
+            with self.subTest(change=changed), Lab(10, 13, 16) as lab:
+                lab.timeout()
+                lab.live.add(13)
+                lab.advance()
+                lab.advance()
+                self.assertTrue(lab.s.read_guard()["session_request"]["auto"])
+                lab.live.clear()
+                if changed:
+                    lab.p.fake_ips = ["198.18.17.30"]
+                lab.advance(55)
+                if changed:
+                    lab.blocked()
+                    self.assertFalse(lab.marked(signal.SIGCONT))
+                else:
+                    self.assertTrue(lab.grant())
+
+    def test_limbo_between_kill_and_zombie_does_not_remove_a_live_process(self):
+        for slow in (False, True):
+            with self.subTest(pending=slow), Lab(10, 13, 16) as lab:
+                lab.trigger()
+                choice = next(c for c in lab.status()["session_choices"] if c["kind"] == "cli")
+                if slow:
+                    lab.delay_kill.add(13)
+                with patch.object(held_sockets, "_gone", side_effect=(
+                        OSError(errno.EAGAIN, "not yet") if slow else [OSError(errno.EAGAIN, "not yet"), True])):
+                    if slow:
+                        with self.assertRaises(service.UserError):
+                            session_actions.close(lab.controller(), choice["ticket"], quiet)
+                    else:
+                        session_actions.close(lab.controller(), choice["ticket"], quiet)
+                self.assertEqual(lab.status()["session_count"], 2 if slow else 1)
+                self.assertEqual(lab.marked(signal.SIGKILL), [13])
+                lab.blocked()
 
     def test_untrusted_journal_never_reports_false_release(self):
         for loss in ("witness", "both", "mode"):

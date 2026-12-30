@@ -241,6 +241,21 @@ def stopped_if_same(row):
     return fresh["stopped"]
 
 
+def reassert_stop(row):
+    """After a pending CONT, STOP must be delivered even when the kernel
+    still reports SSTOP. Never handle an unverified or traced identity."""
+    error, _ = _signal_target(row, suspension=True)
+    if error:
+        return error
+    try:
+        os.kill(row["pid"], signal.SIGSTOP)
+        return 0
+    except ProcessLookupError:
+        return errno.ESRCH
+    except PermissionError:
+        return errno.EPERM
+
+
 def signal_if_same(row, sig):
     """Re-check the executable, owner and kernel start time before signalling."""
     suspension = sig in (signal.SIGSTOP, signal.SIGCONT)

@@ -85,19 +85,49 @@ def _locked(engine):
 
 
 def _witness():
-    # Independent evidence that stops exist. Never reconstruct signal
-    # targets from this marker, even if the journal is missing.
+    # A second root-only record. Its checksum is for interrupted or
+    # truncated writes. Root ownership, boot and kernel identity are
+    # separate mandatory checks. It never gives permission to signal.
     try:
         fd = os.open(_path() + ".required", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as f:
         _check_file(f.fileno())
-        stamp = f.read(104).decode("ascii")
+        stamp, _, mirror = f.read().partition(b"\n")
+        stamp = stamp.decode("ascii")
     boot, digest = stamp.split(" ")
     if str(uuid.UUID(boot)) != boot or len(digest) != 64 or bytes.fromhex(digest).hex() != digest:
         raise Error("暂停凭据无效")
-    return boot, digest
+    if mirror and hashlib.sha256(mirror).hexdigest() != digest:
+        raise Error("暂停备份不完整")
+    return boot, digest, mirror
+
+
+def _restore_primary():
+    # Only the hold pass may repair a lost or torn primary. A verifier,
+    # a close request or a resume must still reject the same fault. Never
+    # choose between conflicting well-formed records or follow a link.
+    witness = _witness()
+    if not witness or not witness[2] or witness[0] != _boot():
+        return False
+    try:
+        fd = os.open(_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(fd, "rb") as f:
+            _check_file(f.fileno())
+            try:
+                json.load(f)
+                return False
+            except (ValueError, UnicodeError):
+                pass
+    data = json.loads(witness[2])
+    if data.get("boot") != witness[0] or data.get("changing") is not False or data.get("version") != 2:
+        return False
+    util.write_text(_path(), witness[2].decode("ascii"), mode=0o600)
+    return True
 
 
 def _read():
@@ -152,7 +182,7 @@ def _save(rows, changing=False):
         data = dict(version=2, boot=_boot(), changing=changing, rows=list(rows.values()))
         text = json.dumps(data, ensure_ascii=True)
         stamp = data["boot"] + " " + hashlib.sha256(text.encode("ascii")).hexdigest()
-        util.write_text(_path() + ".required", stamp, mode=0o600)
+        util.write_text(_path() + ".required", stamp + "\n" + text, mode=0o600)
         util.write_text(_path(), text, mode=0o600)
     else:
         with contextlib.suppress(FileNotFoundError):
@@ -209,6 +239,7 @@ class Hold:
     def __init__(self, engine):
         self.engine = engine
         self.late = False
+        self.repaired = False
 
     def pending(self):
         try:
@@ -258,7 +289,14 @@ class Hold:
         with _locked(self.engine):
             if _maintenance():
                 raise Error("维护期间不能新建或恢复进程暂停记录")
-            owned, changing = _read()
+            self.repaired = False
+            try:
+                owned, changing = _read()
+            except (Error, ValueError):
+                if not _restore_primary():
+                    raise
+                owned, changing = _read()
+                self.repaired = True
             if changing:
                 raise Error("上次进程操作中断，不能确认暂停归属")
             self.late = self.late or bool(owned)
@@ -354,7 +392,9 @@ class Hold:
                     if procs.stopped_if_same(row) is None:
                         continue
                     result = self.engine.sender(row, signal.SIGSTOP)
-                    if result in (0, errno.EALREADY):
+                    if result == errno.EALREADY:
+                        result = procs.reassert_stop(row)
+                    if result == 0:
                         again[row["pid"]] = row
                     elif result != errno.ESRCH:
                         raise Error("无法重新确认暂停")
