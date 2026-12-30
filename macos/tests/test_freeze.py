@@ -171,7 +171,29 @@ class TemporaryHold(unittest.TestCase):
         call.return_value = 0
         with self.assertRaises(freeze.Error):
             self.h.resume(lambda: True)
-        self.assertEqual(call.call_count, 5)
+        self.assertEqual(call.call_count, procs.EXIT_SAMPLES)
+        self.assertTrue(self.h.pending())
+        self.assertFalse(any(sig == signal.SIGCONT for _, sig in self.signals))
+
+    def test_missing_path_while_same_process_is_exiting_requires_final_zombie(self):
+        call, zombie = self._unreadable_child()
+        lookup = call.side_effect
+        def delayed(*args):
+            zombie.flags = procs.PROC_FLAG_INEXIT
+            zombie.status = procs.SZOMB if call.call_count == 4 else 2
+            return lookup(*args)
+        call.side_effect = delayed
+        self.assertEqual(self.h.resume(lambda: True), 3)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
+
+    def test_inexit_flag_is_not_proof_of_death_or_authority_to_signal(self):
+        call, zombie = self._unreadable_child()
+        zombie.flags = procs.PROC_FLAG_INEXIT
+        zombie.status = 2
+        with self.assertRaises(freeze.Error):
+            self.h.resume(lambda: True)
+        self.assertEqual(call.call_count, procs.EXIT_SAMPLES)
         self.assertTrue(self.h.pending())
         self.assertFalse(any(sig == signal.SIGCONT for _, sig in self.signals))
 

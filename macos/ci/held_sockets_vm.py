@@ -34,6 +34,7 @@ def run(root, runner):
     #include <stddef.h>
     #define OFFSET(field, n) _Static_assert(offsetof(struct socket_fdinfo, psi.field) == n, #field)
     _Static_assert(sizeof(struct proc_fdinfo) == 8 && sizeof(struct socket_fdinfo) == 792, "size");
+    _Static_assert(PROC_FLAG_INEXIT == 4 && PROC_FLAG_TRACED == 2, "BSD status flags");
     OFFSET(soi_type, 176); OFFSET(soi_protocol, 180); OFFSET(soi_family, 184);
     OFFSET(soi_state, 192); OFFSET(soi_qlen, 194); OFFSET(soi_incqlen, 196);
     OFFSET(soi_snd.sbi_cc, 232); OFFSET(soi_kind, 256);
@@ -153,7 +154,7 @@ def _desktop(root, runner, inherited, peer, stack):
     #include <unistd.h>
     int main(int argc, char **argv) {
         if (argc != 3) return 1;
-        for (int pass = 0; pass < 2; ++pass) {
+        for (int pass = 0; pass < 13; ++pass) {
             pid_t pid = fork();
             if (pid < 0) return 2;
             if (!pid) {
@@ -232,8 +233,12 @@ def _desktop(root, runner, inherited, peer, stack):
     # A worker can die exactly between descriptor validation and resume.
     # The frozen parent will reap it and finish normally, without an
     # assumption that a missing/short record alone proves its death.
-    assert manager.hold() == 2 and held_sockets.prepare(manager) == 0
-    assert procs.signal_if_same(new, signal.SIGKILL) == 0
-    assert manager.resume(lambda: True) in (1, 2) and not manager.pending()
+    for trial in range(12):
+        if trial:
+            rows[1] = next_worker()
+            assert procs.current(proc.pid) == window
+        assert manager.hold() == 2 and held_sockets.prepare(manager) == 0
+        assert procs.signal_if_same(rows[1], signal.SIGKILL) == 0
+        assert manager.resume(lambda: True) in (1, 2) and not manager.pending()
     assert proc.wait(timeout=3) == 0
-    print("PASS exit at continuation boundary, parent resumed and reaped its own worker")
+    print("PASS 12 worker exits at continuation boundary, same parent resumed and reaped every worker")

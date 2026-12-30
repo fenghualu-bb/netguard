@@ -21,6 +21,8 @@ PROC_PIDTBSDINFO = 3
 SSTOP = 4          # sys/proc.h
 SZOMB = 5
 PROC_FLAG_TRACED = 2   # sys/proc_info.h
+PROC_FLAG_INEXIT = 4
+EXIT_SAMPLES = 21
 CTL_KERN = 1
 KERN_PROCARGS2 = 49
 PATH_MAX = 4096
@@ -98,7 +100,10 @@ def current(pid, *, with_status=False):
                             ctypes.sizeof(info)) != ctypes.sizeof(info):
             return None
         start = None
-    if info.status == SZOMB:
+    if info.status == SZOMB or (with_status and (start is None or info.flags & PROC_FLAG_INEXIT)):
+        # The short record cannot establish identity, and a dying helper
+        # may no longer expose its path. The signal path independently
+        # proves death or fails closed. Inventory semantics stay unchanged.
         return None
     buf = ctypes.create_string_buffer(PATH_MAX)
     if lib.proc_pidpath(pid, buf, PATH_MAX) <= 0:
@@ -194,14 +199,23 @@ def _same_zombie(row):
     info = _BSDInfo()
     try:
         lib = _libproc()
-        for attempt in range(5):
+        for attempt in range(EXIT_SAMPLES):
             size = lib.proc_pidinfo(row["pid"], PROC_PIDTBSDINFO, 1,
                                     ctypes.byref(info), ctypes.sizeof(info))
-            if size or attempt == 4:
-                break
-            # A dying helper can disappear from the live table a few ms
-            # before a zombie record is available. Only retry a zero-byte
-            # record. This path cannot authorize a signal or a continuation.
+            if size:
+                if (size != ctypes.sizeof(info) or info.pid != row["pid"]
+                        or info.uid != row["uid"] or info.ruid != row["ruid"]
+                        or (info.start_tvsec, info.start_tvusec) != row["start"]
+                        or info.flags & PROC_FLAG_TRACED):
+                    return False
+                if info.status == SZOMB:
+                    return True
+            if attempt + 1 == EXIT_SAMPLES:
+                return False
+            # During exit the live path may already be unreadable but the
+            # full BSD record still reports the same process as running.
+            # Wait for actual death only. Neither a live record, an absent
+            # path nor the INEXIT flag authorizes a signal or a continuation.
             time.sleep(.004)
             try:
                 os.kill(row["pid"], 0)
@@ -209,9 +223,7 @@ def _same_zombie(row):
                 return True
     except OSError:
         return False
-    return (size == ctypes.sizeof(info) and info.status == SZOMB
-            and info.pid == row["pid"] and info.uid == row["uid"] and info.ruid == row["ruid"]
-            and (info.start_tvsec, info.start_tvusec) == row["start"])
+    return False
 
 
 def _signal_target(row, suspension=False):

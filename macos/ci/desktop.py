@@ -326,8 +326,18 @@ def exercise(core, port, pid, upstream, tmp):
             require(private_run(['sudo', NG, 'cleanup', 'desktop']).returncode == 0, 'narrow cleanup')
             require(json.loads((ROOT / 'config.json').read_text())['claude_cleanup'] == 'desktop',
                     'wrong cleanup policy')
+            restart = time.time()
             require(private_run(['sudo', '/bin/launchctl', 'kickstart', '-k',
                                  'system/com.netguard.daemon']).returncode == 0, 'warm restart')
+            def sampled():
+                if not (ROOT / 'status.json').exists():
+                    return False
+                s = json.loads((ROOT / 'status.json').read_bytes())
+                return (s['updated_at'] > restart and s.get('claude', {}).get('checked_at', 0) > restart
+                        and s['claude']['policy'] == 'desktop' and not s['guard'].get('lockdown'))
+            # Require evidence of the first inventory from the replacement
+            # daemon. kickstart itself only acknowledges the launch request.
+            wait(sampled, 35, 'no fresh guest daemon sample after restart')
             before_cpu = user_cpu(app.pid)
             wait(lambda: procs.stopped_if_same(original) is False and user_cpu(app.pid) > before_cpu,
                  12, 'Desktop failed to continue after daemon restart')
@@ -347,7 +357,16 @@ def exercise(core, port, pid, upstream, tmp):
             return (state.get('claude_block') and guard.get('lockdown') and 'egress' in guard['reason_codes']
                     and state.get('flow_grant') is None)
 
-        wait(locked, 20, 'egress-triggered lockdown')
+        try:
+            wait(locked, 20, 'egress-triggered lockdown')
+        except SystemExit:
+            if (ROOT / 'state.json').exists():
+                state = json.loads((ROOT / 'state.json').read_bytes())
+                guard = state.get('guard', {})
+                measured = guard.get('observations', {}).get('egress')
+                print('VM evidence: ordinary measured', bool(measured), 'isolated', bool(state.get('claude_block')),
+                      'check error', bool(guard.get('check_error')), 'Desktop running', app.poll() is None)
+            raise
         wait(lambda: app.poll() is not None and not desktop(), 5, 'Desktop process tree still running')
         require(app.returncode == -9, 'enforced Desktop termination')
         elapsed = time.monotonic() - t0
