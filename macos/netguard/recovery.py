@@ -24,8 +24,8 @@ def clear(guard):
 
 
 def note(guard, kind, text, **fields):
-    events.add(kind, text, detail=dict(incident=guard["triggers"],
-                                      attempt=guard.get("session_attempts", 0), **fields))
+    fields.setdefault("attempt", guard.get("session_attempts", 0))
+    events.add(kind, text, detail=dict(incident=guard["triggers"], **fields))
 
 
 def cancel(guard, reason):
@@ -230,8 +230,8 @@ def prepare(svc, state, guard, obs, req, enrolled):
     if not valid() or not svc.sessions.validate(state, guard, dict(svc.integrity(state), token_live=svc.token_live())):
         raise UserError("旧连接检查期间恢复条件变化")
     queues = svc.probes.handoff_tcp(state)
-    if queues != "clear":
-        text = ("受保护目标仍有连接正在建立或有待发送数据" if queues == "pending" else "尚未确认受保护目标的连接队列")
+    if not isinstance(queues, list):
+        text = "尚未确认受保护目标的连接队列"
         guard.update(session_stage="transport_wait", session_note=text + "，保持隔离并重新检查")
         note(guard, "transport_waiting", guard["session_note"])
         snapshots.commit(state, guard)
@@ -242,6 +242,7 @@ def prepare(svc, state, guard, obs, req, enrolled):
     obs.update(claude_egress=result, claude_egress_ok=True, claude_egress_why=None,
                tunnel_verified=True)
     guard["session_stage"] = "resume"
+    return queues
 
 
 def verify_empty(svc, state, guard, obs, enrolled):
@@ -251,7 +252,8 @@ def verify_empty(svc, state, guard, obs, enrolled):
     try:
         if svc.sessions.cut(state) and not svc.sessions.pending() and route_stable(svc):
             result = svc.probes.held_tun(svc, state, dict(obs))
-            ok = bool(result == enrolled == strict.target(svc.cfg) and svc.probes.handoff_tcp(state) == "clear"
+            queues = svc.probes.handoff_tcp(state)
+            ok = bool(result == enrolled == strict.target(svc.cfg) and isinstance(queues, list)
                       and policy.verified(obs, svc.clock())
                       and svc._cfg_stamp == svc._config_stamp() and svc.token_live()
                       and svc.integrity(state)["complete"] and svc.sessions.cut(state)
@@ -265,4 +267,5 @@ def verify_empty(svc, state, guard, obs, enrolled):
                          reason_codes=["exit_changed"], last_verified=0)
             snapshots.commit(state, guard)
         svc.ensure_rules(state)
-        raise UserError("未确认隔离中的独立隧道出口，保持隔离")
+        raise UserError("未确认隔离中的独立隧道出口或旧连接，保持隔离")
+    return queues

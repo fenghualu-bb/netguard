@@ -53,6 +53,7 @@ def _rules(cfg, state, src, port, dst):
     _need(ipaddress.IPv4Address(src) in net and ipaddress.IPv4Address(src) not in targets
           and ipaddress.IPv4Address(dst) in targets and type(port) is int and 1024 < port <= 65535)
     base = pfrules.render(cfg, 0, state["core_gid"], dns_block=bool(state.get("dns_block")), isolate=True)
+    base = pfrules.with_retired(base, state.get("retired_tcp", []))
     # Include the verified table in both atomic transactions. Do not empty
     # the table and then populate it after changing the rules.
     table = "table <ng_claude> persist"

@@ -83,20 +83,40 @@ class FlowCut(unittest.TestCase):
         self.assertFalse(flow_cut.queued_tcp(quiet + "tcp4 0 3 192.0.2.1.54 192.0.2.15.80 SYN_SENT", self.cfg, self.state))
         for row in ("tcp4 0 0 198.18.0.1.5001 198.18.0.58.443 SYN_SENT",
                     "tcp6 0 0 fdfe:dcba:9876::1.5001 fdfe:dcba:9876::58.443 SYN_RECEIVED",
-                    "tcp6 0 0 ::1.5001 ::ffff:198.18.0.58.443 SYN_SENT",
+                    "tcp6 0 0 ::ffff:198.18.0.1.5001 ::ffff:198.18.0.58.443 SYN_SENT",
                     "tcp4 0 1 198.18.0.1.5001 198.18.0.58.443 ESTABLISHED"):
             with self.subTest(phase=row.split()[-1]), patch.object(flow_cut.time, "sleep"):
                 self.assertTrue(flow_cut.queued_tcp(quiet + row, self.cfg, self.state))
                 def get(text):
                     return subprocess.CompletedProcess([], 0, text, "")
-                with patch.object(self, "runner", side_effect=[get(quiet), get(quiet + row)]) as runner:
-                    self.assertEqual(flow_cut.handoff_tcp(runner, self.cfg, self.state), "pending")
-                    self.assertEqual(runner.call_count, 2)
+                with patch.object(self, "runner", side_effect=[get(quiet), get(quiet + row), get(quiet)]) as runner:
+                    self.assertEqual(len(flow_cut.handoff_tcp(runner, self.cfg, self.state)), 1)
+                    self.assertEqual(runner.call_count, 3)
         for malformed in ("", "unrecognized", quiet + "tcp4 0", quiet + "tcp6 0 0 ::1.5001 ??? SYN_SENT"):
-            self.assertEqual(flow_cut.handoff_tcp(lambda *a, **kw: get(malformed), self.cfg, self.state), "unknown")
+            self.assertIsNone(flow_cut.handoff_tcp(lambda *a, **kw: get(malformed), self.cfg, self.state))
         with patch.object(self, "runner", return_value=get(quiet)) as runner, patch.object(flow_cut.time, "sleep"):
-            self.assertEqual(flow_cut.handoff_tcp(runner, self.cfg, self.state), "clear")
+            self.assertEqual(flow_cut.handoff_tcp(runner, self.cfg, self.state), [])
             self.assertEqual(runner.call_count, 3)
+
+    def test_retired_denies_are_exact_and_reject_untrusted_inputs(self):
+        original = pfrules.render(self.cfg, 0, 20)
+        one = ["198.18.0.1", 55210, "198.18.0.58", 443]
+        two = ["fdfe:dcba:9876::1", 50300, "fdfe:dcba:9876::58", 80]
+        lines = pfrules.with_retired(original, [one, two])
+        self.assertEqual(pfrules.with_retired(original, []), original)
+        self.assertEqual(lines.count("ng_retired_"), 2)
+        self.assertLess(lines.index("ng_retired_1"), lines.index("ng_loopback"))
+        pfrules.verify_retired(lines.replace("443 label", "https label"), [one, two])
+        for wrong in (lines.replace("55210", "55211"), lines.replace(" = 443", " > 443"),
+                      lines.replace("block return out quick inet proto tcp", "pass out quick inet proto tcp"),
+                      original):
+            with self.assertRaises(pfrules.PFError):
+                pfrules.verify_retired(wrong, [one, two])
+        for malformed in ([one, one], [one[:3]], [one[:3] + [True]], None, [["127.0.0.1"] + one[1:]],
+                          [one[:2] + ["192.0.2.34", 443]], [one[:3] + ["443\npass out all"]],
+                          [["198.18.0.1", 0, "198.18.0.58", 80]], [one] * 97):
+            with self.assertRaises(pfrules.PFError):
+                pfrules.with_retired(original, malformed)
 
     def test_both_families_and_protocols_exact_pairs_unrelated_and_proxy_preserved(self):
         self.before += """ALL udp 198.18.0.1:333 -> 198.18.0.58:443 MULTIPLE:SINGLE

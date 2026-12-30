@@ -1005,6 +1005,7 @@ let eventNames: [String: String] = [
     "unisolate": "解除隔离", "rules_restored": "规则恢复", "rollback": "自动回滚", "recover": "紧急恢复",
     "release_check": "开始核验", "recheck_cancelled": "复核已取消", "isolation_risk": "隔离期间风险",
     "tun_probe_failed": "隧道未确认", "tunnel_waiting": "等待隧道", "flow_rechecked": "连接表复查",
+    "transport_waiting": "确认连接队列", "tcp_retired": "旧连接单独拦截",
     "journal_restored": "暂停记录已复原", "reference_waiting": "普通出口待复查",
     "session_close": "主动结束", "session_close_refused": "结束未确认", "session_drained": "旧连接已消失",
     "release_pending": "等待会话恢复", "session_waiting": "旧连接待确认",
@@ -1546,15 +1547,22 @@ final class Model: ObservableObject {
         }
     }
 
+    var recoveryInFlight: Bool {
+        status?.pendingRecovery(at: Date().timeIntervalSince1970) == true
+    }
+
     // NETGUARD_LOCAL_RELEASE_V1
     /// The local root helper accepts only release and retains all original checks.
     func releaseWithoutPassword() {
-        guard !busy, status?.guardInfo?.lockdown == true, strictState != .blocked && strictState != .unknown else { return }
+        guard !busy, !recoveryInFlight, status?.guardInfo?.lockdown == true, strictState != .blocked && strictState != .unknown else { return }
         runProcess("/Library/NetGuard/bin/netguard-control", ["release"]) { ok, text in
             // A zero exit status only acknowledges the release request.
             // Show progress in the live workbench instead of a modal success.
             if !ok && self.status?.pendingRecovery(at: Date().timeIntervalSince1970) != true {
-                showResult(false, text)
+                let message = text.contains("未能确认操作结果") || text.contains("未确认解除结果")
+                    ? "没有收到完整答复，后台可能仍在处理。请先刷新查看，工作台不会自动重发。"
+                    : text
+                showResult(false, message)
             }
         }
     }
@@ -3360,7 +3368,7 @@ struct RecordsView: View {
 
     var filtered: [NGEvent] {
         let keep: Set<String> = ["trigger", "release", "release_refused", "rollback", "recover", "rules_restored",
-                                 "journal_restored", "reference_waiting", "release_check", "recheck_cancelled", "isolation_risk", "session_drained",
+                                 "journal_restored", "reference_waiting", "transport_waiting", "tcp_retired", "release_check", "recheck_cancelled", "isolation_risk", "session_drained",
                                  "tun_probe_failed", "tunnel_waiting", "flow_rechecked", "session_close", "session_close_refused",
                                  "release_pending", "session_waiting", "session_resumed", "session_network", "hold_failed",
                                  "config", "dns_relaxed", "exempt", "isolate", "unisolate", "cleanup", "anthropic_moved"]
@@ -3938,9 +3946,9 @@ struct WorkbenchView: View {
                 .disabled(model.busy || model.strictConfigured)
                 .help(model.strictConfigured ? "旧版出口限制期间不执行物理网卡探测" : "运行完整自检")
             if model.status?.guardInfo?.lockdown == true {
-                Button("核验并解锁") { model.releaseWithoutPassword() }
+                Button(model.recoveryInFlight ? "正在复核…" : "核验并解锁") { model.releaseWithoutPassword() }
                     .buttonStyle(InkButtonStyle())
-                    .disabled(model.busy || model.strictState == .blocked || model.strictState == .unknown)
+                    .disabled(model.busy || model.recoveryInFlight || model.strictState == .blocked || model.strictState == .unknown)
                     .help(model.strictState == .blocked ? "已请求阻断整机公网。请先在监控台查看旧版出口限制。" : "重新检查出口、代理和保护规则后解除锁定")
             } else if model.overall == .off {
                 Button("开启保护…") { model.changeKillswitch(true) }
@@ -4330,7 +4338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if model.canLaunchClaude {
             addMenuItem("核验并启动 Claude", symbol: "play.shield", action: #selector(launchClaude), to: menu)
         }
-        if !model.busy && s?.guardInfo?.lockdown == true && model.strictState != .blocked && model.strictState != .unknown {
+        if !model.busy && !model.recoveryInFlight && s?.guardInfo?.lockdown == true && model.strictState != .blocked && model.strictState != .unknown {
             addMenuItem("核验并解锁…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
         addMenuItem("保护记录", symbol: "list.bullet.rectangle", action: #selector(openRecords), key: "3", to: menu)

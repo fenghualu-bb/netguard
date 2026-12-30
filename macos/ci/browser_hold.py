@@ -13,6 +13,7 @@ from queue import Empty, Queue
 from socketserver import TCPServer
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -173,6 +174,12 @@ def main():
         site = receiver(control)
         endpoints = {step: receiver(target, step) for step in ("before", "blocked", "after")}
         assert len({s.server_port for s in endpoints.values()}) == 3
+        # Force a second protected 5-tuple even when Chrome happened to
+        # close all its connects before the isolation switch.
+        replay = receiver(target, "replay")
+        old = stack.enter_context(socket.socket())
+        old.bind((control, 0))
+        old.settimeout(.65)
         token = pf.acquire_token(None)
         stack.callback(pf.release_token, token)
         stack.callback(pf.drop_claude_table)
@@ -181,11 +188,12 @@ def main():
         signal.signal(signal.SIGALRM, deadline)
         signal.alarm(100)
 
-        def install(block):
+        def install(block, retired=None):
             # No off-machine traffic in the browser fixture, including any
             # unsolicited browser startup request. Keep the tested lo0 path
             # identical to production, including the order of ng_claude.
             rules = pfrules.render(cfg, 0, user.pw_gid, dns_block=True, isolate=block)
+            rules = pfrules.with_retired(rules, retired or [])
             deny = 'block drop out quick on ! lo0 all label "ng_guest_only"\n'
             index = rules.index('pass out quick on lo0')
             text = rules[:index] + deny + rules[index:]
@@ -194,6 +202,7 @@ def main():
                 pf.set_claude_table([target])
             else:
                 pf.drop_claude_table()
+            pfrules.verify_retired(pf.anchor_rules(), retired or [])
             fp = pfrules.fingerprint(pf.anchor_rules())
             assert pf.integrity(fp, isolate=block, addresses=[target] if block else None)["complete"]
 
@@ -213,25 +222,20 @@ def main():
         identity, page_id = None, None
         for step, endpoint in endpoints.items():
             blocked = step == "blocked"
+            retired = []
             if step == "after":
                 # A cancelled fetch does not necessarily cancel a queued
                 # TCP open. Require the same pre-release gate as production.
                 isolated = dict(killswitch=True, claude_block=True, direct=False, iso_unverified=False,
                                 iso_identity="guest", iso_tun="utun1", iso_binding="test", iso_addresses=[target])
-                queued = 0
-                deadline_at = time.monotonic() + 60
-                while True:
-                    outcome = probe.handoff_tcp(isolated)
-                    assert outcome != "unknown", "guest TCP queue view could not be verified"
-                    if outcome == "clear":
-                        break
-                    queued += 1
-                    assert time.monotonic() < deadline_at and child.poll() is None
-                    time.sleep(.3)
+                retired = probe.handoff_tcp(isolated)
+                assert retired is not None, "guest TCP queue view could not be verified"
                 assert not endpoints["blocked"].accepted and not endpoints["blocked"].hits
-                print("PASS pre-release TCP queue gate, pending reads=%d" % queued)
+                frozen = [r for r in retired if r[3] == endpoints["blocked"].server_port]
+                print("Pre-release exact denies: %d, including %d pending opens" % (len(retired), len(frozen)))
+                retired.append([control, old.getsockname()[1], target, replay.server_port])
             if step != "before":
-                install(blocked)
+                install(blocked, retired)
             count = pf.packet_count("ng_claude") if blocked else 0
             assert not endpoint.accepted
             site.commands.put((step, "http://%s:%d/probe/%s" % (target, endpoint.server_port, step)))
@@ -264,7 +268,24 @@ def main():
             else:
                 assert endpoint.accepted and endpoint.hits == ["/probe/" + step]
                 print("PASS Chrome %s: real target and control HTTP, same PID and page" % step)
+        label = "ng_retired_%d" % (len(retired) - 1)
+        baseline_packets = pf.packet_count(label)
+        try:
+            old.connect((target, replay.server_port))
+        except OSError:
+            pass
+        else:
+            raise AssertionError("retired test tuple reached server")
+        assert pf.packet_count(label) > baseline_packets and not replay.accepted and not replay.hits
+        with socket.socket() as fresh:
+            fresh.settimeout(2)
+            fresh.bind((control, 0))
+            fresh.connect((target, replay.server_port))
+            fresh.sendall(b"GET /probe/replay HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: close\r\n\r\n")
+            assert b"200 OK" in fresh.recv(2048)
         time.sleep(1.25)
+        assert replay.hits == ["/probe/replay"] and len(replay.accepted) == 1
+        print("PASS retired TCP denied, same target and port accessible to a new socket")
         retired = endpoints["blocked"]
         print("Chrome retired endpoint after release: accepts=%d, HTTP=%d" %
               (len(retired.accepted), len(retired.hits)))

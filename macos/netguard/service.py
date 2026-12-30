@@ -337,6 +337,7 @@ class Service:
         text = pfrules.render(self.cfg, 0, core_gid, dns_block=bool(state.get("dns_block")),
                               isolate=bool(state.get("claude_block")), direct=bool(state.get("direct")),
                               direct_block=self.direct_block(state), strict=fence)
+        text = pfrules.with_retired(text, state.get("retired_tcp", []))
         with strict.pf_lock():
             if fence != strict.rules(state, self.clock()):
                 raise strict.Refused("高级防护在规则切换前发生变化")
@@ -365,7 +366,9 @@ class Service:
             state.pop("iso_binding", None)
             self.pf.drop_claude_table()
             self._claude_table = {"at": 0, "count": None}
-        fp = pfrules.fingerprint(self.pf.anchor_rules())
+        actual = self.pf.anchor_rules()
+        pfrules.verify_retired(actual, state.get("retired_tcp", []))
+        fp = pfrules.fingerprint(actual)
         # An acknowledgement from pfctl is insufficient. Read back the actual
         # mode and both tables. A missing isolated table is retried separately.
         check = self.integrity(state, fp)
@@ -1334,7 +1337,7 @@ class Service:
                 guard["manual_required"] = True
             guard.update(last_findings=[f["text"] for f in findings], observations=obs, last_verified=0)
             snapshots.commit(state, guard)
-            if kind != "auto":
+            if kind == "unisolate" or (request and not guard.get("session_request")):
                 recovery.note(guard, "release_refused", "解除被拒绝，保持隔离",
                               codes=sorted({f["key"] for f in findings}))
             raise UserError("仍有异常，保持隔离：" + "；".join(guard["last_findings"]))
@@ -1374,6 +1377,7 @@ class Service:
                     or not self.sessions.validate(state, guard, integ)
                     or (retry and not self._recheck_current(retry))):
                 raise UserError("等待旧连接时核验条件发生变化，保留隔离")
+        retired = None
         if state.get("session_hold"):
             if not request:
                 if not guard["lockdown"] or not recovery.route_stable(self):
@@ -1387,13 +1391,18 @@ class Service:
                 self._resample = True
                 recovery.note(guard, "release_pending", "登记出口匹配，三端继续隔离，等待独立隧道核验")
                 return
-            recovery.prepare(self, state, guard, obs, request, enrolled)
+            retired = recovery.prepare(self, state, guard, obs, request, enrolled)
         elif enrolled and session_hold.supported(self, state):
             # A hard lock may have no journal. The browser still needs the
             # same independent TUN proof before removal of its PF barrier.
-            recovery.verify_empty(self, state, guard, obs, enrolled)
+            retired = recovery.verify_empty(self, state, guard, obs, enrolled)
         self._require_admin_mode(state, release=kind == "release")
         target = dict(state, claude_block=False)
+        if retired is not None:
+            if retired:
+                target["retired_tcp"] = retired
+            else:
+                target.pop("retired_tcp", None)
         released = dict(guard)
         recovery.clear(released)
         policy.clear(released)
@@ -1402,6 +1411,9 @@ class Service:
             target["rules_fp"] = self.apply_rules(target["core_gid"], target)
             if not self.integrity(target)["complete"] or not self.token_live():
                 raise pfrules.PFError("解除后的防火墙规则未通过核验")
+            if retired:
+                recovery.note(guard, "tcp_retired", "已保留 %d 条旧 TCP 连接的精确拒绝规则" % len(retired),
+                              count=len(retired))
             if (self.foreign_permits(direct=bool(target["direct"]), tunnel=obs["tun"])
                     or (self.probes.tun_interface(), self.probes.route_interface()) != (obs["tun"], obs["route"])
                     or self.inspector().confirm_path(obs)
@@ -1415,7 +1427,8 @@ class Service:
                         or not obs.get("tunnel_verified")):
                     raise UserError("最终提交时原核验条件已失效")
                 obs["integrity"] = dict(self.integrity(target), token_live=self.token_live())
-                released.update(observations=obs, last_check=int(self.clock()))
+                released.update(observations=obs, last_check=int(self.clock()),
+                                session_attempts=guard.get("session_attempts", 0))
                 if not policy.flow_grant(target, released, self.cfg, self._cfg_stamp, self.clock()):
                     raise UserError("未能生成新的隧道授权")
                 published = self._publish_decision(target, released)
@@ -2147,15 +2160,26 @@ class Service:
                     raise UserError("锁定状态已变化，未执行本次解锁")
                 out("当前没有自动防护锁定。")
                 return
-            if require_enrolled:
-                # Bind the target inside the state lock. Never learn it from live traffic.
-                enrolled = strict.target(self.cfg)
-                if not enrolled:
-                    raise UserError("无法读取已登记的固定出口，保持锁定")
-                self._release_checked(state, guard, "release", "完整核验通过且 Claude 出口与登记 IP 一致，已解除锁定",
-                                      enrolled=enrolled)
-            else:
-                self._release_checked(state, guard, "release", "检查全部通过，已解除自动防护锁定")
+            previous = guard.get("session_attempts", 0)
+            try:
+                if require_enrolled:
+                    # Bind the target inside the state lock. Never learn it from live traffic.
+                    enrolled = strict.target(self.cfg)
+                    if not enrolled:
+                        raise UserError("无法读取已登记的固定出口，保持锁定")
+                    self._release_checked(state, guard, "release", "完整核验通过且 Claude 出口与登记 IP 一致，已解除锁定",
+                                          enrolled=enrolled)
+                else:
+                    self._release_checked(state, guard, "release", "检查全部通过，已解除自动防护锁定")
+            except Exception as exc:
+                # Waiting already has a precise outcome. A refusal before
+                # probing or during a PF transaction needs a record too.
+                if not (guard.get("session_attempts", 0) > previous
+                        and guard.get("session_stage") in ("wait", "reference_wait")):
+                    recovery.note(guard, "release_refused", "本次核验未能解除隔离",
+                                  stage=guard.get("session_stage") or "preflight",
+                                  error=type(exc).__name__, codes=guard.get("session_risk") or [])
+                raise
         out("登记出口核验通过，仍在隔离中核验隧道，暂停的会话尚未恢复。" if state.get("session_hold") else "已解除锁定，Claude 可以重新打开。")
 
     def set_guard(self, enabled, out=print):

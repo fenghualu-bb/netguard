@@ -286,7 +286,8 @@ class Sessions:
                 try:
                     retired = held_sockets.prepare(self.manager())
                     if retired:
-                        events.add("session_network", "已关闭 %d 个仍持有旧连接的网络辅助进程" % retired)
+                        recovery.note(guard, "session_network", "已关闭 %d 个仍持有旧连接的网络辅助进程" % retired,
+                                      retired=retired)
                 except held_sockets.Waiting as exc:
                     return self.waiting(state, guard, exc, restore=True)
                 except Exception:
@@ -300,6 +301,7 @@ class Sessions:
                     s._lock(state, guard, [events.finding("unverified", "核对旧连接期间原授权已失效")])
                     return False
             releasing = state.pop("session_hold", None)
+            attempts = guard.pop("session_attempts", 0)
             snapshots.commit(state, guard, flow_grant=grant)
 
             def authorized():
@@ -313,6 +315,7 @@ class Sessions:
                 if not authorized():
                     raise freeze.Error("authorization no longer current")
             except freeze.Delayed:
+                guard["session_attempts"] = attempts
                 return self.waiting(state, guard, held_sockets.Waiting("resume"), restore=True)
             except Exception as exc:
                 self.fail(str(exc) if isinstance(exc, freeze.Error) else "恢复时身份或授权变化")
@@ -324,7 +327,8 @@ class Sessions:
             self.repaired_at = 0.0
             if n:
                 recovery.note(guard, "session_resumed", "登记出口与新隧道授权已核验，已恢复 %d 个原进程" % n,
-                              resumed=n)
+                              resumed=n, attempt=attempts)
             if releasing:
-                recovery.note(guard, "release", "登记出口与新隧道核验通过，会话恢复检查完成", resumed=n)
+                recovery.note(guard, "release", "登记出口与新隧道核验通过，会话恢复检查完成", resumed=n,
+                              attempt=attempts)
             return True

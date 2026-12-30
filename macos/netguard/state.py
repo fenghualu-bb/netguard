@@ -107,6 +107,12 @@ def decode(data):
             or not all(isinstance(s, str) for s in state.get("iso_addresses", []))
             or (state["core_gid"] is not None and (type(state["core_gid"]) is not int or state["core_gid"] <= 0))):
         raise SnapshotError("防火墙状态无效")
+    if "retired_tcp" in state:
+        from . import pfrules
+        try:
+            pfrules.retired_rows(state["retired_tcp"])
+        except pfrules.PFError as exc:
+            raise SnapshotError("旧连接记录无效") from exc
     if "session_hold" in state and (state["session_hold"] is not True
                                     or not state["killswitch"] or state["direct"] or "strict" in state):
         raise SnapshotError("暂停会话状态无效，保留隔离")

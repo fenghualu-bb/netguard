@@ -57,6 +57,8 @@ def queued_tcp(text, cfg, state):
     targets, networks = _scope(cfg, state)
     header = "Proto Recv-Q Send-Q Local Address Foreign Address (state)"
     found = False
+    queued = set()
+    previous = set(pfrules.retired_rows(state.get("retired_tcp", [])))
     _require(isinstance(text, str) and len(text) <= 8 * 1024 * 1024)
     for line in text.splitlines():
         fields = line.split()
@@ -71,32 +73,44 @@ def queued_tcp(text, cfg, state):
         phase = fields[5].rstrip("*")
         _require(phase in {"CLOSED", "LISTEN", "SYN_SENT", "SYN_RECEIVED", "SYN_RCVD", "ESTABLISHED",
                            "CLOSE_WAIT", "FIN_WAIT_1", "FIN_WAIT_2", "CLOSING", "LAST_ACK", "TIME_WAIT"})
-        if phase not in ("SYN_SENT", "SYN_RECEIVED", "SYN_RCVD") and not int(fields[2]):
+        if phase in ("CLOSED", "LISTEN", "TIME_WAIT") and not int(fields[2]):
             continue
-        host, _, port = fields[4].rpartition(".")
-        _require(port.isdigit() and 0 < int(port) < 65536 and host)
-        peer = ipaddress.ip_address(host.partition("%")[0])
-        if peer.version == 6 and peer.ipv4_mapped:
-            peer = peer.ipv4_mapped
-        if peer in targets or any(peer in network for network in networks):
-            return True
+        def endpoint(field):
+            host, _, port = field.rpartition(".")
+            _require(port.isdigit() and 0 < int(port) < 65536 and host)
+            ip = ipaddress.ip_address(host.partition("%")[0])
+            if ip.version == 6 and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            return ip, int(port)
+        peer, dport = endpoint(fields[4])
+        if peer not in targets and not any(peer in net for net in networks) and not previous:
+            continue
+        src, sport = endpoint(fields[3])
+        key = (str(src), sport, str(peer), dport)
+        if key in previous or peer in targets:
+            # Include idle, half-closed and queued sockets. A browser that
+            # aborted a fetch may still have a pending TCP retransmission.
+            queued.add(key)
+        elif any(peer in net for net in networks):
+            # A public endpoint is never copied to the synthetic tuple set.
+            _require(phase in ("FIN_WAIT_2", "LAST_ACK") and not int(fields[2]))
     _require(found)
-    return False
+    return pfrules.retired_rows(sorted(queued))
 
 
 def handoff_tcp(runner, cfg, state):
     """An additional veto only. Never infer an exit or permission from it."""
     try:
+        union = set()
         for attempt in range(3):
             if attempt:
                 time.sleep(.15)
             row = runner(["/usr/sbin/netstat", "-anWl", "-p", "tcp"], timeout=1)
             _require(row.returncode == 0 and not row.stderr)
-            if queued_tcp(row.stdout, cfg, state):
-                return "pending"
-        return "clear"
-    except (OSError, ValueError, KeyError, TypeError, OverflowError):
-        return "unknown"
+            union.update(queued_tcp(row.stdout, cfg, state))
+        return [list(entry) for entry in pfrules.retired_rows(sorted(union))]
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, pfrules.PFError):
+        return None
 
 
 def _read_pairs(pf, targets, networks):

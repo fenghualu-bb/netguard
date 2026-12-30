@@ -67,6 +67,20 @@ def print_status(status, out=print):
                                         "   已请求隔离" if status.get("claude_block") else ""))
     if guard.get("lockdown"):
         out("    锁定原因：" + "；".join(guard.get("reasons") or []))
+    if status.get("session_hold") and guard.get("lockdown") and phase == "isolated":
+        if 0 <= age < 30:
+            count = status.get("session_count")
+            label = "暂停数量待确认" if count is None else "本程序暂停 %s 个进程" % count
+            out("    %s，本轮已核验 %d 次" % (label, status.get("session_attempts", 0)))
+            detail = status.get("session_risk") or status.get("session_note") or (
+                status.get("session_wait_reason") if count and status.get("session_waiting") else None)
+            until = status.get("session_until") or 0
+            if detail:
+                out("    " + detail)
+            if 0 < until - now <= 90 and not status.get("session_risk"):
+                out("    仍在隔离中，后台复核至 " + _fmt_time(until))
+        else:
+            out("    隔离会话的状态已过期，请刷新后查看。")
     out("  普通出口：%s %s   claude.ai 出口：%s %s" % (
         obs.get("egress"), "（只显示，不核对）" if obs.get("egress_checked") is False else "✓" if obs.get("egress_ok") else "✗",
         obs.get("claude_egress"), "✓" if obs.get("claude_egress_ok") else "✗"))

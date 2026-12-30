@@ -218,7 +218,7 @@ class FakeProbes:
 
     def handoff_tcp(self, state):
         assert state["claude_block"]
-        return "clear"
+        return []
 
     def held_tun(self, service, state, obs):
         assert state["claude_block"] and state.get("iso_binding") == self.tun_binding(obs["tun"])

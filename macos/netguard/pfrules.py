@@ -210,6 +210,74 @@ def token_in_references(token, references):
     return False
 
 
+MAX_RETIRED = 96
+
+
+def retired_rows(values):
+    """Deny exact TUN TCP connections only. Never render arbitrary input
+    as a rule or exempt an address. This check is independent of config."""
+    if type(values) is not list or len(values) > MAX_RETIRED:
+        raise PFError("旧连接列表无效")
+    allowed = {4: ipaddress.ip_network("198.18.0.0/15"), 6: ipaddress.ip_network("fdfe:dcba:9876::/48")}
+    rows = []
+    try:
+        for value in values:
+            if not isinstance(value, (list, tuple)) or len(value) != 4:
+                raise ValueError()
+            src, sport, dst, dport = value
+            host, peer = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+            network = allowed[host.version]
+            if (any(type(p) is not int or not 1 <= p <= 65535 for p in (sport, dport))
+                    or src != str(host) or dst != str(peer) or "%" in src + dst
+                    or any(ip not in network or ip in (network.network_address, network.broadcast_address)
+                           for ip in (host, peer)) or tuple(value) in rows):
+                raise ValueError()
+            rows.append(tuple(value))
+    except (TypeError, ValueError) as exc:
+        raise PFError("未核实的旧连接范围") from exc
+    return rows
+
+
+def with_retired(text, values):
+    """Install narrow, immutable denies in the SAME transaction as release."""
+    rules = []
+    for i, (src, sport, dst, dport) in enumerate(retired_rows(values)):
+        family = "inet6" if ":" in src else "inet"
+        rules.append('block return out quick %s proto tcp from %s port = %d to %s port = %d label "ng_retired_%d"'
+                     % (family, src, sport, dst, dport, i))
+    if not rules:
+        return text
+    marker = "pass out quick on lo0"
+    if text.count(marker) != 1:
+        raise PFError("找不到本机规则位置")
+    return text.replace(marker, "\n".join(rules) + "\n" + marker)
+
+
+def verify_retired(text, values):
+    """Check the exact numeric endpoints and deny ordering in pfctl readback."""
+    import socket
+    rows = retired_rows(values)
+    lines = text.splitlines()
+    matched = [line for line in lines if 'label "ng_retired_' in line]
+    if len(matched) != len(rows):
+        raise PFError("旧连接拒绝规则不完整")
+    if not rows:
+        return
+    def number(port):
+        return int(port) if port.isdigit() else socket.getservbyname(port, "tcp")
+    first = next((i for i, line in enumerate(lines) if "pass out" in line), None)
+    for i, (src, sport, dst, dport) in enumerate(rows):
+        family, bits = ("inet6", 128) if ":" in src else ("inet", 32)
+        pattern = (r'block return out quick %s proto tcp from %s(?:/%d)? port = (\S+) '
+                   r'to %s(?:/%d)? port = (\S+) label "ng_retired_%d"') % (
+                       family, re.escape(src), bits, re.escape(dst), bits, i)
+        line = matched[i]
+        m = re.fullmatch(pattern, line.strip())
+        if (first is None or lines.index(line) >= first or not m
+                or number(m[1]) != sport or number(m[2]) != dport):
+            raise PFError("未确认旧连接拒绝规则")
+
+
 def normalize_rules(text):
     return "\n".join(line.rstrip() for line in (text or "").splitlines() if line.strip())
 

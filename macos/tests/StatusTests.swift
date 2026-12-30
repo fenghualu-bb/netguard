@@ -637,10 +637,12 @@ struct StatusTests {
         precondition(model.sessionRecovery == .checking && !model.canLaunchClaude)
         precondition(model.sessionChoices.count == 1 && model.sessionChoices[0].title.contains("内置 Code"))
         precondition(model.sessionChoices[0].title.contains(fmtTime(now - 170)))
+        precondition(model.recoveryInFlight)
         precondition(model.status?.versionLabel.contains("构建 17") == true)
         try expect(.bad, checking.merging(["session_risk": "出口发生变化", "session_waiting": true]) { _, v in v },
                    guardChanges: timeout)
         precondition(model.sessionRecovery == nil && model.headline.contains("出口发生变化"))
+        precondition(!model.recoveryInFlight)
         try expect(.bad, checking.merging(["session_until": now - 1]) { _, v in v }, guardChanges: timeout)
         precondition(model.sessionRecovery == nil)
         try expect(.stale, checking.merging(["updated_at": now - 38]) { _, v in v }, guardChanges: timeout)

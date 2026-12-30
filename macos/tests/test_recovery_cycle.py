@@ -536,6 +536,40 @@ class RecoveryCycle(unittest.TestCase):
                 self.assertTrue(lab.grant())
                 self.assertEqual(lab.marked(signal.SIGCONT), [10, 13])
 
+    def test_exact_tcp_denies_cut_only_the_stale_connection_after_release(self):
+        with Lab(10, 13, 16) as lab:
+            lab.trigger()
+            lab.release()
+            address = lab.s.read_state()["iso_addresses"][0]
+            retired = [["198.18.0.1", 51055, address, 443]]
+            with patch.object(lab.p, "handoff_tcp", return_value=retired):
+                lab.advance()
+            self.assertTrue(lab.grant())
+            self.assertEqual(lab.s.read_state()["retired_tcp"], retired)
+            self.assertIn('port = 51055', lab.pf.anchor_text)
+            self.assertNotIn('label "ng_claude"', lab.pf.anchor_text)
+            self.assertNotIn(address, json.dumps([e for e in events.read() if e["type"] == "tcp_retired"]))
+            lab.trigger()
+            self.assertIn("ng_retired_0", lab.pf.anchor_text)
+            lab.resume()
+            self.assertNotIn("ng_retired_0", lab.pf.anchor_text)
+
+    def test_unverified_rule_load_cannot_be_reported_as_a_success(self):
+        with Lab(10, 13, 16) as lab:
+            lab.trigger()
+            lab.release()
+            address = lab.s.read_state()["iso_addresses"][0]
+            retired = [["198.18.0.1", 51055, address, 443]]
+            load = lab.s.pf.load
+            def omit(text):
+                load("\n".join(l for l in text.splitlines() if "ng_retired" not in l) if "ng_retired" in text else text)
+            with patch.object(lab.p, "handoff_tcp", return_value=retired), patch.object(lab.s.pf, "load", side_effect=omit):
+                lab.advance()
+            lab.blocked()
+            self.assertFalse(lab.marked(signal.SIGCONT))
+            self.assertFalse(lab.s.read_guard().get("session_request"))
+            self.assertIn("release_refused", [e["type"] for e in events.read()])
+
     def test_invalid_tunnel_response_cannot_become_a_retry(self):
         with Lab(10, 13, 16) as lab:
             lab.trigger()
