@@ -295,17 +295,30 @@ def main():
         assert pf.anchor_rules() == deny_rules and not state.read_with_grant()[2]
         assert svc.read_guard()["triggers"] == triggers
         paused(True)
-        sent = util.elapsed()
-        subprocess.run([sys.executable, "-IB", __file__, "--controller"], check=True, timeout=25,
-                       text=True, input=json.dumps(dict(root=os.path.dirname(paths.STATE), now=clock(),
-                                                        rows=snapshot())))
-        assert events.read()[-1]["type"] == "release_pending"
-        snap, guard, grant = state.read_with_grant()
-        req = guard["session_request"]
-        assert sent <= req["timer"] <= util.elapsed() and recovery.current(svc, snap, guard, req)
-        assert not grant and pf.anchor_rules() == deny_rules
-        paused(True)
-        print("PASS fresh controller handed off to a sampler older than 90s with real PF and stopped clients")
+
+        def submit_from_controller(*, repeat):
+            previous = svc.read_guard().get("session_request")
+            assert bool(previous) == repeat
+            anchor = pf.anchor_rules()
+            sent = util.elapsed()
+            subprocess.run([sys.executable, "-IB", __file__, "--controller"], check=True, timeout=25,
+                           text=True, input=json.dumps(dict(root=os.path.dirname(paths.STATE), now=clock(),
+                                                            rows=snapshot())))
+            assert events.read()[-1]["type"] == "release_pending"
+            st, saved, issued = state.read_with_grant()
+            req = saved["session_request"]
+            assert not req["auto"] and not issued and pf.anchor_rules() == anchor
+            assert recovery.current(svc, st, saved, req), recovery.rejection(svc, st, saved, req)
+            if repeat:
+                assert req == previous and req["timer"] <= sent
+            else:
+                assert sent <= req["timer"] <= util.elapsed()
+            paused(True)
+
+        # The busy-socket path already saved a request. A new interpreter
+        # must retain the original start and deadline, even on a fresh click.
+        submit_from_controller(repeat=True)
+        print("PASS separate controller preserved the existing busy-socket request without renewal")
         clock.advance(4)
         with patch.object(pr, "quick_trace", return_value=timeout) as veto_only:
             assert svc.fast_egress_due() and svc._fast_finding is None
@@ -374,7 +387,10 @@ def main():
         else:
             raise AssertionError("an alternate whitelisted IP was accepted")
         pr.claude_ip = target
-        svc.release(out=lambda *_: None, require_enrolled=True)
+        # The previous mismatch could not have started a request. Now the
+        # fresh controller really is the first writer, with the aged sampler
+        # consuming its timestamp in the independent TUN check below.
+        submit_from_controller(repeat=False)
         assert svc.read_guard()["lockdown"] and state.read_with_grant()[2] is None
         assert svc.integrity(svc.read_state())["complete"] and "ng_claude" in pf.anchor_rules()
         clock.advance(5)
@@ -382,6 +398,7 @@ def main():
         assert state.read_with_grant()[2] and children["control"].poll() is None
         assert svc.integrity(svc.read_state())["complete"] and pf.anchor_rules() == base
         paused(False)
+        print("PASS first request from fresh controller verified by sampler older than 90s with real PF")
         # Exercise the administrative action on an actual stopped native
         # process while the other foreground session and PF stay intact.
         from netguard import session_actions
