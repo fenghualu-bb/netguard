@@ -337,6 +337,20 @@ class Probes:
         return found
 
     # ---- network checks ----
+    def held_tun(self, service, state, obs):
+        from . import sealed
+        return sealed.measure(service, state, obs)
+
+    def release_reference(self, url, tun, binding):
+        """Still mandatory. Spend the existing budget on two independent
+        attempts only if the first was a confirmed empty curl timeout."""
+        self.empty_reference_timeout = False
+        value = self.egress(url, max_time=5)
+        if (not value and self.empty_reference_timeout and self.tun_interface() == tun
+                and self.route_interface() == tun and binding and self.tun_binding(tun) == binding):
+            return self.egress(url, max_time=3)
+        return value
+
     def egress(self, url, max_time=8, interface=None, resolve=None):
         args = [paths.CURL, "-q", "-s", "--noproxy", "*", "--max-time", str(max_time)]
         if interface:
@@ -348,6 +362,8 @@ class Probes:
         # more so a single hiccup is not reported as "exit not obtained" (and does not refuse
         # enable or release). Not for timeouts (bounded check time), quick re-reads between full
         # checks, or interface-pinned bypass tests.
+        if not resolve and not interface and url == self.cfg["check_url"]:
+            self.empty_reference_timeout = result.returncode == 28 and result.stdout == "\n000"
         if resolve and url == self.cfg["claude_check_url"]:
             # Negative evidence only. A TLS retry, partial response, failed
             # DNS or unknown command error cannot turn into a clean timeout.
@@ -607,7 +623,12 @@ class Probes:
                 handshake = handshake and probe.route_interface(addr) == tun
                 return quick.Sample(stages=stages, reason=curl_reason(result),
                                     changed=not handshake, reviewable=handshake)
-            reset = (empty and result.returncode in (7, 52, 56) and probe.route_interface(addr) == tun)
+            # A curl HTTP/2 framing failure can prompt a new independent
+            # inspection only with completed TLS, no status, no bytes and
+            # an unchanged route. It cannot be a successful measurement.
+            framing = result.returncode == 16 and verify == "0" and "tls_ms" in stages
+            reset = (empty and (result.returncode in (7, 52, 56) or framing)
+                     and probe.route_interface(addr) == tun)
             return quick.Sample(stages=stages, reason=curl_reason(result),
                                 changed=not reset, interrupted=reset, reviewable=reset)
         ip = parse_trace(body)

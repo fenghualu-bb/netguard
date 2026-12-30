@@ -174,9 +174,12 @@ class PrepareTests(unittest.TestCase):
 
     def test_incomplete_kill_never_forgets_worker(self):
         self.gone.return_value = False
-        with self.assertRaises(hs.Error):
+        with self.assertRaises(hs.Waiting) as pending:
             hs.prepare(self.manager)
-        self.assertEqual(self.journals, [({10, 11}, True)])
+        self.assertEqual(pending.exception.code, "worker")
+        self.assertEqual(self.journals, [({10, 11}, True), ({10, 11}, False)])
+        self.assertEqual(set(self.held), {10, 11})
+        self.engine.sender.assert_called_once_with(self.worker, signal.SIGKILL)
 
     def test_interrupted_journal_and_maintenance(self):
         self.maintenance.return_value = True

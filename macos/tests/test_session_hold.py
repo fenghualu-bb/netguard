@@ -27,6 +27,8 @@ class SessionTests(unittest.TestCase):
         svc.engine.isolate_now = Mock(return_value=2)
         self.paused = False
         self.tree.hold.side_effect = self.stop
+        self.tree.snapshot.side_effect = lambda: (
+            {1: {"uid": 502}, 2: {"uid": 502}} if self.paused else {})
         self.tree.pending.side_effect = lambda: self.paused
         self.tree.resume.side_effect = self.resume
         self.tree.terminate.return_value = 2
@@ -109,7 +111,8 @@ class SessionTests(unittest.TestCase):
         self.held()
         self.clock.advance(6)
         self.s.tick()
-        self.assertFalse(self.s.read_state()["claude_block"])
+        self.held()
+        self.assertTrue(self.s.read_guard()["session_request"]["auto"])
         self.assertFalse(state.read_with_grant()[2])
         self.assertTrue(self.paused)
         self.clock.advance(3)
@@ -203,7 +206,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(status["guard"]["triggers"], original["triggers"])
         self.assertEqual(status["guard"]["since"], original["since"])
         self.assertEqual([e["type"] for e in events.read() if e["type"].startswith("session")],
-                         ["session_waiting"])
+                         ["session_waiting", "session_waiting"])
+        self.assertEqual([e["detail"]["attempt"] for e in events.read() if e["type"] == "session_waiting"],
+                         [1, 2])
         self.prepare.assert_not_called()
         self.scan.side_effect = None
         messages = []
@@ -218,7 +223,7 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(self.paused)
         self.assertTrue(state.read_with_grant()[2])
 
-    def test_late_active_socket_reinstalls_original_isolation_without_killing(self):
+    def test_late_active_socket_never_lifts_original_isolation_or_kills(self):
         self.lock()
         count = self.s.read_guard()["triggers"]
         self.s.release(out=lambda *_: None)
@@ -226,7 +231,7 @@ class SessionTests(unittest.TestCase):
         self.clock.advance(4)
         self.s.tick()
         self.held()
-        self.assertTrue(self.s.read_guard()["manual_required"])
+        self.assertTrue(self.s.read_guard()["session_request"])
         self.assertTrue(self.s.write_status()["session_waiting"])
         self.assertEqual(self.s.read_guard()["triggers"], count)
         self.assertEqual(events.read()[-1]["type"], "session_waiting")
@@ -328,7 +333,8 @@ class SessionTests(unittest.TestCase):
             self.s.tick()
             self.assertTrue(self.paused)
             self.assertFalse(state.read_with_grant()[2])
-        self.assertFalse(self.s.read_state()["claude_block"])
+        self.held()
+        self.assertTrue(self.s.read_guard()["session_request"]["auto"])
         self.clock.advance(3)
         self.s.tick()
         self.assertFalse(self.paused)

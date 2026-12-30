@@ -126,6 +126,7 @@ struct StatusTests {
         }
 
         let allowed = [
+            ["close-held", String(repeating: "af", count: 32)],
             ["verify"], ["enable"], ["disable"], ["guard-on"], ["guard-off"], ["isolate"], ["unisolate"],
             ["drill"], ["strict", "pause"], ["strict", "off"], ["proxy-down", "block"], ["proxy-down", "direct"],
             ["cleanup", "full"], ["cleanup", "desktop"], ["cleanup", "off"],
@@ -150,6 +151,8 @@ struct StatusTests {
         }
 
         let denied: [[String]] = [
+            ["close-held", "123"], ["close-held", String(repeating: "a", count: 63) + ";"],
+            ["close-held", String(repeating: "a", count: 64), "1"], ["close-held", "all"],
             [], [""], ["release"], ["release", "--require-enrolled"], ["recover"], ["strict", "enroll"],
             ["strict", "on"], ["uninstall", "now"], ["verify", "--extra"], ["proxy-down", "unknown"],
             ["cleanup", "other"], ["whitelist", "add"], ["whitelist", "import-claudeguard", "192.0.2.1"],
@@ -614,7 +617,7 @@ struct StatusTests {
         waiting["session_waiting"] = true
         waiting["session_wait_reason"] = "仍有可用的旧连接。"
         waiting["timeout_recovery"] = 1
-        for count in [0, 3] {
+        for count in [3, 1] {
             waiting["session_count"] = count
             try expect(.bad, waiting, guardChanges: timeout)
             precondition(model.sessionRecovery == .waiting && model.badge == "仍在隔离")
@@ -623,6 +626,22 @@ struct StatusTests {
             precondition(model.headline.contains("核验并解锁") && !model.headline.contains("自动解锁"))
             precondition(model.exitVerdict.tone != .ok && !model.canLaunchClaude)
         }
+        try expect(.bad, waiting.merging(["session_count": 0]) { _, v in v }, guardChanges: timeout)
+        precondition(model.sessionRecovery == nil && !model.headline.contains("旧连接"))
+        let choice: [String: Any] = ["ticket": String(repeating: "a", count: 64),
+                                      "kind": "embedded", "count": 1, "late": false, "blocked": true]
+        let checking = held.merging(["session_stage": "tunnel", "session_until": now + 50,
+                                     "session_choices": [choice]]) { _, v in v }
+        try expect(.bad, checking, guardChanges: timeout)
+        precondition(model.sessionRecovery == .checking && !model.canLaunchClaude)
+        precondition(model.sessionChoices.count == 1 && model.sessionChoices[0].title.contains("内置 Code"))
+        try expect(.bad, checking.merging(["session_risk": "出口发生变化", "session_waiting": true]) { _, v in v },
+                   guardChanges: timeout)
+        precondition(model.sessionRecovery == nil && model.headline.contains("出口发生变化"))
+        try expect(.bad, checking.merging(["session_until": now - 1]) { _, v in v }, guardChanges: timeout)
+        precondition(model.sessionRecovery == nil)
+        try expect(.stale, checking.merging(["updated_at": now - 38]) { _, v in v }, guardChanges: timeout)
+        precondition(model.sessionChoices.isEmpty)
         waiting.removeValue(forKey: "session_wait_reason")
         try expect(.bad, waiting, guardChanges: ["lockdown": true, "reason_codes": ["session_waiting"]])
         precondition(model.resolution.contains("旧连接状态未确认"))

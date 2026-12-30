@@ -12,6 +12,12 @@ import time
 from . import config, paths, pfrules, probes
 
 
+class Failure(pfrules.PFError):
+    def __init__(self, stage):
+        self.stage = stage
+        super().__init__("隔离旧连接核对失败（%s）" % stage)
+
+
 def _require(condition):
     if not condition:
         raise ValueError
@@ -84,13 +90,13 @@ def _check_sources(runner, cfg, state, pairs):
     _require(probe.tun_binding(tun) == state["iso_binding"])
 
 
-def revoke(pf, cfg, state):
+def revoke(pf, cfg, state, *, read_only=False):
     """Called under StateLock after checking the token and isolation DNS.
 
     Returns the number of distinct targeted host pairs. Keep isolation on
     every failure. Do not log untrusted subprocess output or endpoint data.
     """
-    end = time.monotonic() + 3.0
+    end = time.monotonic() + (1.0 if read_only else 3.0)
 
     def run(args, input=None, timeout=1):
         remaining = end - time.monotonic()
@@ -105,16 +111,27 @@ def revoke(pf, cfg, state):
         return limited.integrity(state["rules_fp"], isolate=True,
                                  addresses=state["iso_addresses"], strict="off")["complete"]
 
+    stage = "隔离范围"
     try:
         targets, networks = _scope(cfg, state)
+        stage = "规则与地址表"
         _require(verified())
+        stage = "连接表读取"
         pairs = _read_pairs(limited, targets, networks)
-        _require(len(pairs) <= 64)
+        stage = "旧连接数量"
+        _require(len(pairs) <= 64 and not (read_only and pairs))
         if pairs:
+            stage = "连接归属"
             _check_sources(run, cfg, state, pairs)
+            stage = "精确撤销"
             for src, dst in sorted(pairs):
                 run([paths.PFCTL, "-k", src, "-k", dst])
-        _require(not _read_pairs(limited, targets, networks) and verified())
+        stage = "连接表复读"
+        remaining = _read_pairs(limited, targets, networks)
+        stage = "仍有旧连接"
+        _require(not remaining)
+        stage = "规则复查"
+        _require(verified())
         return len(pairs)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, pfrules.PFError):
-        raise pfrules.PFError("未确认 Claude 隔离目标的旧连接已撤销，保持隔离") from None
+        raise Failure(stage) from None

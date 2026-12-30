@@ -75,19 +75,20 @@ class ClockCacheTests(unittest.TestCase):
         self.clock.advance(CLAUDE_PATH_SETTLE)
         self.assertEqual(self.s.settle(finding), finding)
 
-    def test_kill_event_throttle_recovers_without_suppressing_enforcement(self):
+    def test_every_signal_batch_is_recorded_even_across_clock_changes(self):
         with patch.object(events, "add") as log:
             self.s._enforce_block()
             self.rewind()
             self.s._enforce_block()
             self.s._enforce_block()
-            self.assertEqual(log.call_count, 2)
+            self.assertEqual(log.call_count, 3)
             self.clock.advance(60)
             self.s._enforce_block()
-            self.assertEqual(log.call_count, 2)
+            self.assertEqual(log.call_count, 4)
             self.clock.advance(1)
             self.s._enforce_block()
-            self.assertEqual(log.call_count, 3)
+            self.assertEqual(log.call_count, 5)
+            self.assertTrue(all("终止信号" in call.args[1] for call in log.call_args_list))
             self.assertEqual(len(self.kills), 5)
 
     def test_notifications_resume_on_rewind_and_stay_rate_limited(self):

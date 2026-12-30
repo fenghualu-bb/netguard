@@ -69,7 +69,8 @@ def _pinned():
 
 
 def _suspended():
-    return os.path.lexists(Path(paths.STATE).with_name("claude-held.json"))
+    return any(os.path.lexists(Path(paths.STATE).with_name("claude-held.json" + suffix))
+               for suffix in ("", ".required"))
 
 
 def _services():

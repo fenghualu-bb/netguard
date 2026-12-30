@@ -184,6 +184,16 @@ class Transport(unittest.TestCase):
         self.assertTrue(moved.changed)
         self.assertFalse(moved.timed_out)
 
+    def test_http2_framing_requires_zero_body_and_verified_tls(self):
+        empty = "\n000 0.021000 0.260000 0.000000|0"
+        sample = self.trace(16, empty)
+        self.assertTrue(sample.interrupted and sample.reviewable)
+        self.assertFalse(sample.ip or sample.timed_out)
+        for value in ("", "ip=" + GOOD + empty, "ip=" + BAD + empty, empty[:-1] + "1",
+                      empty.replace("0.260000", "0.000000"), empty.replace("000 ", "403 ", 1)):
+            self.assertFalse(self.trace(16, value).reviewable)
+        self.assertFalse(self.trace(16, empty, final_route="en0").reviewable)
+
     def test_interruption_requires_a_trusted_curl_trailer_and_empty_body(self):
         headers = "\n200 0.001000 1.450000 1.774000|0"
         empty = "\n000 0.001000 0.000000 0.000000|0"

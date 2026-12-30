@@ -12,7 +12,8 @@ echo "请按系统提示用 Touch ID 或管理员密码确认。确认前请核�
 if [ -x /Library/NetGuard/bin/netguard-recover ]; then
     /usr/bin/sudo -k -- /Library/NetGuard/bin/netguard-recover
     result=$?
-elif [ -e /Library/NetGuard/claude-held.json ] || [ -L /Library/NetGuard/claude-held.json ]; then
+elif [ -e /Library/NetGuard/claude-held.json ] || [ -L /Library/NetGuard/claude-held.json ] ||
+        [ -e /Library/NetGuard/claude-held.json.required ] || [ -L /Library/NetGuard/claude-held.json.required ]; then
     echo "发现暂停的 Claude 会话且恢复脚本缺失，未移除任何规则。"
     result=1
 elif [ -e /Library/NetGuard/strict.required ] || [ -L /Library/NetGuard/strict.required ]; then

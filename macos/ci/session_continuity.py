@@ -39,7 +39,7 @@ def start_children(stack, root, runner, procs):
     # classification. Build a non-networked stand-in for these three PIDs.
     program = root / "stand-in"
     subprocess.run(["/usr/bin/clang", "-x", "c", "-", "-o", str(program)],
-                   input=b"#include <unistd.h>\nint main(void) { sleep(120); return 0; }\n",
+                   input=b"#include <unistd.h>\nint main(void) { sleep(240); return 0; }\n",
                    check=True, timeout=30)
     for name, executable in (("main", root / "Claude.app/Contents/MacOS/Claude"),
                              ("cli", root / "claude"), ("control", root / "unrelated")):
@@ -71,7 +71,24 @@ def start_children(stack, root, runner, procs):
                 live.append(row)
         return live
 
-    return children, snapshot
+    def replace_cli():
+        assert children["cli"].poll() is not None
+        child = subprocess.Popen([str(root / "claude")], user=runner.pw_uid,
+                                 group=runner.pw_gid, extra_groups=())
+        stack.callback(stop_child, child)
+        deadline = time.monotonic() + 3
+        while True:
+            row = procs.current(child.pid)
+            if row and row["path"] == str(root / "claude"):
+                break
+            assert child.poll() is None and time.monotonic() < deadline
+            time.sleep(.02)
+        assert row["ppid"] == os.getpid() and row["uid"] == row["ruid"] == runner.pw_uid
+        identities[child.pid] = row
+        children["cli"] = child
+        return row
+
+    return children, snapshot, replace_cli
 
 
 def main():
@@ -104,7 +121,7 @@ def main():
     original = baseline()
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
-        children, snapshot = start_children(stack, root, runner, procs)
+        children, snapshot, replace_cli = start_children(stack, root, runner, procs)
         identities = {row["pid"]: row for row in snapshot()}
         case = unittest.TestCase()
         stack.callback(case.doCleanups)
@@ -114,7 +131,7 @@ def main():
         alternate = "203.0.113.14"
         svc, _, pr, clock, _, _ = fakes.make_service(
             case, whitelist=[target, alternate], proxy_down="block", exit_check="claude",
-            require_claudeguard=False, require_global_mode=True,
+            require_claudeguard=False, require_global_mode=True, claude_cleanup="desktop",
             claude_app_paths=[str(root / "Claude.app")])
         sys.path.insert(0, str(src / "ci"))
         import held_sockets_vm
@@ -144,7 +161,7 @@ def main():
         stack.callback(release_token)
         stack.callback(pf.flush)
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(60)
+        signal.alarm(125)
         stack.callback(signal.alarm, 0)
         config.save(svc.cfg)
         svc.reload_config()
@@ -268,7 +285,8 @@ def main():
             svc.tick()
             paused(True)
             assert not state.read_with_grant()[2]
-        assert not svc.read_state()["claude_block"]
+        assert svc.read_state()["claude_block"] and svc.read_guard()["session_request"]["auto"]
+        assert "ng_claude" in pf.anchor_rules()
         clock.advance(3)
         svc.tick()
         paused(False)
@@ -297,12 +315,46 @@ def main():
             raise AssertionError("an alternate whitelisted IP was accepted")
         pr.claude_ip = target
         svc.release(out=lambda *_: None, require_enrolled=True)
-        assert not svc.read_guard()["lockdown"] and state.read_with_grant()[2] is None
-        assert svc.integrity(svc.read_state())["complete"] and pf.anchor_rules() == base
+        assert svc.read_guard()["lockdown"] and state.read_with_grant()[2] is None
+        assert svc.integrity(svc.read_state())["complete"] and "ng_claude" in pf.anchor_rules()
         clock.advance(5)
         svc.tick()
         assert state.read_with_grant()[2] and children["control"].poll() is None
+        assert svc.integrity(svc.read_state())["complete"] and pf.anchor_rules() == base
         paused(False)
+        # Exercise the administrative action on an actual stopped native
+        # process while the other foreground session and PF stay intact.
+        from netguard import session_actions
+        pr.user = ("runner", runner.pw_uid)
+        clock.advance(5)
+        svc._fast_finding = {"key": "unverified", "text": "fixture"}
+        svc.tick()
+        paused(True)
+        original_anchor = pf.anchor_rules()
+        assert "ng_claude" in original_anchor
+        choices = svc.write_status()["session_choices"]
+        assert sorted(d["kind"] for d in choices) == ["cli", "desktop"]
+        ticket = next(d["ticket"] for d in choices if d["kind"] == "cli")
+        session_actions.close(svc, ticket, out=lambda *_: None)
+        assert children["cli"].wait(timeout=3) == -signal.SIGKILL
+        assert procs.stopped_if_same(identities[children["main"].pid]) is True
+        assert children["control"].poll() is None and pf.anchor_rules() == original_anchor
+        assert not state.read_with_grant()[2] and svc.write_status()["session_count"] == 1
+        svc.release(out=lambda *_: None, require_enrolled=True)
+        with patch.object(pr, "held_tun", return_value=None):
+            for _ in range(2):
+                clock.advance(4)
+                svc.tick()
+                assert not state.read_with_grant()[2] and pf.anchor_rules() == original_anchor
+                assert procs.stopped_if_same(identities[children["main"].pid]) is True
+        clock.advance(4)
+        svc.tick()
+        assert state.read_with_grant()[2] and pf.anchor_rules() == base
+        assert procs.stopped_if_same(identities[children["main"].pid]) is False
+        print("PASS selected CLI exited, same Desktop PID resumed only after fresh TUN, independent control survived")
+        replacement_row = replace_cli()
+        identities[replacement_row["pid"]] = replacement_row
+        check_alive()
         # A lost guarantee must still cost the original session.
         clock.advance(4)
         svc._fast_finding = {"key": "unverified", "text": "模拟隔离失败"}
@@ -312,7 +364,7 @@ def main():
         for role in ("main", "cli"):
             assert children[role].wait(timeout=5) == -signal.SIGKILL
         assert children["control"].poll() is None
-        print("PASS isolation uncertainty: SIGKILL fallback on both original identities")
+        print("PASS isolation uncertainty: hard fallback on both identities")
         print("PASS enrolled release: rejected another allowed IP, required fresh grant on the original exit")
     assert not pf.anchor_rules().strip() and baseline() == original
     print("PASS empty anchor, original firewall state, main rules, configuration and hosts")

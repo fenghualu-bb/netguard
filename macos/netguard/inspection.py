@@ -204,6 +204,9 @@ class Inspector:
                 # Ordinary egress is informational in this policy. Bound it
                 # so a broken third-party site cannot stall the watchdog.
                 ip = self.probes.egress(cfg["check_url"], max_time=2)
+            elif (require and state.get("session_hold") and state.get("claude_block")
+                  and not policy.check_ordinary(cfg) and proxy_up and obs.get("tun_binding")):
+                ip = self.probes.release_reference(cfg["check_url"], tun, obs["tun_binding"])
             elif review is None:
                 ip = self.probes.egress(cfg["check_url"])
             else:

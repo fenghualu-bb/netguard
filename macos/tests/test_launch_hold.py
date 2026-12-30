@@ -81,6 +81,30 @@ class SandboxHold(unittest.TestCase):
         self.child.terminate.assert_not_called()
         fresh.close()
 
+    def test_private_relay_loss_waits_offline_until_new_verified_sample(self):
+        self.assertTrue(self.gate.hold_pending(self.first))
+        self.old.discard.side_effect = lambda timeout: self.reissue() if timeout else None
+        listener = mock.Mock()
+        listener.getsockname.return_value = (tunnel.LOCAL, 12345)
+        self.old.listener = listener
+        with mock.patch.object(tunnel, "check_exit") as trace:
+            restored = self.reconnect()
+        self.old.revoke.assert_called_once()
+        trace.assert_called_once_with(self.gate)
+        self.assertGreater(self.gate.last_verified, self.first)
+        self.assertTrue(restored.live())
+        restored.close()
+
+    def test_same_timestamp_does_not_hide_a_grant_or_binding_change(self):
+        corrupt = dict(self.original, flow_grant={"version": 1})
+        util.write_json(paths.STATE, corrupt)
+        with self.assertRaises(Refused):
+            self.gate.hold_pending(self.first)
+        util.write_json(paths.STATE, self.original)
+        self.gate.binding = ("replacement",) + self.gate.binding[1:]
+        with self.assertRaises(Refused):
+            self.gate.hold_pending(self.first)
+
     def test_early_revocation_before_the_lock_rejects_every_request(self):
         for pending in ("timeout_review_until", "resampling", "missing", "stalled"):
             with self.subTest(pending=pending):

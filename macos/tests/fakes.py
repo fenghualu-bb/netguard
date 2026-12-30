@@ -216,6 +216,13 @@ class FakeProbes:
         self.egress_calls = getattr(self, "egress_calls", 0) + 1
         return self.claude_ip if "claude" in url else self.egress_ip
 
+    def held_tun(self, service, state, obs):
+        assert state["claude_block"] and state.get("iso_binding") == self.tun_binding(obs["tun"])
+        return self.claude_egress(self.cfg["claude_check_url"], isolated=False)
+
+    def release_reference(self, url, tun, binding):
+        return self.egress(url)
+
     def claude_egress(self, url, isolated=False, max_time=8):
         return self.egress(url, max_time=max_time)
 

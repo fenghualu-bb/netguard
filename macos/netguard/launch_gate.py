@@ -166,6 +166,12 @@ class Gate:
                 check(policy.fresh(guard["last_verified"], self.clock()), "复核结果过期。")
                 return True
             return False  # Caller must check the grant, path and actual CONNECT exit anew.
+        if grant is not None and guard["last_verified"] == previous and policy.fresh(previous, self.clock()):
+            # The private relay may fail just before the sampler publishes
+            # a new decision. The sandbox is offline and its port is still
+            # reserved. Only an intact prior decision permits *waiting*.
+            self.verify()
+            return True
         # The independent process watchdog can precede publication of a new lock.
         # Wait *offline* for the next decision. Never renew the old 30-second proof.
         now = self.clock()

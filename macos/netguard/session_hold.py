@@ -7,7 +7,8 @@ Only the sampler can continue it, after a NEW committed, exact-exit TUN grant.
 import threading
 import time
 
-from . import direct, events, flow_cut, freeze, held_sockets, policy, state as snapshots, strict, util
+from . import direct, events, flow_cut, freeze, held_sockets, policy, recovery, session_actions
+from . import state as snapshots, strict, util
 
 
 def supported(svc, state):
@@ -49,6 +50,7 @@ class Sessions:
         self._manager = None
         self.broken = False
         self.count = 0
+        self.cut_stage = None
 
     def manager(self):
         if self._manager is None:
@@ -66,10 +68,16 @@ class Sessions:
         with self.lock:
             if not self.broken:
                 try:
-                    self.count = self.manager().hold()
+                    m = self.manager()
+                    try:
+                        observed = m.hold()
+                        count = getattr(m, "owned_count", None)
+                        self.count = count if type(count) is int else observed
+                    except freeze.Busy:
+                        self.count = m.confirm_contention()
                     return True
                 except Exception as exc:
-                    self.fail(type(exc).__name__)
+                    self.fail(str(exc) if isinstance(exc, freeze.Error) else type(exc).__name__)
             return False
 
     def fail(self, reason):
@@ -77,7 +85,12 @@ class Sessions:
             self.broken = True
             self.svc._isolation_failures += 1
             self.svc._timeout_recovery = None
-            events.add("hold_failed", "未能持续确认会话隔离，改用强制终止（%s）" % reason)
+            try:
+                incident = snapshots.read()[1]["triggers"]
+            except snapshots.SnapshotError:
+                incident = None
+            events.add("hold_failed", "未能持续确认会话隔离，改用强制终止（%s）" % reason,
+                       detail={"incident": incident, "stage": reason})
 
     def terminate(self):
         with self.lock:
@@ -111,6 +124,7 @@ class Sessions:
     def cut(self, state):
         """Caller has loaded and read back the restrictive anchor and token."""
         s = self.svc
+        self.cut_stage = "隔离路径"
         try:
             if (not supported(s, state) or not state.get("iso_tun")
                     or state["iso_tun"] != s.probes.tun_interface()
@@ -119,12 +133,27 @@ class Sessions:
                     or state.get("iso_identity") != s.inspector().identity()
                     or s.foreign_permits(tunnel=state["iso_tun"])):
                 return False
-            flow_cut.revoke(s.pf, s.cfg, state)
+            try:
+                flow_cut.revoke(s.pf, s.cfg, state)
+            except flow_cut.Failure as exc:
+                self.cut_stage = exc.stage
+                if (exc.stage not in ("连接表读取", "连接表复读") or not self.stop()
+                        or not s.integrity(state)["complete"] or not s.token_live()
+                        or s.inspector().identity() != state["iso_identity"]
+                        or s.probes.tun_binding(state["iso_tun"]) != state["iso_binding"]
+                        or s.foreign_permits(tunnel=state["iso_tun"])):
+                    raise
+                # One bounded *read only* check. Two fully readable empty
+                # state scans are required. Never replay a removal.
+                flow_cut.revoke(s.pf, s.cfg, state, read_only=True)
+                recovery.note(s.read_guard(), "flow_rechecked", "已在隔离中重新读全连接表，未发现旧连接")
+            self.cut_stage = "隔离后路径"
             return (s.token_live() and s.probes.tun_interface() == state["iso_tun"]
                     and s.probes.route_interface() == state["iso_tun"]
                     and s.probes.tun_binding(state["iso_tun"]) == state["iso_binding"])
         except Exception as exc:
-            util.log("旧连接隔离检查未通过（%s）" % type(exc).__name__, "watch")
+            self.cut_stage = getattr(exc, "stage", self.cut_stage)
+            util.log("旧连接隔离检查未通过（%s）" % self.cut_stage, "watch")
             return False
 
     def validate(self, state, guard, integ):
@@ -137,7 +166,10 @@ class Sessions:
                 and self.cut(state) and not self.broken):
             return True
         with self.lock:
-            self.fail("隔离期间防护未持续核实")
+            self.fail((self.cut_stage if integ and integ.get("complete") and integ.get("token_live")
+                       else "隔离规则与令牌") or "隔离期间防护未持续核实")
+            recovery.clear_wait(guard)
+            recovery.cancel(guard, "隔离完整性未确认，请重新核验")
             self.svc.kill_claude()
             state.pop("session_hold", None)
             guard["manual_required"] = True
@@ -155,10 +187,11 @@ class Sessions:
         s = self.svc
         message = held_sockets.WAIT[exc.code]
         s._last_origin = None
-        s._timeout_recovery = None
-        repeat = guard.get("session_wait") == exc.code
-        guard.update(session_wait=exc.code, last_verified=0)
+        guard.update(session_wait=exc.code, session_detail=exc.summary,
+                     session_blockers=exc.members, last_verified=0, session_stage="wait")
         if restore:
+            s._timeout_recovery = None
+            guard.pop("session_request", None)
             state["session_hold"] = True
             guard.update(lockdown=True, manual_required=True, reason_codes=["unverified"],
                          reasons=[message], last_findings=[message])
@@ -167,10 +200,56 @@ class Sessions:
                 return False
         else:
             snapshots.commit(state, guard)
-        if not repeat:
-            events.add("session_waiting", message + "，继续隔离并保留暂停的进程",
-                       detail={"reason": exc.code})
+        recovery.note(guard, "session_waiting", message + "，继续隔离并保留暂停的进程",
+                      reason=exc.code, summary=exc.summary, count=len(exc.members))
         return False
+
+    def refresh_wait(self, state, guard):
+        if not (state.get("session_hold") and guard.get("session_wait") and not guard.get("session_request")):
+            return
+        try:
+            held_sockets.before_release(self.manager(), seconds=0)
+        except held_sockets.Waiting as exc:
+            guard.update(session_wait=exc.code, session_detail=exc.summary, session_blockers=exc.members)
+        except (freeze.Error, held_sockets.Error, OSError):
+            recovery.clear_wait(guard)
+            guard["session_note"] = "暂停记录尚未确认，请重新核验"
+        else:
+            recovery.clear_wait(guard)
+            guard["session_stage"] = "verify"
+            recovery.note(guard, "session_drained", "旧连接等待已结束，仍需通过完整核验")
+
+    def details(self, state, guard, integ):
+        result = dict(session_hold=True, session_count=self.count,
+                      session_attempts=guard.get("session_attempts", 0))
+        req = guard.get("session_request")
+        if req and recovery.current(self.svc, state, guard, req):
+            result["session_until"] = int(req["start"] + 90)
+        if guard.get("session_risk"):
+            codes = guard["session_risk"]
+            if {"egress", "egress_claude", "exit_changed"}.intersection(codes):
+                result["session_risk"] = "曾检测到出口与登记地址或白名单不符，请重新核验"
+            else:
+                result["session_risk"] = "隔离期间保护条件有变化，请重新核验"
+        if guard.get("session_note"):
+            result["session_note"] = guard["session_note"]
+        if guard.get("session_stage"):
+            result["session_stage"] = guard["session_stage"]
+        try:
+            count, choices = session_actions.describe(self.manager(), self.svc.probes, guard)
+            result["session_count"] = count
+        except (freeze.Error, OSError):
+            result["session_note"] = "无法核实暂停名单，继续保持隔离"
+            result.pop("session_count", None)
+            return result
+        if (state["claude_block"] and guard["lockdown"] and integ.get("complete")
+                and integ.get("token_live")):
+            result["session_choices"] = choices
+            wait = guard.get("session_wait")
+            if count and isinstance(wait, str) and wait in held_sockets.WAIT and not result.get("session_risk"):
+                reason = guard.get("session_detail") or held_sockets.WAIT[wait]
+                result.update(session_waiting=True, session_wait_reason=reason)
+        return result
 
     def publish(self, state, guard, grant):
         """Called under StateLock only after the regular final path check."""
@@ -223,14 +302,18 @@ class Sessions:
                 n = self.manager().resume(authorized)
                 if not authorized():
                     raise freeze.Error("authorization no longer current")
-            except Exception:
-                self.fail("恢复时身份或授权变化")
+            except freeze.Delayed:
+                return self.waiting(state, guard, held_sockets.Waiting("resume"), restore=True)
+            except Exception as exc:
+                self.fail(str(exc) if isinstance(exc, freeze.Error) else "恢复时身份或授权变化")
                 s._lock(state, guard, [events.finding("unverified", "恢复会话时身份或授权变化，保持隔离")])
                 return False
             self.broken = False
             self.count = 0
+            self.manager().late = False
             if n:
-                events.add("session_resumed", "登记出口与新隧道授权已核验，已恢复 %d 个原进程" % n)
+                recovery.note(guard, "session_resumed", "登记出口与新隧道授权已核验，已恢复 %d 个原进程" % n,
+                              resumed=n)
             if releasing:
-                events.add("release", "登记出口与新隧道核验通过，会话恢复检查完成")
+                recovery.note(guard, "release", "登记出口与新隧道核验通过，会话恢复检查完成", resumed=n)
             return True

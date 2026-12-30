@@ -8,7 +8,7 @@ import time
 from . import VERSION, config, events, paths, policy, state as snapshots, strict, util
 from .service import GRACE_SECONDS, Service, UserError
 
-ROOT_COMMANDS = {"strict", "strict-watch", "enable", "disable", "release", "guard-on", "guard-off", "isolate", "unisolate",
+ROOT_COMMANDS = {"close-held", "strict", "strict-watch", "enable", "disable", "release", "guard-on", "guard-off", "isolate", "unisolate",
                  "recover", "watch", "verify", "refresh", "whitelist", "drill", "proxy-down", "cleanup"}
 
 
@@ -162,6 +162,7 @@ def main(argv=None):
     launch.add_argument("arguments", nargs=argparse.REMAINDER)
     sub.add_parser("enable", help="开启断网保护（先预检，失败自动回滚）")
     sub.add_parser("disable", help="关闭断网保护（同时解除锁定与隔离）")
+    sub.add_parser("close-held", help="在隔离内结束本人确认的单组暂停进程").add_argument("ticket")
     sub.add_parser("release", help="解除自动防护锁定（先完整检查）").add_argument(
         "--require-enrolled", action="store_true", help="本次解锁额外要求 Claude 出口与原登记 IP 精确匹配")
     sub.add_parser("guard-on", help="开启自动防护")
@@ -302,11 +303,22 @@ def _dispatch(args):
         svc.enable()
     elif command == "disable":
         svc.disable()
-    elif command == "release":
-        if args.require_enrolled:
-            svc.release(require_enrolled=True)
-        else:
-            svc.release()
+    elif command in ("release", "close-held"):
+        try:
+            if command == "close-held":
+                from . import session_actions
+                session_actions.close(svc, args.ticket)
+            elif args.require_enrolled:
+                svc.release(require_enrolled=True)
+            else:
+                svc.release()
+        finally:
+            # A rejected verification is just as important as a success.
+            try:
+                svc.write_status()
+            except Exception:
+                pass
+        return 0
     elif command == "guard-on":
         svc.set_guard(True)
     elif command == "guard-off":

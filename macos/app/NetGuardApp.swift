@@ -408,7 +408,19 @@ struct NGReason: Decodable {
     var why: String?
 }
 
+struct IncidentDetail: Decodable {
+    let incident: Int?
+    let attempt: Int?
+    enum CodingKeys: String, CodingKey { case incident, attempt }
+    init(from decoder: Decoder) throws {
+        let values = try? decoder.container(keyedBy: CodingKeys.self)
+        incident = try? values?.decode(Int.self, forKey: .incident)
+        attempt = try? values?.decode(Int.self, forKey: .attempt)
+    }
+}
+
 struct NGEvent: Decodable {
+    var detail: IncidentDetail?
     var ts: Double?
     var type: String?
     var severity: String?
@@ -619,6 +631,27 @@ enum SessionRecovery {
     case checking, waiting
 }
 
+struct SessionChoice: Decodable, Identifiable {
+    let ticket: String
+    let kind: String
+    let count: Int
+    let late: Bool
+    let blocked: Bool
+    var id: String { ticket }
+    var name: String? {
+        ["desktop": "桌面版及其子进程", "embedded": "内置 Code",
+         "cli": "独立 Code 及其子进程", "detached": "桌面残留进程"][kind]
+    }
+    var valid: Bool {
+        count > 0 && name != nil && ticket.utf8.count == 64 &&
+        ticket.utf8.allSatisfy { "0123456789abcdef".utf8.contains($0) }
+    }
+    var title: String {
+        let when = late ? "后加入" : "首次暂停"
+        return "\(name ?? "未确认") · \(count) 个进程 · \(when)" + (blocked ? " · 正在等待" : "")
+    }
+}
+
 struct NGStatus: Decodable {
     var strict: NGStrict?
     private var egressReview: EgressReview?
@@ -766,19 +799,28 @@ struct NGStatus: Decodable {
         strictConfigured ? strictState(at: now) == .active : baseReady(at: now)
     }
 
-    /// A release can clear the lock before the next TUN check. The CLI's
-    /// status write has no process sample and may report a count of zero.
-    /// Only a live, consistent snapshot identifies a recovery in progress.
+    func pendingRecovery(at now: Double) -> Bool {
+        guard let until = sessionUntil, let updated = updatedAt, updated <= now, now - updated < 30,
+              now < until, until - now <= 90, sessionRisk == nil,
+              sessionHold == true, sessionStage != nil, phase == "isolated",
+              guardInfo?.lockdown == true, claudeBlock == true, flow_authorized == false,
+              rulesVerified, guardInfo?.check_error == nil else { return false }
+        return true
+    }
+
     func sessionRecovery(at now: Double) -> SessionRecovery? {
         guard status_version == 2, sessionHold == true, flow_authorized == false,
               let stamp = updatedAt, stamp > 0, stamp <= now, now - stamp < 30,
               rulesVerified, guardInfo?.enabled == true, guardInfo?.check_error == nil,
               !strictConfigured, direct == false, directCheck?.anomaly != true else { return nil }
-        if sessionWaiting == true {
+        if sessionRisk != nil { return nil }
+        if sessionWaiting == true, (sessionCount ?? 0) > 0 {
             guard phase == "isolated", claudeBlock == true, guardInfo?.lockdown == true,
+                  pendingRecovery(at: now) ||
                   Set(guardInfo?.reason_codes ?? []).isSubset(of: ["unverified", "session_waiting"]) else { return nil }
             return .waiting
         }
+        if pendingRecovery(at: now) { return .checking }
         guard phase == "initializing" || phase == "unverified",
               claudeBlock == false, guardInfo?.lockdown == false else { return nil }
         return .checking
@@ -866,6 +908,12 @@ struct NGStatus: Decodable {
     var sessionCount: Int?
     var sessionWaiting: Bool?
     var sessionWaitReason: String?
+    var sessionNote: String?
+    var sessionRisk: String?
+    var sessionUntil: Double?
+    var sessionStage: String?
+    var sessionAttempts: Int?
+    var sessionChoices: [SessionChoice]?
     var timeoutRecovery: Int?
     var timeoutReviewUntil: Double?
     var desktopContinuity: Bool?
@@ -881,6 +929,12 @@ struct NGStatus: Decodable {
         case sessionCount = "session_count"
         case sessionWaiting = "session_waiting"
         case sessionWaitReason = "session_wait_reason"
+        case sessionNote = "session_note"
+        case sessionRisk = "session_risk"
+        case sessionUntil = "session_until"
+        case sessionStage = "session_stage"
+        case sessionAttempts = "session_attempts"
+        case sessionChoices = "session_choices"
         case timeoutRecovery = "timeout_recovery"
         case timeoutReviewUntil = "timeout_review_until"
         case desktopContinuity = "desktop_continuity"
@@ -945,6 +999,9 @@ let eventNames: [String: String] = [
     "trigger": "触发保护", "suspect": "发现异常", "recovered": "已恢复", "release": "解除锁定",
     "release_refused": "解除被拒", "grace": "宽限暂缓", "config": "设置", "isolate": "隔离 Claude",
     "unisolate": "解除隔离", "rules_restored": "规则恢复", "rollback": "自动回滚", "recover": "紧急恢复",
+    "release_check": "开始核验", "recheck_cancelled": "复核已取消", "isolation_risk": "隔离期间风险",
+    "tun_probe_failed": "隧道未确认", "tunnel_waiting": "等待隧道", "flow_rechecked": "连接表复查",
+    "session_close": "主动结束", "session_close_refused": "结束未确认", "session_drained": "旧连接已消失",
     "release_pending": "等待会话恢复", "session_waiting": "旧连接待确认",
     "session_resumed": "会话已恢复", "session_network": "回收网络辅助进程", "hold_failed": "暂停未确认",
     "kill": "结束 Claude", "guard_error": "检查出错", "info": "信息", "dns_relaxed": "放行局域网 DNS",
@@ -1023,6 +1080,10 @@ struct NGAdminInvocation: Equatable {
             command = [ngCLI] + args
         case ["uninstall"]:
             command = ["/bin/bash", "/Library/NetGuard/uninstall.sh"]
+        case _ where args.count == 2 && args[0] == "close-held":
+            guard args[1].utf8.count == 64,
+                  args[1].utf8.allSatisfy({ "0123456789abcdef".utf8.contains($0) }) else { return nil }
+            command = [ngCLI] + args
         default:
             guard args.count == 3, args[0] == "whitelist",
                   ["add", "remove", "sync-claudeguard"].contains(args[1]) else { return nil }
@@ -1190,6 +1251,12 @@ final class Model: ObservableObject {
         status?.sessionRecovery(at: Date().timeIntervalSince1970)
     }
 
+    var sessionChoices: [SessionChoice] {
+        guard let s = status, s.phase == "isolated", s.claudeBlock == true, s.guardInfo?.lockdown == true,
+              s.direct == false, !s.strictConfigured, let n = heldCount else { return [] }
+        return (s.sessionChoices ?? []).filter { $0.valid && $0.count <= n }
+    }
+
     var timeoutProgress: Int? {
         guard let s = status, s.sessionWaiting != true, s.phase == "isolated", lockCause == .timeout || lockCause == .missing,
               s.claudeBlock == true, s.flow_authorized == false, s.rulesVerified,
@@ -1243,6 +1310,7 @@ final class Model: ObservableObject {
         guard overall != .stale else { return overall.word }
         if status?.phase == "degraded" || status?.guardInfo?.check_error != nil { return "需要检查" }
         if strictState == .blocked { return "已请求阻断" }
+        if status?.sessionRisk != nil { return "需要复核" }
         if sessionRecovery == .waiting { return "仍在隔离" }
         if sessionRecovery == .checking { return "恢复核验中" }
         if heldCount != nil { return "会话已暂停" }
@@ -1303,13 +1371,19 @@ final class Model: ObservableObject {
         if !s.rulesVerified || g.check_error != nil || s.phase == "degraded" {
             return "保持隔离，先完成自检并确认保护规则完整。"
         }
+        if let risk = s.sessionRisk { return risk }
         if sessionRecovery == .waiting {
             let reason = s.sessionWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)) ?? ""
-            return (reason.isEmpty ? "旧连接状态未确认" : reason) + "。会话仍暂停，可点“核验并解锁”重试。"
+            let action = s.pendingRecovery(at: Date().timeIntervalSince1970) ? "后台将重新核验，无需重复点击。" : "可点“核验并解锁”重试。"
+            return (reason.isEmpty ? "旧连接状态未确认" : reason) + "。会话仍暂停，" + action
         }
         if sessionRecovery == .checking {
+            if s.claudeBlock == true {
+                return s.sessionNote ?? "登记出口已匹配，正在核验隧道和旧连接。网页仍受限。"
+            }
             return "正在复核隧道和旧连接。会话尚未恢复，请等待。"
         }
+        if let note = s.sessionNote { return note }
         if let n = heldCount {
             let text = "已暂停 \(n) 个 Claude 相关进程。"
             if let step = timeoutProgress { return text + "仍在隔离，原出口复核 \(step)/2。核验通过并取得新授权后恢复。" }
@@ -1365,7 +1439,7 @@ final class Model: ObservableObject {
         if overall == .stale { return "上次验证已过期，正在等待可信出口" }
         if s.directCheck?.anomaly == true { return s.directSummary.text }
         if s.wantedKillswitch == true && !s.rulesVerified { return "断网保护未完整核验" }
-        if sessionRecovery != nil { return resolution }
+        if sessionRecovery != nil || s.sessionRisk != nil || s.sessionNote != nil { return resolution }
         if s.phase == "initializing" { return "等待首次完整核验" }
         if proxyOffIsolation { return "代理已断开：Claude 已隔离，其他程序可直连" }
         if heldCount != nil || timeoutProgress != nil { return resolution }
@@ -1402,6 +1476,7 @@ final class Model: ObservableObject {
         if status?.directCheck?.anomaly == true { return "Claude 主站地址异常" }
         if status?.phase == "degraded" { return "保护未完整核验" }
         if strictState == .blocked { return "已请求阻断整机公网" }
+        if status?.sessionRisk != nil { return "隔离期间发现新风险" }
         if sessionRecovery == .waiting { return "会话暂停 · 旧连接待确认" }
         if sessionRecovery == .checking { return "正在检查会话恢复条件" }
         if status?.phase == "initializing" { return "正在核验保护" }
@@ -1473,8 +1548,24 @@ final class Model: ObservableObject {
         runProcess("/Library/NetGuard/bin/netguard-control", ["release"]) { ok, text in
             // A zero exit status only acknowledges the release request.
             // Show progress in the live workbench instead of a modal success.
-            if !ok { showResult(false, text) }
+            if !ok && self.status?.pendingRecovery(at: Date().timeIntervalSince1970) != true {
+                showResult(false, text)
+            }
         }
+    }
+
+    func closeHeld(_ choice: SessionChoice) {
+        guard !busy, choice.valid, sessionChoices.contains(where: { $0.id == choice.id }) else { return }
+        let dialog = NSAlert()
+        dialog.messageText = "强制结束所选会话？"
+        dialog.informativeText = choice.title + "\n只结束所选进程，未保存的内容可能丢失。不会唤醒这些进程或解除隔离。"
+        dialog.alertStyle = .warning
+        dialog.addButton(withTitle: "取消")
+        dialog.addButton(withTitle: "强制结束")
+        NSApp.activate(ignoringOtherApps: true)
+        guard dialog.runModal() == .alertSecondButtonReturn, !busy,
+              sessionChoices.contains(where: { $0.id == choice.id }) else { return }
+        admin(["close-held", choice.ticket])
     }
 
     /// Refresh reads the latest state; the background continues checking every 10 s.
@@ -2836,6 +2927,38 @@ struct EgressReviewCard: View {
     }
 }
 
+struct RecoveryCard: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        if let s = model.status, s.sessionHold == true, s.phase == "isolated", model.overall != .stale {
+            VStack(alignment: .leading, spacing: 9) {
+                Label("隔离中的会话", systemImage: "pause.circle").font(.headline)
+                Text(model.resolution).font(.callout).fixedSize(horizontal: false, vertical: true)
+                let attempts = s.sessionAttempts ?? 0
+                let count = s.sessionCount.map { "NetGuard 暂停了 \($0) 个进程" } ?? "暂停数量待确认"
+                Text(count + (attempts > 0 ? " · 本轮已核验 \(attempts) 次" : ""))
+                    .font(.caption).foregroundStyle(.secondary)
+                if let until = s.sessionUntil, s.pendingRecovery(at: Date().timeIntervalSince1970) {
+                    Text("后台复核至 " + fmtTime(until) + "。到时仍未通过会保持隔离。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !model.sessionChoices.isEmpty {
+                    Menu("在隔离中结束指定会话…") {
+                        ForEach(Array(model.sessionChoices.enumerated()), id: \.element.id) { index, choice in
+                            Button("\(index + 1) · " + choice.title + "…") { model.closeHeld(choice) }
+                        }
+                    }
+                    .fixedSize().disabled(model.busy)
+                    Text("优先等待自动复核。只有需要放弃某个会话时才强制结束，未保存的内容可能丢失。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading).card(tint: .orange)
+        }
+    }
+}
+
 struct OverviewView: View {
     @ObservedObject var model: Model
     @AppStorage("ov.exit") private var openExit = false
@@ -2872,6 +2995,7 @@ struct OverviewView: View {
                         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
                         .card(tint: power == .critical ? .red : .orange)
                 }
+                RecoveryCard(model: model)
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 14) {
                         ProcessCard(model: model, sample: sample).frame(minWidth: 345)
@@ -3202,6 +3326,11 @@ struct RecordsView: View {
                     .foregroundStyle(tint)
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(Capsule().fill(tint.opacity(0.14)))
+                if let id = e.detail?.incident {
+                    let attempt = e.detail?.attempt ?? 0
+                    Text("保护 #\(id)" + (attempt > 0 ? " · 第 \(attempt) 次核验" : ""))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Text(e.summary ?? "").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                 ForEach(Array((e.reasons ?? []).enumerated()), id: \.offset) { _, r in
                     VStack(alignment: .leading, spacing: 1) {
@@ -3224,10 +3353,12 @@ struct RecordsView: View {
 
     var filtered: [NGEvent] {
         let keep: Set<String> = ["trigger", "release", "release_refused", "rollback", "recover", "rules_restored",
+                                 "release_check", "recheck_cancelled", "isolation_risk", "session_drained",
+                                 "tun_probe_failed", "tunnel_waiting", "flow_rechecked", "session_close", "session_close_refused",
                                  "release_pending", "session_waiting", "session_resumed", "session_network", "hold_failed",
                                  "config", "dns_relaxed", "exempt", "isolate", "unisolate", "cleanup", "anthropic_moved"]
         let selected = filter == "all" ? model.events : model.events.filter {
-            if filter == "process" { return $0.type == "cleanup" || $0.type == "kill" }
+            if filter == "process" { return ["cleanup", "kill", "session_close", "session_resumed", "session_network"].contains($0.type ?? "") }
             return filter == "trigger" ? $0.type == "trigger" : keep.contains($0.type ?? "")
         }
         let word = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4372,4 +4503,3 @@ struct NetGuardMain {
     }
 }
 #endif
-

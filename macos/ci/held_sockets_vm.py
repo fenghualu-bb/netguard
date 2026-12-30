@@ -18,7 +18,7 @@ import time
 
 
 def run(root, runner):
-    from netguard import claude, config, freeze, held_sockets, paths, procs
+    from netguard import claude, config, freeze, held_sockets, paths, procs, session_actions
     if not (__debug__ and sys.platform == "darwin" and os.geteuid() == 0
             and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -103,8 +103,21 @@ def run(root, runner):
                 else:
                     raise AssertionError("live old socket accepted")
             if mode == "udp":
-                assert manager.terminate() == 1 and not manager.pending()
-                print("PASS connected UDP refused and contained")
+                from types import SimpleNamespace
+                user = SimpleNamespace(console_user=lambda: ("runner", runner.pw_uid))
+                guard = dict(triggers=42, since=1200)
+                n, choices = session_actions.describe(manager, user, guard)
+                assert n == len(choices) == 1 and choices[0]["kind"] == "cli"
+                data = session_actions._close(manager, user, guard, choices[0]["ticket"])
+                assert child.wait(timeout=4) == -signal.SIGKILL
+                assert data["sent"] == data["exited"] == 1 and not data["pending"] and not manager.pending()
+                try:
+                    session_actions._close(manager, user, guard, choices[0]["ticket"])
+                except freeze.Error:
+                    pass
+                else:
+                    raise AssertionError("replayed ticket accepted")
+                print("PASS real paused UDP owner closed without CONT, stale ticket rejected")
                 continue
             if mode == "relay":
                 peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))

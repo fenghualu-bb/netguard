@@ -19,7 +19,7 @@ import time
 from . import VERSION, claude, config, events, notify, paths, pfrules, probes as probes_mod, util
 
 from . import egress_review, strict, continuity, direct as domains, policy, quick, recheck, reporting, state as snapshots
-from . import freeze, held_sockets, session_hold
+from . import freeze, held_sockets, recovery, session_hold
 from .inspection import Inspector, enrolled_exit
 from .policy import AUTO_RELEASE_CODES, CONFIRM
 from .state import STATE_DEFAULTS, GUARD_DEFAULTS
@@ -58,7 +58,6 @@ class Service:
         self.sessions = session_hold.Sessions(self)
         self._last_origin = None
         self.resume_at = 0
-        self._last_kill_event = 0
         self._first_seen = {}
         self._last_exempt_check = 0
         self._exempt_seen = set()
@@ -679,11 +678,19 @@ class Service:
                     self._fast_finding = events.finding("unverified", "上次出口复核中断，保持隔离")
                 else:
                     snapshots.commit(state, guard)
+            if guard.get("session_request") and (self._path_changed or self._fast_finding or issued
+                                                 or not state.get("session_hold")):
+                recovery.cancel(guard, "网络路径或保护条件已变化，请重新核验")
+                self._timeout_recovery = None
+                snapshots.commit(state, guard)
             retry = self._timeout_recovery
             if retry and (not self._recheck_current(retry) or not retry.isolated(state, guard)
                           or (retry.transfer and not retry.transfer.consistent(retry.exit_ip))
                           or issued or not self.integrity(state)["complete"] or not self.token_live()):
                 self._timeout_recovery = None
+                if state.get("session_hold") and not guard.get("session_request"):
+                    guard["session_note"] = "自动复核已过期或原路径发生变化，请重新核验"
+                    recovery.note(guard, "recheck_cancelled", guard["session_note"])
             candidate = (self._fast_finding or {}).get("timeout")
             if candidate and (not self._recheck_current(candidate) or not candidate.within(self.clock(), 4)
                               or self._direct.pending or not issued
@@ -733,6 +740,11 @@ class Service:
             self._fast_finding = None
             integ = self.ensure_rules(state) if state["killswitch"] else None
             self.sessions.validate(state, guard, integ)
+            if state.get("session_hold"):
+                req = guard.get("session_request")
+                if req and recovery.progress(self, state, guard, req):
+                    return guard
+                self.sessions.refresh_wait(state, guard)
             prefer_session = (continuity.eligible(state, guard, self.cfg)
                               and not self._config_error and not self._timeout_recovery)
 
@@ -839,6 +851,8 @@ class Service:
                     self._timeout_recovery = None
                 elif findings:
                     retry.first = None
+            if guard["lockdown"] and state.get("session_hold"):
+                recovery.risk(self, guard, findings)
             findings = self.settle(findings)
             grace = self.grace_info()
             guard["grace_until"] = int(grace["until"]) if grace["active"] else 0
@@ -1102,7 +1116,7 @@ class Service:
             safe = complete and self.sessions.cut(state)
             if not safe or self.sessions.broken:
                 with self.sessions.lock:
-                    self.sessions.fail("未能确认防火墙与旧连接")
+                    self.sessions.fail(self.sessions.cut_stage or "未能确认防火墙与旧连接")
                     killed += self.kill_claude()
                     state.pop("session_hold", None)
                     guard["manual_required"] = True
@@ -1122,6 +1136,7 @@ class Service:
             # The fast veto can arrive before the resolver has seen the outage.
             self._direct.paused = True
             domains.invalidate(state)
+        recovery.clear(guard)
         self._lock_reasons(guard, findings)
         guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1, last_verified=0)
         self._last_origin = None
@@ -1135,7 +1150,7 @@ class Service:
         result = "隔离规则已核对" if complete else "网络隔离未完整核验，保留进程限制"
         if self._process_error:
             result += "，" + self._process_error
-        detail = {"killed": killed, "isolated": complete}
+        detail = {"killed": killed, "isolated": complete, "incident": guard["triggers"]}
         if state.get("session_hold"):
             detail["paused"] = self.sessions.count
             result += "，已暂停 %d 个 Claude 相关进程，恢复授权前不会唤醒" % detail["paused"]
@@ -1214,22 +1229,34 @@ class Service:
             return False
         if not retry.ready(state, obs, self.clock(), self._direct.pending):
             return False
-        self._timeout_recovery = None  # one attempt only, even on a failed final check
+        if not state.get("session_hold"):
+            self._timeout_recovery = None  # non-session recovery remains one-shot
         try:
             self._release_checked(state, guard, "auto", "原出口连续两次匹配，完整核验通过，自动解除临时隔离",
                                   retry=retry)
         except UserError:
-            events.add("release_refused", "最终核验未通过，保持隔离，请手动复核")
+            if state.get("session_hold") and guard.get("session_request"):
+                retry.version = recheck.revision()
+                return True
+            self._timeout_recovery = None
+            recovery.note(guard, "release_refused", "最终核验未通过，保持隔离，请手动复核")
             return False
         if not state.get("session_hold"):
             self.notify("NetGuard：已解除临时隔离", "原出口已恢复并通过完整核验。Claude 不会自动启动。")
         return True
 
-    def _release_checked(self, state, guard, kind, message, *, retry=None, enrolled=None):
+    def _release_checked(self, state, guard, kind, message, *, retry=None, enrolled=None, request=None):
         """Single gate for manual unlock, real-IP exit and automatic recovery.
         The on-disk state keeps enforcing isolation until verified commit.
         """
         self._require_admin_mode(state, release=kind == "release")
+        if self.sessions.pending() and not state.get("session_hold"):
+            raise UserError("暂停记录仍待核实，不能解除隔离。请先检查暂停记录。")
+        if state.get("session_hold"):
+            guard["session_attempts"] = int(guard.get("session_attempts", 0)) + 1
+            guard["session_stage"] = "reference"
+            recovery.note(guard, "release_check", "开始核验普通出口、登记出口和隔离状态",
+                          mode="background" if request else kind)
         pinned = enrolled_exit(self.cfg, state)
         if pinned is not None:
             if not pinned or (enrolled is not None and enrolled != pinned):
@@ -1267,22 +1294,49 @@ class Service:
                              not self.integrity(state)["complete"] or not self.token_live()):
             findings.append(events.finding("killswitch", "核验期间隔离规则变化，保持锁定"))
         if findings:
+            if state.get("session_hold"):
+                recovery.risk(self, guard, findings)
+                if not obs.get("egress"):
+                    guard["session_note"] = "普通出口尚无结果，正式解锁仍需取得此项结果"
+                elif not obs.get("claude_egress"):
+                    guard["session_note"] = "尚未取得完整的 Claude 出口结果，继续保持隔离"
+                if guard.get("session_request") and not request:
+                    recovery.cancel(guard, "本次手动核验未通过，保持隔离")
             if any(f["key"] in policy.MANUAL for f in findings):
                 guard["manual_required"] = True
             guard.update(last_findings=[f["text"] for f in findings], observations=obs, last_verified=0)
             snapshots.commit(state, guard)
             if kind != "auto":
-                events.add("release_refused", "解除被拒绝，保持隔离", findings)
+                recovery.note(guard, "release_refused", "解除被拒绝，保持隔离",
+                              codes=sorted({f["key"] for f in findings}))
             raise UserError("仍有异常，保持隔离：" + "；".join(guard["last_findings"]))
 
+        if state.get("session_hold"):
+            # The isolated sample is not a grant. Keep the guard, PF and
+            # all targets blocked until a separate TUN check succeeds.
+            guard.update(last_check=int(self.clock()), observations=obs, last_verified=0, last_findings=[])
+            guard.pop("session_risk", None)
+            guard.pop("session_note", None)
+            if request and not recovery.current(self, state, guard, request, obs):
+                raise UserError("本轮核验请求已失效，保持隔离")
         if state.get("session_hold") and self.sessions.pending():
             # Do not open the browser path while another suspended client
             # still holds an old connection. This never extends a grant.
             try:
                 held_sockets.before_release(self.sessions.manager())
-            except held_sockets.Waiting as exc:
+            except (held_sockets.Waiting, freeze.Busy) as exc:
+                if isinstance(exc, freeze.Busy):
+                    exc = held_sockets.Waiting("busy")
+                if (policy.verified(obs, self.clock()) and not self.inspector().confirm_path(obs)
+                        and recovery.route_stable(self) and self.integrity(state)["complete"]
+                        and self.token_live() and self._cfg_stamp == self._config_stamp()
+                        and strict.target(self.cfg) == enrolled and (not retry or self._recheck_current(retry))):
+                    recovery.request(self, state, guard, obs, retry)
+                else:
+                    recovery.cancel(guard, "等待期间核验条件发生变化，请重新核验")
                 self.sessions.waiting(state, guard, exc)
-                raise UserError(str(exc) + "，保留隔离与会话，稍后可再次核验并解锁。") from None
+                detail = "后台将重新核验" if guard.get("session_request") else "请重新核验"
+                raise UserError(str(exc) + "，保留隔离与会话，" + detail + "。") from None
             except (held_sockets.Error, freeze.Error, OSError):
                 raise UserError("暂停状态无法确认，保留原隔离，请检查守护进程。") from None
             if (not policy.verified(obs, self.clock()) or self._cfg_stamp != self._config_stamp()
@@ -1291,10 +1345,24 @@ class Service:
                     or not self.sessions.validate(state, guard, integ)
                     or (retry and not self._recheck_current(retry))):
                 raise UserError("等待旧连接时核验条件发生变化，保留隔离")
+        if state.get("session_hold"):
+            if not request:
+                if not guard["lockdown"] or not recovery.route_stable(self):
+                    raise UserError("本轮核验的保护条件发生变化")
+                recovery.clear_wait(guard)
+                recovery.request(self, state, guard, obs, retry)
+                guard["session_stage"] = "tunnel"
+                snapshots.commit(state, guard)
+                if retry:
+                    retry.version = recheck.revision()
+                self._resample = True
+                recovery.note(guard, "release_pending", "登记出口匹配，三端继续隔离，等待独立隧道核验")
+                return
+            recovery.prepare(self, state, guard, obs, request, enrolled)
         self._require_admin_mode(state, release=kind == "release")
         target = dict(state, claude_block=False)
         released = dict(guard)
-        released.pop("session_wait", None)
+        recovery.clear(released)
         policy.clear(released)
         released["last_verified"] = obs["checked_at"]
         try:
@@ -1309,6 +1377,23 @@ class Service:
                     or not policy.verified(obs, self.clock()) or self._config_stamp() != self._cfg_stamp):
                 raise UserError("核验期间网络或设置发生变化，保持隔离")
             self._require_admin_mode(state, release=kind == "release")
+            if request:
+                if (not recovery.current(self, state, guard, request, obs) or not recovery.route_stable(self)
+                        or not obs.get("tunnel_verified")):
+                    raise UserError("最终提交时原核验条件已失效")
+                obs["integrity"] = dict(self.integrity(target), token_live=self.token_live())
+                released.update(observations=obs, last_check=int(self.clock()))
+                if not policy.flow_grant(target, released, self.cfg, self._cfg_stamp, self.clock()):
+                    raise UserError("未能生成新的隧道授权")
+                published = self._publish_decision(target, released)
+                if not published and not target.get("claude_block"):
+                    raise UserError("未完成会话恢复检查")
+                self._timeout_recovery = None
+                state.clear()
+                state.update(target)
+                guard.clear()
+                guard.update(released)
+                return
             snapshots.commit(target, released)
         except Exception as exc:
             # Compensate even when the final disk write failed. A process death
@@ -1348,10 +1433,12 @@ class Service:
         killed = self.kill_claude()
         if not killed:
             return killed
-        now = self.clock()
-        if not 0 <= now - self._last_kill_event <= 60:
-            events.add("kill", "隔离期间结束了 %d 个重新启动的 Claude 进程" % killed)
-            self._last_kill_event = now
+        try:
+            incident = snapshots.read()[1]["triggers"]
+        except snapshots.SnapshotError:
+            incident = None
+        events.add("kill", "隔离期间已向 %d 个 Claude 相关进程发送终止信号" % killed,
+                   detail={"incident": incident, "sent": killed})
         return killed
 
     def write_status(self):
@@ -1384,12 +1471,7 @@ class Service:
                        claude=self.claude_status(), update=self.update_summary(),
                        quick_checks=list(self._quick_history), interval=INTERVAL)
         if state.get("session_hold") and not (error or issued or self.sessions.broken):
-            details["session_hold"] = True
-            details["session_count"] = self.sessions.count
-            wait = guard.get("session_wait")
-            if (state["claude_block"] and guard["lockdown"] and isinstance(wait, str)
-                    and wait in held_sockets.WAIT and integ.get("complete") and integ.get("token_live")):
-                details.update(session_waiting=True, session_wait_reason=held_sockets.WAIT[wait])
+            details.update(self.sessions.details(state, guard, integ))
         if "timeout_review_until" in state and not (error or issued or state["claude_block"]):
             details["timeout_review_until"] = state["timeout_review_until"]
         retry = self._timeout_recovery
@@ -1539,6 +1621,8 @@ class Service:
         version = recheck.revision()
         state, guard, issued = snapshots.read_with_grant()
         wl = self.cfg["whitelist"]
+        if state.get("session_hold") and guard.get("session_request") and not issued:
+            return True
         if not guard["enabled"] or guard["lockdown"] or not wl or state["claude_block"]:
             return False
         # A control request runs in another process. Its _resample flag is
@@ -1634,6 +1718,8 @@ class Service:
             if advanced:
                 strict.trip(self, "后台重启，原核验已失效")
             self.start_enforcer()
+            if not advanced:
+                recovery.restart(self)
         while True:
             start = self.clock()
             # On macOS CLOCK_MONOTONIC includes sleep and ignores date changes.
@@ -1704,7 +1790,8 @@ class Service:
                     if self._direct.ready() or self._resample:
                         self._resample = False
                         break
-                    if elapsed >= (EGRESS_FAST if self._timeout_recovery else INTERVAL):
+                    reviewing = blocked and snapshot.get("session_hold") and self.read_guard().get("session_request")
+                    if elapsed >= (EGRESS_FAST if self._timeout_recovery or reviewing else INTERVAL):
                         break
                     if not blocked:
                         probe_start = self.clock()
@@ -2036,7 +2123,7 @@ class Service:
                                       enrolled=enrolled)
             else:
                 self._release_checked(state, guard, "release", "检查全部通过，已解除自动防护锁定")
-        out("登记出口核验通过，正在检查旧连接，暂停的会话尚未恢复。" if state.get("session_hold") else "已解除锁定，Claude 可以重新打开。")
+        out("登记出口核验通过，仍在隔离中核验隧道，暂停的会话尚未恢复。" if state.get("session_hold") else "已解除锁定，Claude 可以重新打开。")
 
     def set_guard(self, enabled, out=print):
         with util.StateLock():

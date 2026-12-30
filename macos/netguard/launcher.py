@@ -63,11 +63,15 @@ def reauthorize(gate, relay, worker, child, previous):
     relay.revoke()
     worker.join(timeout=1)
     check(not worker.is_alive(), "原转发服务未能停止。")
+    warned = False
     while True:
         pending = gate.hold_pending(previous)
         if child.poll() is not None:
             return None
         if pending:
+            if not warned:
+                print("NetGuard 已撤销旧连接，Claude Code 离线等待新核验。", file=sys.stderr)
+                warned = True
             relay.discard(.2)
             continue
         gate.refresh()
@@ -77,6 +81,8 @@ def reauthorize(gate, relay, worker, child, previous):
         replacement.renew()
         relay.discard(0)
         gate.verify()
+        if warned:
+            print("NetGuard 已重新核验登记出口和受限连接，继续当前会话。", file=sys.stderr)
         return replacement
 
 
@@ -99,7 +105,11 @@ def supervise(gate, path, args):
                     check(worker.is_alive() and relay.live(), "本次受限连接已关闭。代理或路由核验未通过。")
                     gate.verify()
                 except Refused:
-                    replacement = reauthorize(gate, relay, worker, child, verified)
+                    try:
+                        replacement = reauthorize(gate, relay, worker, child, verified)
+                    except (Refused, OSError):
+                        print("原转发已撤销，未能重新确认端口、路径或完整授权。", file=sys.stderr)
+                        raise
                     if replacement is not None:
                         relay = replacement
                     break
