@@ -174,8 +174,15 @@ struct StatusTests {
     }
 
     @MainActor static func checkInterchange() throws {
+        struct Report: Decodable {
+            let appBuild: Int
+            let cases: [String: NGStatus]
+        }
         let data = FileHandle.standardInput.readDataToEndOfFile()
-        let cases = try JSONDecoder().decode([String: NGStatus].self, from: data)
+        let report = try JSONDecoder().decode(Report.self, from: data)
+        let cases = report.cases
+        precondition(report.appBuild > 0 && cases.values.allSatisfy { $0.build == report.appBuild },
+                     "The application and daemon must report the same build")
         let model = Model(monitor:false)
         func check(_ name:String, _ test:(NGStatus)->Bool) {
             guard let s = cases[name] else {exit(3)}
@@ -186,7 +193,16 @@ struct StatusTests {
         }
         check("hold") { s in
             s.phase == "isolated" && s.sessionCount == 8 && !model.canLaunchClaude &&
-            model.sessionChoices.count==4 && model.heldCount==8 && s.build==17
+            model.sessionChoices.count==4 && model.heldCount==8
+        }
+        check("no-process-pending") { s in
+            s.phase == "isolated" && s.sessionCount == 0 && model.sessionRecovery == .checking &&
+            s.sessionStage == "tunnel" && model.recoveryInFlight && !model.canLaunchClaude
+        }
+        check("no-process-expired") { s in
+            s.phase == "isolated" && s.sessionCount == 0 && s.sessionStage == "expired" &&
+            s.sessionUntil == nil && model.resolution.contains("90 秒") &&
+            !model.recoveryInFlight && !model.canLaunchClaude
         }
         check("wait") { s in
             s.phase == "isolated" && model.sessionRecovery == .waiting &&
@@ -669,14 +685,15 @@ struct StatusTests {
         let choice: [String: Any] = ["ticket": String(repeating: "a", count: 64),
                                       "kind": "embedded", "count": 1, "late": false, "blocked": true,
                                       "started": now - 170]
+        let exampleBuild = 123
         let checking = held.merging(["session_stage": "tunnel", "session_until": now + 50,
-                                     "build": 17, "session_choices": [choice]]) { _, v in v }
+                                     "build": exampleBuild, "session_choices": [choice]]) { _, v in v }
         try expect(.bad, checking, guardChanges: timeout)
         precondition(model.sessionRecovery == .checking && !model.canLaunchClaude)
         precondition(model.sessionChoices.count == 1 && model.sessionChoices[0].title.contains("内置 Code"))
         precondition(model.sessionChoices[0].title.contains(fmtTime(now - 170)))
         precondition(model.recoveryInFlight)
-        precondition(model.status?.versionLabel.contains("构建 17") == true)
+        precondition(model.status?.versionLabel.contains("构建 \(exampleBuild)") == true)
         try expect(.bad, checking.merging(["session_risk": "出口发生变化", "session_waiting": true]) { _, v in v },
                    guardChanges: timeout)
         precondition(model.sessionRecovery == nil && model.headline.contains("出口发生变化"))

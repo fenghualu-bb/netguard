@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import sys
 import time
 from unittest.mock import patch
@@ -14,6 +15,7 @@ def main():
     sys.path.insert(0, str(root))
     sys.path.insert(0, str(root / "tests"))
     import fakes
+    from netguard import recheck, util
     from test_recovery_cycle import Lab, quiet, session_actions, service, ALT
 
     class Clock(fakes.Clock):
@@ -47,7 +49,17 @@ def main():
                     lab.advance()
                     assert lab.grant()
                     cases["ready"] = lab.status()
-    print(json.dumps(cases))
+        with Lab(16) as lab:
+            lab.trigger()
+            lab.release()
+            cases["no-process-pending"] = lab.status()
+            with patch.object(util, "elapsed", return_value=util.elapsed() + recheck.WINDOW):
+                lab.advance(2)
+                lab.blocked()
+                cases["no-process-expired"] = lab.status()
+    # Use the application's independently packaged version for the comparison.
+    info = plistlib.loads((root / "app/Info.plist").read_bytes())
+    print(json.dumps({"appBuild": int(info["CFBundleVersion"]), "cases": cases}))
 
 
 if __name__ == "__main__":
