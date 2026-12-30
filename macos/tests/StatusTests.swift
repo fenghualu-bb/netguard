@@ -208,7 +208,24 @@ struct StatusTests {
             s.phase == "isolated" && model.sessionRecovery == .waiting &&
             model.sessionChoices.first?.kind=="embedded" && model.sessionChoices.first?.count==2 &&
             model.sessionChoices.first?.blocked==true && model.sessionChoices.first?.title.contains("内置 Code")==true &&
-            s.sessionAttempts==1 && model.recoveryInFlight && !model.canLaunchClaude
+            s.sessionAttempts==1 && model.recoveryInFlight && !model.waitingOnHalfClose && !model.canLaunchClaude
+        }
+        for name in ["half-wait", "half-expired"] {
+            check(name) { s in
+                s.sessionCount == 3 && model.waitingOnHalfClose && !model.canLaunchClaude &&
+                model.recoveryInFlight == (name == "half-wait") &&
+                model.blockedChoices.map(\.kind) == ["embedded", "detached"] &&
+                model.blockedChoices.map(\.count) == [1, 2] && model.summaryTitle.contains("半关闭") &&
+                model.resolution.contains("处理旧连接") && !model.resolution.contains("重新核验")
+            }
+        }
+        let unit = model.blockedChoices.first!
+        let incident = model.status!.guardInfo!
+        check("half-after-close") { s in
+            model.canOfferVerification(after: unit, incident: incident) && !model.canLaunchClaude &&
+            !model.canClose(unit, blockerOnly: true) && !model.waitingOnHalfClose &&
+            model.blockedChoices.isEmpty && s.sessionCount == 2 && s.flow_authorized == false &&
+            model.sessionChoices.contains { $0.kind == "cli" }
         }
         check("after-close") { s in
             s.phase == "isolated" && s.flow_authorized == false && model.heldCount == 6 &&
@@ -685,6 +702,50 @@ struct StatusTests {
         let choice: [String: Any] = ["ticket": String(repeating: "a", count: 64),
                                       "kind": "embedded", "count": 1, "late": false, "blocked": true,
                                       "started": now - 170]
+        // The same socket can be represented by a single embedded unit and
+        // a larger detached family. Never infer a blocker from a count alone.
+        let parent = choice.merging(["ticket": String(repeating: "b", count: 64),
+                                     "kind": "detached", "count": 2]) { _, v in v }
+        let unrelated = choice.merging(["ticket": String(repeating: "c", count: 64),
+                                        "kind": "cli", "blocked": false]) { _, v in v }
+        let incident = timeout.merging(["since": now - 85, "triggers": 7, "manual_required": true]) { _, v in v }
+        let halfClosed = waiting.merging(["session_count": 3, "session_choices": [unrelated, parent, choice],
+                                          "session_half_closed": true, "session_stage": "expired",
+                                          "session_wait_reason": "内置 Code · 半关闭 TCP ×1"]) { _, v in v }
+        try expect(.bad, halfClosed, guardChanges: incident)
+        let original = model.status!.guardInfo!
+        precondition(model.blockedChoices.map(\.kind) == ["embedded", "detached"])
+        precondition(model.waitingOnHalfClose && !model.recoveryInFlight && !model.canLaunchClaude)
+        precondition(model.summaryTitle.contains("半关闭") && model.resolution.contains("处理旧连接"))
+        precondition(!model.resolution.contains("重试") && !model.resolution.contains("自动解锁"))
+        let unit = model.blockedChoices[0]
+        precondition(model.canClose(unit, blockerOnly: true) && !unit.title.contains(unit.ticket))
+        precondition(!model.canClose(model.sessionChoices[0], blockerOnly: true))
+        precondition(!model.canOfferVerification(after: unit, incident: original))
+        let clear = held.merging(["session_stage": "verify", "session_count": 1,
+                                  "session_choices": [unrelated]]) { _, v in v }
+        try expect(.bad, clear, guardChanges: incident)
+        precondition(model.canOfferVerification(after: unit, incident: original))
+        precondition(!model.waitingOnHalfClose && !model.canClose(unit, blockerOnly: true))
+        for delta in [["triggers": 8], ["since": now - 1]] as [[String: Any]] {
+            try expect(.bad, clear, guardChanges: incident.merging(delta) { _, v in v })
+            precondition(!model.canOfferVerification(after: unit, incident: original))
+        }
+        for delta in [["session_until": now + 12], ["session_risk": "出口发生变化"],
+                      ["session_choices": [parent]], ["session_stage": "tunnel"]] as [[String: Any]] {
+            try expect(.bad, clear.merging(delta) { _, v in v }, guardChanges: incident)
+            precondition(!model.canOfferVerification(after: unit, incident: original))
+        }
+        for delta in [["session_choices": [choice, choice]], ["session_choices": [unrelated]],
+                      ["session_choices": [choice.merging(["blocked": false]) { _, v in v }]],
+                      ["session_choices": [parent, choice.merging(["ticket": "invalid"]) { _, v in v }]],
+                      ["session_risk": "出口发生变化"], ["killswitch_complete": false]] as [[String: Any]] {
+            try expect(.bad, halfClosed.merging(delta) { _, v in v }, guardChanges: incident)
+            precondition(model.blockedChoices.isEmpty && !model.waitingOnHalfClose)
+            precondition(!model.canClose(unit, blockerOnly: true) && !model.resolution.contains("处理旧连接"))
+        }
+        try expect(.stale, halfClosed.merging(["updated_at": now - 38]) { _, v in v }, guardChanges: incident)
+        precondition(!model.canClose(unit, blockerOnly: true) && !model.waitingOnHalfClose)
         let exampleBuild = 123
         let checking = held.merging(["session_stage": "tunnel", "session_until": now + 50,
                                      "build": exampleBuild, "session_choices": [choice]]) { _, v in v }

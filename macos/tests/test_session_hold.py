@@ -255,7 +255,7 @@ class SessionTests(unittest.TestCase):
 
     def test_socket_wait_cannot_extend_verification_lifetime(self):
         self.lock()
-        self.scan.side_effect = lambda *_: self.clock.advance(31)
+        self.scan.side_effect = lambda *_, **kw: self.clock.advance(31)
         with self.assertRaisesRegex(service.UserError, "核验条件发生变化"):
             self.s.release(out=lambda *_: None)
         self.held()

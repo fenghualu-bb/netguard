@@ -72,6 +72,32 @@ def parse_trace(text):
         return None
 
 
+def partial_trace_target(body):
+    """Recognize a complete address field, never a successful observation.
+
+    The newline curl adds before its trailer is already removed. Require
+    every remaining field, especially the address, to end in its own LF.
+    Unknown, repeated and ambiguous fields disqualify the whole fragment.
+    """
+    if not isinstance(body, str) or not body.endswith("\n") or len(body) > 8192:
+        return ""
+    known = {"fl", "h", "ip", "ts", "visit_scheme", "uag", "colo", "sliver", "http", "loc",
+             "tls", "sni", "warp", "gateway", "rbi", "kex"}
+    fields = {}
+    for line in body[:-1].split("\n"):
+        key, _, value = line.partition("=")
+        if key not in known or key in fields or "=" in value or not re.fullmatch(r"[!-~]+", value):
+            return ""
+        fields[key] = value
+    if fields.get("h") != "claude.ai" or fields.get("visit_scheme", "https") != "https":
+        return ""
+    try:
+        addr = str(ipaddress.IPv4Address(fields.get("ip", "")))
+    except ValueError:
+        return ""
+    return addr if addr == fields["ip"] else ""
+
+
 TRACE_OPTIONS = ["--max-filesize", "8192", "--write-out", "\\n%{http_code}"]
 
 
@@ -166,6 +192,25 @@ def _dig_timeout(result):
     return message in (";; connection timed out; no servers could be reached",
                        ";; communications error to 1.1.1.1#53: timed out",
                        ";; communications error to 1.1.1.1#53: timed out\n;; no servers could be reached")
+
+
+def _trace_answer(results, name, network):
+    """One raw bound fake A answer, empty on timeout, None on a veto.
+
+    Filtering answers or converting to a set can hide duplicates, aliases
+    and public addresses accompanying an otherwise valid fake IP.
+    """
+    reply = results.get((name, "A")) if len(results) == 1 else None
+    if reply and _dig_timeout(reply):
+        return ""
+    if reply and not reply.returncode and isinstance(reply.stdout, str) and not reply.stderr:
+        try:
+            addr = ipaddress.IPv4Address(reply.stdout.strip())
+            if addr in network:
+                return str(addr)
+        except ValueError:
+            pass
+    return None
 
 
 class Probes:
@@ -479,6 +524,7 @@ class Probes:
     def claude_target(self, url, *, continuity=False):
         # Keep the TUN check independent of the mixed-port check. Request an
         # A record only from the tunnel and never fall back to system DNS.
+        self._ambiguous_trace = False
         parsed = urlsplit(url)
         name = parsed.hostname or ""
         tun = self.tun_interface()
@@ -488,24 +534,16 @@ class Probes:
             self._note("claude", "无法确认 TUN 解析路径")
             return None
         if continuity:
-            # Preserve the single raw A answer. Filtering or deduplication
-            # would hide a contradictory address alongside a fake IP.
             results = self._tun_queries([name], "1.1.1.1", True, tun, False, recheck=True)
-            result = results.get((name, "A")) if len(results) == 1 else None
-            if result and _dig_timeout(result):
+            addr = _trace_answer(results, name, ipaddress.ip_network(self.cfg["tun_v4"]))
+            if addr == "":
                 return tun, name, None  # No address, never usable for HTTPS.
-            answers = []
-            if result and result.returncode == 0 and isinstance(result.stdout, str) and not result.stderr:
-                try:
-                    addr = ipaddress.IPv4Address(result.stdout.strip())
-                    if addr in ipaddress.ip_network(self.cfg["tun_v4"]):
-                        answers.append(str(addr))
-                except ValueError:
-                    pass
+            answers = [addr] if addr else []
         else:
             answers = self.tun_addresses([name], ipv4_only=True, interface=tun)
         if (len(answers) != 1 or self.route_interface(answers[0]) != tun
                 or self.tun_interface() != tun or self.route_interface() != tun):
+            self._ambiguous_trace = self._ambiguous_trace or bool(answers)
             self._note("claude", "没有取得唯一的 TUN 代理地址")
             return None
         return tun, name, answers[0]
@@ -520,7 +558,7 @@ class Probes:
         if not target:
             if probe.tun_interface() != tun or probe.route_interface() != tun:
                 return quick.Sample(stages=stages, reason="TUN 路由变化", changed=True)
-            return quick.Sample(stages=stages, reason=probe.why["claude"])
+            return quick.Sample(stages=stages, reason=probe.why["claude"], changed=probe._ambiguous_trace)
         current, name, addr = target
         if current != tun:
             return quick.Sample(stages=stages, reason="TUN 变化", changed=True)
@@ -601,18 +639,25 @@ class Probes:
             empty = (data.startswith("\n") and not body and code == "000"
                      and summary.endswith(" 0.000000"))
             if result.stdout and not empty:
-                # A structured HTTP 200 with no body may be a transfer cut
-                # immediately after headers. Always veto the quick check.
-                # A fresh review can use an independent complete reply only
-                # for this exact category, never a body or certificate error.
-                headers_only = (result.returncode in (18, 28, 56, 92)
-                                and separator and not body and code == "200"
-                                and "tls_ms" in stages and "first_byte_ms" in stages
-                                and probe.route_interface(addr) == tun)
-                cut = bool(headers_only and verify == "0")
+                # Both categories veto this round. Only empty, verified 200
+                # headers can prompt review before isolation. A complete
+                # address in a broken body can prompt it only after isolation.
+                structured = (not continuity and result.returncode in (18, 28, 56, 92)
+                              and separator and code == "200" and verify == "0"
+                              and "tls_ms" in stages and "first_byte_ms" in stages)
+                cut = bool(structured and not body and probe.route_interface(addr) == tun)
+                hint = ""
+                if structured and body and url == config.DEFAULTS["claude_check_url"]:
+                    candidate = partial_trace_target(body)
+                    if (candidate and candidate in self.cfg["whitelist"]
+                            and probe.route_interface(addr) == tun and probe.tun_interface() == tun
+                            and probe.route_interface() == tun and not stop.is_set() and time.monotonic() < deadline):
+                        hint = candidate
                 reason = "检测页只返回了响应头，未收到正文" if cut else "检测页响应不完整"
+                kind = "headers_only" if cut else "partial_field" if hint else "partial_other"
                 return quick.Sample(stages=stages, reason=reason, changed=True,
-                                    interrupted=bool(headers_only), reviewable=cut, headers_only=cut)
+                                    interrupted=bool(cut or hint), reviewable=cut, headers_only=cut,
+                                    partial_target=hint, incomplete=kind)
             if result.returncode in (28, 124):
                 # A subprocess deadline (124) may have truncated curl's
                 # output. Only curl itself can confirm a transport timeout
@@ -742,7 +787,12 @@ class Probes:
         """Flat fake-IP candidates for the HTTPS trace only. No isolation proof."""
         nets = [ipaddress.ip_network(self.cfg["tun_v4"], strict=False),
                 ipaddress.ip_network(self.cfg["tun_v6"], strict=False)]
-        results = self._tun_queries(domains, resolver, ipv4_only, interface, False)
+        single = ipv4_only and len(domains) == 1
+        results = self._tun_queries(domains, resolver, ipv4_only, interface, False, recheck=single)
+        if single:
+            addr = _trace_answer(results, domains[0], nets[0])
+            self._ambiguous_trace = addr is None
+            return [addr] if addr else []
         found = set()
         for result in results.values():
             if result.returncode:

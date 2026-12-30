@@ -37,21 +37,33 @@ def run(root, runner):
     _Static_assert(PROC_FLAG_INEXIT == 4 && PROC_FLAG_TRACED == 2, "BSD status flags");
     OFFSET(soi_type, 176); OFFSET(soi_protocol, 180); OFFSET(soi_family, 184);
     OFFSET(soi_state, 192); OFFSET(soi_qlen, 194); OFFSET(soi_incqlen, 196);
-    OFFSET(soi_snd.sbi_cc, 232); OFFSET(soi_kind, 256);
+    OFFSET(soi_rcv.sbi_cc, 208); OFFSET(soi_snd.sbi_cc, 232); OFFSET(soi_kind, 256);
     OFFSET(soi_proto.pri_tcp.tcpsi_state, 344); OFFSET(soi_proto.pri_in.insi_fport, 264);
+    OFFSET(soi_proto.pri_tcp.tcpsi_ini.insi_fport, 264);
+    OFFSET(soi_proto.pri_tcp.tcpsi_ini.insi_lport, 268);
+    OFFSET(soi_proto.pri_tcp.tcpsi_ini.insi_vflag, 288);
+    OFFSET(soi_proto.pri_tcp.tcpsi_ini.insi_faddr.ina_46.i46a_addr4, 308);
+    OFFSET(soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4, 324);
+    _Static_assert(sizeof(((struct in_sockinfo *)0)->insi_fport) == 4 &&
+                   sizeof(((struct in_sockinfo *)0)->insi_lport) == 4, "port fields");
+    _Static_assert(INI_IPV4 == 1 && TSI_S__CLOSE_WAIT == 5, "IPv4 CLOSE_WAIT");
+    _Static_assert(SOI_S_ISCONNECTED == 2 && SOI_S_CANTRCVMORE == 0x20, "peer FIN");
     """
     subprocess.run(["/usr/bin/clang", "-x", "c", "-fsyntax-only", "-"], input=src.encode(),
                    check=True, timeout=10)
-    for mode in ("empty", "relay", "udp", "wake", "desktop"):
+    for mode in ("empty", "relay", "half", "udp", "wake", "desktop"):
         with ExitStack() as stack:
             listen = stack.enter_context(socket.socket())
             listen.bind(("127.0.0.1", 0))
             listen.listen()
             listen.settimeout(1)
-            if mode in ("relay", "desktop"):
+            if mode in ("relay", "half", "desktop"):
                 inherited = stack.enter_context(socket.create_connection(listen.getsockname(), timeout=1))
                 peer = stack.enter_context(listen.accept()[0])
                 peer.settimeout(1)
+                if mode == "half":
+                    peer.shutdown(socket.SHUT_WR)
+                    assert inherited.recv(1) == b""
                 if mode == "desktop":
                     _desktop(root, runner, inherited, peer, stack)
                     continue
@@ -124,6 +136,13 @@ def run(root, runner):
                     assert exc.code == "cli" and procs.stopped_if_same(row) and manager.count() == 1
                 else:
                     raise AssertionError("live old socket accepted")
+            if mode == "half":
+                # A localhost relay cannot be retired using a synthetic
+                # tunnel tuple. Both gates above must keep this CLI stopped.
+                assert manager.terminate() == 1 and not manager.pending()
+                assert child.wait(timeout=3) == -signal.SIGKILL
+                print("PASS stopped CLI with peer FIN on localhost refused at both gates")
+                continue
             if mode == "udp":
                 from types import SimpleNamespace
                 user = SimpleNamespace(console_user=lambda: ("runner", runner.pw_uid))

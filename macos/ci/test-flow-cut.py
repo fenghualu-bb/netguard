@@ -7,6 +7,7 @@ ownership and receiver's remoteness. Every socket,
 packet filter rule, state query, pair removal and readback is real.
 """
 from contextlib import ExitStack
+import ctypes
 import os
 from pathlib import Path
 import pwd
@@ -99,7 +100,7 @@ def main():
     sys.path.insert(0, str(src))
     sys.path.insert(0, str(src / "ci"))
     from strict_pf import wait_for_payload
-    from netguard import config, flow_cut, paths, pfrules, probes, sealed, util
+    from netguard import config, flow_cut, held_sockets, paths, pfrules, probes, procs, sealed, util
 
     local_tls(sealed)
     pf = pfrules.PF()
@@ -262,6 +263,104 @@ def main():
         udp.send(b"restored")
         wait_for_payload(wire, b"restored", True)
         print("PASS held UDP revoked on utun, control state and loopback survived, restored after reopen")
+
+        # Reproduce a peer FIN with unread bytes on a stopped process. This
+        # tests raw socket classification and the PF barrier separately. A
+        # lo0 alias must never qualify as a TUN-owned source in production.
+        with ExitStack() as half:
+            listener = half.enter_context(socket.socket())
+            listener.settimeout(2)
+            listener.bind((local, 0))
+            listener.listen()
+
+            def connect_pair():
+                sender = half.enter_context(socket.create_connection(
+                    listener.getsockname(), timeout=2, source_address=(tcp_source, 0)))
+                receiver = half.enter_context(listener.accept()[0])
+                receiver.settimeout(1)
+                return sender, receiver
+
+            old, peer = connect_pair()
+            key = (*old.getsockname(), *old.getpeername())
+            fd = old.fileno()
+            info = procs._libproc().proc_pidfdinfo
+            info.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            info.restype = ctypes.c_int
+
+            def record(pid):
+                data = ctypes.create_string_buffer(held_sockets.SOCKET_SIZE)
+                assert info(pid, fd, held_sockets.PROC_PIDFDSOCKETINFO, data, len(data)) == len(data)
+                return data.raw
+
+            assert held_sockets.half_tuple(record(os.getpid())) is None
+            peer.sendall(b"x" * 24)
+            peer.shutdown(socket.SHUT_WR)
+            until = time.monotonic() + 2
+            while held_sockets.half_tuple(record(os.getpid())) != key:
+                assert time.monotonic() < until, "libproc did not match the real half-closed endpoints"
+                time.sleep(.01)
+            old.sendall(b"B")
+            assert peer.recv(1) == b"B", "FIN alone must not prevent a write"
+
+            # Keep the child alive after its write so a teardown packet
+            # cannot be mistaken for evidence of a rejected data packet.
+            command = """
+import os, signal, socket, sys
+s = socket.socket(fileno=int(sys.argv[1]))
+s.settimeout(2)
+os.kill(os.getpid(), signal.SIGSTOP)
+try:
+    s.sendall(b"X")
+except OSError:
+    pass
+os.write(1, b"W")
+os.read(0, 1)
+"""
+            child = subprocess.Popen([sys.executable, "-IS", "-c", command, str(fd)],
+                                     user=runner.pw_uid, group=runner.pw_gid, extra_groups=(),
+                                     pass_fds=(fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            half.enter_context(child.stdin)
+            half.enter_context(child.stdout)
+
+            def reap():
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=3)
+
+            half.callback(reap)
+            old.close()
+            _, status = os.waitpid(child.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP
+            raw = record(child.pid)
+            assert struct.unpack_from("=I", raw, 208)[0] == 24
+            assert held_sockets._active(raw) and held_sockets.half_tuple(raw) == key
+            state = isolate(local)
+            assert flow_cut.revoke(pf, cfg, state, read_only=True) == 0
+            captured = probe.handoff_tcp(state)
+            assert captured == [list(key)], "kernel TCP queue and libproc must identify the same socket"
+            pf.load(pfrules.with_retired(base, captured))
+            pf.drop_claude_table()
+            rules = pf.anchor_rules()
+            pfrules.verify_retired(rules, captured)
+            assert pf.integrity(pfrules.fingerprint(rules), isolate=False)["complete"]
+            assert held_sockets.half_tuple(record(child.pid)) == key
+            count = pf.packet_count("ng_retired_0")
+            child.send_signal(signal.SIGCONT)
+            assert select.select([child.stdout], [], [], 3)[0] and child.stdout.read(1) == b"W"
+            assert pf.packet_count("ng_retired_0") > count
+            fresh, received = connect_pair()
+            assert fresh.getsockname()[1] != key[1] and fresh.getpeername() == key[2:]
+            fresh.sendall(b"N")
+            assert received.recv(1) == b"N"
+            try:
+                assert peer.recv(1) == b"", "data reached the retired peer after CONT"
+            except (socket.timeout, ConnectionResetError):
+                pass
+            controls()
+            child.stdin.close()
+            assert child.wait(timeout=3) == 0
+        pf.load(base)
+        print("PASS real CLOSE_WAIT write before hold, old write denied after CONT, fresh same-port TCP delivered")
 
         # Seed a real TCP state for the guest-only listener. Production's
         # loopback pass is stateless, so only this single test pair opts in.

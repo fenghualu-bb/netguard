@@ -22,8 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         os: >-
-          ${{ github.ref == 'refs/heads/codex/recovery-20261230' &&
-              fromJSON('["macos-26","macos-15-intel"]') ||
+          ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
+              fromJSON('["macos-15","macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
                github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
                (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
@@ -114,8 +114,8 @@ jobs:
       fail-fast: false
       matrix:
         os: >-
-          ${{ github.ref == 'refs/heads/codex/recovery-20261230' &&
-              fromJSON('["macos-26","macos-15-intel"]') ||
+          ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
+              fromJSON('["macos-15","macos-15-intel"]') ||
               github.ref == 'refs/heads/codex/clock-acceptance-20261229' &&
               fromJSON('["macos-15","macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-arm-20261228' ||
@@ -150,8 +150,8 @@ jobs:
       fail-fast: false
       matrix:
         os: >-
-          ${{ github.ref == 'refs/heads/codex/recovery-20261230' &&
-              fromJSON('["macos-26","macos-15-intel"]') ||
+          ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
+              fromJSON('["macos-15","macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-arm-20261228' ||
                github.ref == 'refs/heads/codex/single-egress-compatible-20261223' ||
                github.ref == 'refs/heads/codex/single-egress-hold-20261226') &&
@@ -171,7 +171,7 @@ jobs:
     name: Signed Claude Desktop through FlClash (same-exit VM, partial)
     if: >-
       github.event_name == 'push' &&
-      (github.ref == 'refs/heads/codex/recovery-20261230' ||
+      (github.ref == 'refs/heads/codex/restore-20261231' ||
        github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
        github.ref == 'refs/heads/codex/clock-acceptance-20261229' ||
        github.ref == 'refs/heads/codex/session-reliability-20261228' ||
@@ -193,7 +193,7 @@ jobs:
     name: Upgrade from 1.3.8 and restore on a disposable Mac
     if: >-
       github.event_name == 'push' &&
-      (github.ref == 'refs/heads/codex/recovery-20261230' ||
+      (github.ref == 'refs/heads/codex/restore-20261231' ||
        github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
        github.ref == 'refs/heads/codex/clock-acceptance-20261229' ||
        github.ref == 'refs/heads/codex/session-reliability-20261228' ||
@@ -223,8 +223,8 @@ jobs:
       fail-fast: false
       matrix:
         os: >-
-          ${{ github.ref == 'refs/heads/codex/recovery-20261230' &&
-              fromJSON('["macos-26","macos-15-intel"]') ||
+          ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
+              fromJSON('["macos-15","macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
                github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
                (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
@@ -247,6 +247,7 @@ jobs:
           github.ref != 'refs/heads/codex/session-arm-20261228' &&
           github.ref != 'refs/heads/codex/clock-acceptance-20261229' &&
           github.ref != 'refs/heads/codex/recovery-20261230' &&
+          github.ref != 'refs/heads/codex/restore-20261231' &&
           github.ref != 'refs/heads/codex/single-egress-compatible-20261223' &&
           github.ref != 'refs/heads/codex/single-egress-session-20261226' &&
           github.ref != 'refs/heads/codex/single-egress-hold-20261226'

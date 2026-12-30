@@ -11,8 +11,9 @@ from . import config
 class Round:
     """Cancellation and one shared estimate of local process overhead."""
 
-    def __init__(self, *, http1=False):
-        self.cancelled = threading.Event()
+    def __init__(self, *, http1=False, parent=None):
+        self.cancelled = parent.cancelled if parent else threading.Event()
+        self._parent = parent
         self.http1 = http1
         self._lock = Lock()
         self._reserve = None
@@ -27,6 +28,8 @@ class Round:
         return self.cancelled.wait(timeout)
 
     def reserve(self, preparation):
+        if self._parent:
+            return self._parent.reserve(preparation)
         # Use the first completed TUN lookup for the whole round. Independent
         # estimates can put the retry's curl timer *after* first failure + 2 s.
         with self._lock:
@@ -45,20 +48,28 @@ class Sample(NamedTuple):
     timed_out: bool = False     # Transport evidence from one completed curl.
     pure_timeout: bool = False  # All issued requests returned that evidence.
     inconclusive: bool = False  # Transport failure with no contradictory exit evidence.
-    interrupted: bool = False  # Empty, classified transfer failure. Never a positive observation.
+    interrupted: bool = False  # Classified transfer failure. Never a positive observation.
     reviewable: bool = False  # Empty response with explicit transport evidence. Not a timeout.
     headers_only: bool = False  # Verified HTTP 200 headers with a transport cut and no body.
+    partial_target: str = ""  # A complete field from a broken transfer. Never populate ip from this.
+    incomplete: str = ""  # Fixed classification only. No response text or address.
 
     def verified_header_cut(self):
         return (self.headers_only and self.changed and self.interrupted and self.reviewable
-                and not (self.ip or self.timed_out or self.inconclusive))
+                and not (self.ip or self.timed_out or self.inconclusive or self.partial_target))
+
+    def matching_cut(self, original):
+        return bool(original and self.partial_target == original and self.changed and self.interrupted
+                    and self.incomplete in ("", "partial_field")
+                    and not (self.ip or self.reviewable or self.headers_only or self.timed_out
+                             or self.pure_timeout or self.inconclusive))
 
 
 class Transfer:
     """Keep negative evidence from outstanding workers after an immediate veto.
 
     The sampler may collect other replies within the original deadline
-    after a known empty transfer. A veto never waits for another reply.
+    after a classified transfer failure. A conflict never waits for another reply.
     Workers cannot release a lock or supply a late positive result.
     """
     def __init__(self):
@@ -81,8 +92,13 @@ class Transfer:
         # extend a deadline. Require *all* replies, including the late one.
         with self._lock:
             return (len(self._replies) >= 2 and self._replies.keys() == self._completed.keys()
-                    and all(s.timed_out and not (s.ip or s.changed or s.interrupted or s.reviewable)
+                    and all(s.timed_out and not (s.ip or s.changed or s.interrupted or s.reviewable
+                                                 or s.partial_target)
                             for s in self._completed.values()))
+
+    def has_partial(self):
+        with self._lock:
+            return any(s.partial_target for s in self._completed.values())
 
     def consistent(self, original, *, session=False):
         """Require a complete set of timely, non-contradictory replies.
@@ -92,8 +108,19 @@ class Transfer:
         """
         with self._lock:
             rows = list(self._replies.values())
-        if not original or not all(rows):
+        if not original or not rows or not all(rows) or any(r.incomplete == "partial_other" for r in rows):
             return False
+        partial = [row for row in rows if row.partial_target]
+        if partial:
+            # A broken body can only prompt a fresh inspection *after*
+            # isolation. Require at least one independent timely peer,
+            # and refuse mixed errors or a second partial body.
+            if session or len(rows) < 2 or len(partial) != 1 or not partial[0].matching_cut(original):
+                return False
+            return all(not (r.changed or r.interrupted or r.reviewable or r.inconclusive
+                            or r.headers_only or r.pure_timeout or r.incomplete)
+                       and ((r.ip == original and not r.timed_out) or (not r.ip and r.timed_out))
+                       for r in rows if not r.partial_target)
         eligible = False
         for row in rows:
             if session and row.changed and not row.verified_header_cut():
@@ -111,7 +138,7 @@ class Transfer:
 
 
 def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
-          clock=time.monotonic, interval=2.0, stagger=0.15, shared_window=False):
+          clock=time.monotonic, interval=2.0, stagger=0.15, shared_window=False, enrolled=""):
     """Overlap slow connections. A fresh result cannot overrule a veto.
 
     With shared_window the midpoint checks the route, not the end of the
@@ -131,11 +158,21 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
     rechecked = False
     verify_midpoint = False
     eligible = False
+    late_reply = False
 
     def failure(expired=False):
         reasons = [s.reason or "无有效结果" for s in results.values()]
         if expired:
             reasons.append("核验超时")
+        if any(s.partial_target for s in results.values()):
+            # Even a matching independent success cannot turn this round
+            # positive. Only complete, timely evidence can leave the sampler.
+            eligible_cut = bool(not expired and not late_reply and transfer and len(results) == len(deadlines)
+                                and transfer.consistent(enrolled) and still_valid is not None
+                                and still_valid() and clock() < end)
+            if eligible_cut and stats is not None:
+                stats["transfer"] = transfer
+            return Sample(reason="、".join(reasons), changed=True, interrupted=eligible_cut)
         # A late success never passes. A small scheduling delay after curl
         # timed out can still identify a pure timeout for post-lock checks.
         pure = (rechecked and len(deadlines) >= 2 and len(results) == len(deadlines)
@@ -158,7 +195,10 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
 
         def run():
             try:
-                sample = attempt(deadline, stop)
+                # Avoid identical HTTP/2 failure modes on both attempts.
+                # Keep cancellation and the process overhead budget shared.
+                transport = Round(http1=True, parent=stop) if shared_window and number == 2 else stop
+                sample = attempt(deadline, transport)
             except Exception:
                 sample = Sample(reason="核验出错", changed=True)
             if transfer:
@@ -192,7 +232,8 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
             # within the original round if both originals timed out.
             try_rescue = eligible and 2 not in results and 3 not in deadlines
             originals_failed = (1 in results and 2 in results
-                                and not results[1].ip and not results[2].ip)
+                                and not results[1].ip and not results[2].ip
+                                and not any(s.partial_target for s in results.values()))
             collecting = (originals_failed and 3 in deadlines and now >= deadlines[3]
                           and results[1].timed_out and results[2].timed_out)
             if try_rescue or (originals_failed and not collecting):
@@ -213,14 +254,23 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
                 stats["stages"] = dict(sample.stages)
             if stats is not None and not sample.ip:
                 stats["missing"] = True
+                if sample.incomplete in ("headers_only", "partial_field", "partial_other"):
+                    stats["incomplete"] = sample.incomplete
                 if sample.timed_out or "超时" in sample.reason:
                     stats["timeouts"] = stats.get("timeouts", 0) + 1
             if sample.ip and not config.ip_in_whitelist(sample.ip, whitelist):
                 return sample
-            # A verified header-only cut still vetoes the quick check. Drain
+            if sample.ip and enrolled and sample.ip != enrolled:
+                return Sample(reason="出口与登记地址不一致", changed=True)
+            if sample.partial_target and not (transfer and len(deadlines) >= 2
+                                              and sample.matching_cut(enrolled)
+                                              and enrolled in whitelist):
+                return Sample(reason="检测页响应不完整", changed=True)
+            # A classified cut still vetoes the quick check. Drain
             # any peer already in flight within this round so that a fresh
             # full review can distinguish it from a missing/conflicting peer.
-            drain = transfer and sample.verified_header_cut() and len(deadlines) > len(results) + 1
+            drain = (bool(sample.partial_target) or
+                     (transfer and sample.verified_header_cut() and len(deadlines) > len(results) + 1))
             if sample.changed and not drain:
                 if transfer and sample.interrupted and stats is not None:
                     stats["transfer"] = transfer
@@ -228,6 +278,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
             if sample.ip and any(s.ip and s.ip != sample.ip for s in results.values()):
                 return Sample(reason="两次出口不一致", changed=True)
             now = clock()
+            late_reply |= now >= deadlines[number]
             # A confirmed empty curl timeout may arrive just after the
             # per-connection deadline (route recheck, thread dispatch).
             # Count only failure evidence up to the round's hard cutoff.
@@ -258,7 +309,7 @@ def check(attempt, whitelist, *, still_valid=None, stats=None, rescue=False,
             if len(results) == len(deadlines):
                 if 2 not in deadlines and not sample.ip:
                     continue
-                if any(s.verified_header_cut() for s in results.values()):
+                if any(s.verified_header_cut() or s.partial_target for s in results.values()):
                     return failure()
                 if 3 in results and not results[2].ip and not results[2].timed_out:
                     # A third result can only rescue two actual timeouts.

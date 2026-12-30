@@ -928,7 +928,7 @@ class Service:
                     events.add("recovered", "Claude 出口和防护已重新核验，可通过 NetGuard 启动")
             return guard
 
-    def _publish_decision(self, state, guard, *, review=None, previous_strict=None):
+    def _publish_decision(self, state, guard, *, review=None, previous_strict=None, retirement=None):
         """Recheck the live path after bookkeeping, at the single grant writer."""
         now = self.clock()
         obs = guard["observations"]
@@ -973,7 +973,7 @@ class Service:
                     or (previous_strict is not None and not strict.current(previous_strict, self.clock()))
                     or grant != policy.flow_grant(state, guard, self.cfg, self._cfg_stamp, self.clock())):
                 return False
-        published = self.sessions.publish(state, guard, grant)
+        published = self.sessions.publish(state, guard, grant, retirement=retirement)
         if published and session_hold.supported(self, state) and obs.get("claude_egress") == strict.target(self.cfg):
             self._last_origin = (domains.path_key(obs), guard["last_verified"], self._cfg_stamp, guard["triggers"])
         elif (published or guard["last_findings"] or guard["check_error"]
@@ -1354,7 +1354,7 @@ class Service:
             # Do not open the browser path while another suspended client
             # still holds an old connection. This never extends a grant.
             try:
-                held_sockets.before_release(self.sessions.manager())
+                held_sockets.before_release(self.sessions.manager(), retirement=held_sockets.Retirement(state))
             except (held_sockets.Waiting, freeze.Busy) as exc:
                 if isinstance(exc, freeze.Busy):
                     exc = held_sockets.Waiting("busy")
@@ -1378,6 +1378,7 @@ class Service:
                     or (retry and not self._recheck_current(retry))):
                 raise UserError("等待旧连接时核验条件发生变化，保留隔离")
         retired = None
+        retirement = None
         if state.get("session_hold"):
             if not request:
                 if not guard["lockdown"] or not recovery.route_stable(self):
@@ -1391,7 +1392,8 @@ class Service:
                 self._resample = True
                 recovery.note(guard, "release_pending", "登记出口匹配，三端继续隔离，等待独立隧道核验")
                 return
-            retired = recovery.prepare(self, state, guard, obs, request, enrolled)
+            retirement = held_sockets.Retirement(state)
+            retired = recovery.prepare(self, state, guard, obs, request, enrolled, retirement=retirement)
         elif enrolled and session_hold.supported(self, state):
             # A hard lock may have no journal. The browser still needs the
             # same independent TUN proof before removal of its PF barrier.
@@ -1431,7 +1433,7 @@ class Service:
                                 session_attempts=guard.get("session_attempts", 0))
                 if not policy.flow_grant(target, released, self.cfg, self._cfg_stamp, self.clock()):
                     raise UserError("未能生成新的隧道授权")
-                published = self._publish_decision(target, released)
+                published = self._publish_decision(target, released, retirement=retirement)
                 if not published and not target.get("claude_block"):
                     raise UserError("未完成会话恢复检查")
                 self._timeout_recovery = None
@@ -1611,8 +1613,15 @@ class Service:
             # Keep the short legacy schedule for direct/continuity policies.
             shared = (not self.direct_on(state) and self.cfg["proxy_down"] == "block")
             result = quick.check(attempt, allowed, still_valid=still_valid, stats=stats, rescue=True,
-                                 shared_window=shared)
+                                 shared_window=shared, enrolled=(pinned if shared and not initializing
+                                                                and pinned and pinned == previous else ""))
             if not result.interrupted or result.ip or initializing:
+                stats.pop("transfer", None)
+            transfer = stats.get("transfer")
+            if transfer and transfer.has_partial() and (
+                    not pinned or pinned != previous or not binding or binding != p.tun_binding(tun)
+                    or obs.get("policy_key") != policy.config_key(self.cfg)
+                    or identity != self.inspector().identity() or not still_valid()):
                 stats.pop("transfer", None)
             # A wrong IP is decisive even when the next observation is fine.
             if result.ip and not config.ip_in_whitelist(result.ip, whitelist):
@@ -1717,13 +1726,20 @@ class Service:
                             candidate.deadline_evidence = late
                     if transfer and candidate:
                         # Only a previously authorized, explicitly enrolled
-                        # IP may qualify. A partial body is never eligible.
+                        # IP may qualify. A matching field from an interrupted
+                        # body can only request new checks *under isolation*.
                         if (not self.cfg["require_global_mode"] or self.cfg["require_claudeguard"]
                                 or candidate.exit_ip != strict.target(self.cfg)
                                 or (guard["observations"].get("flclash") or {}).get("mode") != "global"):
                             candidate = None
+                        elif transfer.has_partial() and (
+                                not session_hold.supported(self, state)
+                                or not transfer.consistent(candidate.exit_ip)):
+                            candidate = None
                         else:
                             candidate.transfer = transfer
+                            if transfer.has_partial():
+                                candidate.held = True
                     if candidate:
                         self._fast_finding["timeout"] = candidate
             elif not guard["observations"].get("claude_egress"):
@@ -1736,6 +1752,8 @@ class Service:
                 "at": int(self.clock()), "ms": round((time.monotonic() - start) * 1000),
                 "attempts": stats.get("attempts", 0), "timeouts": stats.get("timeouts", 0),
                 "outcome": outcome,
+                **({"incomplete": stats["incomplete"]} if stats.get("incomplete") in
+                   ("partial_field", "partial_other", "headers_only") else {}),
                 **({"stages": stats["stages"]} if stats.get("stages") else {}),
             })
             self._quick_history = self._quick_history[-12:]

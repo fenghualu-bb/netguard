@@ -15,7 +15,7 @@ def main():
     sys.path.insert(0, str(root))
     sys.path.insert(0, str(root / "tests"))
     import fakes
-    from netguard import recheck, util
+    from netguard import held_sockets, recheck, util
     from test_recovery_cycle import Lab, quiet, session_actions, service, ALT
 
     class Clock(fakes.Clock):
@@ -49,6 +49,28 @@ def main():
                     lab.advance()
                     assert lab.grant()
                     cases["ready"] = lab.status()
+        # Desktop exited. One stopped embedded Code unit retains an
+        # unretired socket; the independent CLI must not be suggested.
+        with Lab(10, 11, 12, 13, 16) as lab:
+            lab.trigger()
+            lab.drop(10)
+            lab.s.sessions.enforce()
+            with patch.object(held_sockets, "_sockets", side_effect=lambda pid: "half" if pid == 12 else False):
+                try:
+                    lab.release()
+                except service.UserError:
+                    pass
+                else:
+                    raise AssertionError("unretired half-closed socket passed release")
+                cases["half-wait"] = lab.controller().write_status()
+                with patch.object(util, "elapsed", return_value=util.elapsed() + recheck.WINDOW):
+                    lab.advance(2)
+                    lab.blocked()
+                    cases["half-expired"] = lab.status()
+                    unit = next(x for x in cases["half-expired"]["session_choices"] if x["kind"] == "embedded")
+                    session_actions.close(lab.controller(), unit["ticket"], quiet)
+                    lab.blocked()
+                    cases["half-after-close"] = lab.controller().write_status()
         with Lab(16) as lab:
             lab.trigger()
             lab.release()

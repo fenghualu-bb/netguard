@@ -631,7 +631,7 @@ enum SessionRecovery {
     case checking, waiting
 }
 
-struct SessionChoice: Decodable, Identifiable {
+struct SessionChoice: Decodable, Identifiable, Equatable {
     let ticket: String
     let kind: String
     let count: Int
@@ -650,7 +650,7 @@ struct SessionChoice: Decodable, Identifiable {
     var title: String {
         let when = late ? "后加入" : "首次暂停"
         let stamp = started.map { " · " + fmtTime($0) + " 启动" } ?? ""
-        return "\(name ?? "未确认") · \(count) 个进程 · \(when)" + stamp + (blocked ? " · 正在等待" : "")
+        return "\(name ?? "未确认") · \(count) 个进程 · \(when)" + stamp
     }
 }
 
@@ -911,6 +911,7 @@ struct NGStatus: Decodable {
     var sessionHold: Bool?
     var sessionCount: Int?
     var sessionWaiting: Bool?
+    var sessionHalfClosed: Bool?
     var sessionWaitReason: String?
     var sessionNote: String?
     var sessionRisk: String?
@@ -932,6 +933,7 @@ struct NGStatus: Decodable {
         case sessionHold = "session_hold"
         case sessionCount = "session_count"
         case sessionWaiting = "session_waiting"
+        case sessionHalfClosed = "session_half_closed"
         case sessionWaitReason = "session_wait_reason"
         case sessionNote = "session_note"
         case sessionRisk = "session_risk"
@@ -1260,7 +1262,42 @@ final class Model: ObservableObject {
     var sessionChoices: [SessionChoice] {
         guard let s = status, s.phase == "isolated", s.claudeBlock == true, s.guardInfo?.lockdown == true,
               s.direct == false, !s.strictConfigured, let n = heldCount else { return [] }
-        return (s.sessionChoices ?? []).filter { $0.valid && $0.count <= n }
+        let choices = s.sessionChoices ?? []
+        guard Set(choices.map(\.ticket)).count == choices.count,
+              choices.allSatisfy({ $0.valid && $0.count <= n }) else { return [] }
+        return choices
+    }
+
+    // A Code unit and its enclosing desktop family can describe the same socket.
+    // Order by the actual scope of the close, never by number of sockets.
+    var blockedChoices: [SessionChoice] {
+        guard sessionRecovery == .waiting else { return [] }
+        return sessionChoices.filter(\.blocked).sorted {
+            if $0.count != $1.count { return $0.count < $1.count }
+            if $0.started != $1.started { return ($0.started ?? .infinity) < ($1.started ?? .infinity) }
+            return $0.ticket < $1.ticket
+        }
+    }
+
+    var waitingOnHalfClose: Bool {
+        status?.sessionHalfClosed == true && !blockedChoices.isEmpty
+    }
+
+    func canClose(_ choice: SessionChoice, blockerOnly: Bool) -> Bool {
+        !busy && (blockerOnly ? blockedChoices : sessionChoices).contains(choice)
+    }
+
+    func canOfferVerification(after choice: SessionChoice, incident: NGGuard) -> Bool {
+        guard !busy, let s = status, s.status_version == 2, overall != .stale,
+              s.phase == "isolated", s.guardInfo?.lockdown == true, s.guardInfo?.enabled == true,
+              let since = incident.since, since > 0, s.guardInfo?.since == since,
+              let triggers = incident.triggers, triggers > 0, s.guardInfo?.triggers == triggers,
+              s.claudeBlock == true, s.sessionHold == true, s.flow_authorized == false,
+              s.rulesVerified, s.guardInfo?.check_error == nil, !s.strictConfigured, s.direct == false,
+              s.directCheck?.anomaly != true, s.sessionRisk == nil, s.sessionUntil == nil,
+              s.sessionStage == "verify", s.sessionWaiting != true, (s.sessionCount ?? -1) >= 0,
+              let choices = s.sessionChoices, choices == sessionChoices else { return false }
+        return !choices.contains { $0.blocked || $0.ticket == choice.ticket }
     }
 
     var timeoutProgress: Int? {
@@ -1380,7 +1417,12 @@ final class Model: ObservableObject {
         if let risk = s.sessionRisk { return risk }
         if sessionRecovery == .waiting {
             let reason = s.sessionWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)) ?? ""
-            let action = s.pendingRecovery(at: Date().timeIntervalSince1970) ? "后台将重新核验，无需重复点击。" : "可点“核验并解锁”重试。"
+            if !blockedChoices.isEmpty {
+                let state = waitingOnHalfClose ? "半关闭时对端已停止发送，本机仍可能写入，暂时无法安全清除旧连接。" : ""
+                return (reason.isEmpty ? "旧连接仍在" : reason) + "。会话仍暂停。" + state +
+                    "可保留会话等待，或在“处理旧连接”中选择要结束的会话。"
+            }
+            let action = recoveryInFlight ? "后台正在复核，无需重复点击。" : "旧连接状态更新后再点“核验并解锁”。"
             return (reason.isEmpty ? "旧连接状态未确认" : reason) + "。会话仍暂停，" + action
         }
         if sessionRecovery == .checking {
@@ -1483,6 +1525,7 @@ final class Model: ObservableObject {
         if status?.phase == "degraded" { return "保护未完整核验" }
         if strictState == .blocked { return "已请求阻断整机公网" }
         if status?.sessionRisk != nil { return "隔离期间发现新风险" }
+        if waitingOnHalfClose { return "会话暂停 · 旧连接半关闭" }
         if sessionRecovery == .waiting { return "会话暂停 · 旧连接待确认" }
         if sessionRecovery == .checking { return "正在检查会话恢复条件" }
         if status?.phase == "initializing" { return "正在核验保护" }
@@ -1567,18 +1610,50 @@ final class Model: ObservableObject {
         }
     }
 
-    func closeHeld(_ choice: SessionChoice) {
-        guard !busy, choice.valid, sessionChoices.contains(where: { $0.id == choice.id }) else { return }
+    func closeHeld(_ choice: SessionChoice, blockerOnly: Bool = false) {
+        guard !busy else { return }
+        reload()
+        let changed = "暂停名单或连接状态已变化。请查看最新状态，重新选择。"
+        guard canClose(choice, blockerOnly: blockerOnly), let incident = status?.guardInfo else {
+            showResult(false, changed)
+            return
+        }
         let dialog = NSAlert()
         dialog.messageText = "强制结束所选会话？"
-        dialog.informativeText = choice.title + "\n只结束所选进程，未保存的内容可能丢失。不会唤醒这些进程或解除隔离。"
+        dialog.informativeText = choice.title + "\n将强制结束这组中的全部进程，未保存的内容可能丢失。" +
+            "此操作不会唤醒进程或解除隔离。恢复仍需通过核验，之后沿用已有的退出清理设置。"
         dialog.alertStyle = .warning
         dialog.addButton(withTitle: "取消")
         dialog.addButton(withTitle: "强制结束")
         NSApp.activate(ignoringOtherApps: true)
-        guard dialog.runModal() == .alertSecondButtonReturn, !busy,
-              sessionChoices.contains(where: { $0.id == choice.id }) else { return }
-        admin(["close-held", choice.ticket])
+        guard dialog.runModal() == .alertSecondButtonReturn else { return }
+        reload()
+        guard canClose(choice, blockerOnly: blockerOnly) else {
+            showResult(false, changed)
+            return
+        }
+        admin(["close-held", choice.ticket]) { ok, text in
+            guard ok else { showResult(false, text); return }
+            guard blockerOnly, self.canOfferVerification(after: choice, incident: incident) else {
+                let next = self.recoveryInFlight ? "后台仍在复核，无需重复点击。" :
+                    "请查看最新状态。若仍在隔离且旧连接已清除，请点击“核验并解锁”。"
+                showResult(true, "所选会话已结束。" + next)
+                return
+            }
+            let verify = NSAlert()
+            verify.messageText = "所选会话已结束，仍在隔离"
+            verify.informativeText = "现在核验出口和保护条件吗？全部通过后才会解除隔离。"
+            verify.addButton(withTitle: "稍后")
+            verify.addButton(withTitle: "核验并解锁")
+            NSApp.activate(ignoringOtherApps: true)
+            guard verify.runModal() == .alertSecondButtonReturn else { return }
+            self.reload()
+            guard self.canOfferVerification(after: choice, incident: incident) else {
+                showResult(false, "状态已变化，未发起新的核验。请查看最新状态。")
+                return
+            }
+            self.releaseWithoutPassword()
+        }
     }
 
     /// Refresh reads the latest state; the background continues checking every 10 s.
@@ -2940,6 +3015,22 @@ struct EgressReviewCard: View {
     }
 }
 
+struct BlockedSessionsMenu: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        Menu("处理旧连接…") {
+            ForEach(Array(model.blockedChoices.enumerated()), id: \.element.id) { index, choice in
+                Button("\(index + 1) · " + choice.title + "…") {
+                    model.closeHeld(choice, blockerOnly: true)
+                }
+            }
+        }
+        .fixedSize().disabled(model.busy)
+        .help("只列出涉及旧连接的会话，按进程数从少到多排列。结束前会再次确认。")
+    }
+}
+
 struct RecoveryCard: View {
     @ObservedObject var model: Model
 
@@ -2950,22 +3041,30 @@ struct RecoveryCard: View {
                 Text(model.resolution).font(.callout).fixedSize(horizontal: false, vertical: true)
                 let attempts = s.sessionAttempts ?? 0
                 let count = s.sessionCount.map { "NetGuard 暂停了 \($0) 个进程" } ?? "暂停数量待确认"
-                Text(count + (attempts > 0 ? " · 本轮已核验 \(attempts) 次" : ""))
+                Text(count + (attempts > 0 ? " · 已检查 \(attempts) 轮（含后台复查）" : ""))
                     .font(.caption).foregroundStyle(.secondary)
                 if let until = s.sessionUntil, s.pendingRecovery(at: Date().timeIntervalSince1970) {
-                    Text("后台复核至 " + fmtTime(until) + "。到时仍未通过会保持隔离。")
+                    Text("后台最晚复核到 " + fmtTime(until) + "。到时仍未通过会保持隔离。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if !model.sessionChoices.isEmpty {
-                    Menu("在隔离中结束指定会话…") {
-                        ForEach(Array(model.sessionChoices.enumerated()), id: \.element.id) { index, choice in
+                let blocked = model.blockedChoices
+                if let first = blocked.first {
+                    BlockedSessionsMenu(model: model)
+                    Text("进程数最少的一组 · " + first.title)
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text("暂停期间旧连接可能一直保留。各组选项可能包含相同进程，确认前请核对范围和启动时间。强制结束可能丢失未保存内容。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                let others = blocked.isEmpty ? model.sessionChoices : model.sessionChoices.filter { !$0.blocked }
+                if !others.isEmpty {
+                    Menu(blocked.isEmpty ? "在隔离中结束指定会话…" : "结束其他暂停会话…") {
+                        ForEach(Array(others.enumerated()), id: \.element.id) { index, choice in
                             Button("\(index + 1) · " + choice.title + "…") { model.closeHeld(choice) }
                         }
                     }
                     .fixedSize().disabled(model.busy)
-                    let action = s.pendingRecovery(at: Date().timeIntervalSince1970)
-                        ? "后台正在复核，无需重复点击。" : "可先点“核验并解锁”，尝试保留会话。"
-                    Text(action + "强制结束会丢失未保存的内容，请核对选中的会话和启动时间。")
+                    Text(blocked.isEmpty ? "强制结束可能丢失未保存内容，请核对会话和启动时间。" :
+                         "其他会话未列为旧连接的来源。结束它们可能丢失未保存内容。")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -3163,7 +3262,9 @@ struct OverviewView: View {
             let findings = (s.guardInfo?.last_findings ?? []).filter { !locked.contains($0) }
             out += findings
             out += locked.dropFirst()
-            if s.guardInfo?.manual_required == true { out.append("隔离期间出现新的高风险异常，需手动重新核验。") }
+            if s.guardInfo?.manual_required == true && s.sessionHold != true {
+                out.append("当前隔离需要手动核验。")
+            }
             if s.wantedKillswitch != true { out.append("断网保护已关闭，解锁前需要先恢复保护。") }
         } else {
             out += s.guardInfo?.last_findings ?? []
@@ -3946,6 +4047,7 @@ struct WorkbenchView: View {
                 .disabled(model.busy || model.strictConfigured)
                 .help(model.strictConfigured ? "旧版出口限制期间不执行物理网卡探测" : "运行完整自检")
             if model.status?.guardInfo?.lockdown == true {
+                if !model.blockedChoices.isEmpty { BlockedSessionsMenu(model: model) }
                 Button(model.recoveryInFlight ? "正在复核…" : "核验并解锁") { model.releaseWithoutPassword() }
                     .buttonStyle(InkButtonStyle())
                     .disabled(model.busy || model.recoveryInFlight || model.strictState == .blocked || model.strictState == .unknown)
@@ -4338,6 +4440,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if model.canLaunchClaude {
             addMenuItem("核验并启动 Claude", symbol: "play.shield", action: #selector(launchClaude), to: menu)
         }
+        let blocked = model.blockedChoices
+        if !model.busy && !blocked.isEmpty {
+            let choices = NSMenu()
+            for (index, choice) in blocked.enumerated() {
+                let item = choices.addItem(withTitle: "\(index + 1) · " + choice.title + "…",
+                                           action: #selector(confirmBlocked(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = choice
+            }
+            let group = NSMenuItem(title: "处理旧连接…", action: nil, keyEquivalent: "")
+            group.image = NSImage(systemSymbolName: "pause.circle", accessibilityDescription: nil)
+            group.submenu = choices
+            menu.addItem(group)
+        }
         if !model.busy && !model.recoveryInFlight && s?.guardInfo?.lockdown == true && model.strictState != .blocked && model.strictState != .unknown {
             addMenuItem("核验并解锁…", symbol: "lock.open", action: #selector(releaseLockdown), to: menu, tint: .systemRed)
         }
@@ -4465,6 +4581,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func launchClaude() { model.launchClaude() }
     @objc func enableKillswitch() { model.changeKillswitch(true) }
     @objc func disableKillswitch() { model.changeKillswitch(false) }
+    @objc func confirmBlocked(_ sender: NSMenuItem) {
+        if let choice = sender.representedObject as? SessionChoice {
+            model.closeHeld(choice, blockerOnly: true)
+        }
+    }
     @objc func releaseLockdown() { model.releaseWithoutPassword() }
     @objc func refreshNow() { model.refreshStatus() }
     @objc func recoverNow() {

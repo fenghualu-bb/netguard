@@ -64,7 +64,7 @@ def main():
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.environ.get("RUNNER_OS") == "macOS"
             and os.environ.get("GITHUB_REPOSITORY") == "fenghualu-bb/netguard"
             and os.environ.get("GITHUB_EVENT_NAME") == "push"
-            and os.environ.get("GITHUB_REF") == "refs/heads/codex/recovery-20261230"
+            and os.environ.get("GITHUB_REF") == "refs/heads/codex/restore-20261231"
             and os.environ.get("SUDO_USER") == "runner"
             and src == Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "macos"
             and not any(os.path.lexists(path) for path in ("/Library/NetGuard", "/Applications/NetGuard.app",

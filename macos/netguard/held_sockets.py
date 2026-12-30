@@ -2,16 +2,18 @@
 close application descriptors, including localhost CONNECT tunnels.
 
 Darwin's public libproc ABI is fixed-width on x86_64 and arm64. Read only
-the socket type, state and queue sizes. Never record peers or payloads.
+the socket state and, only for half-closed TCP, compare endpoints in memory.
+Never log peers or payloads.
 """
 from collections import Counter
 import ctypes
 import errno
 import signal
+import socket
 import struct
 import time
 
-from . import freeze, procs
+from . import freeze, pfrules, procs
 
 
 class Error(RuntimeError):
@@ -47,6 +49,7 @@ class Waiting(Error, freeze.Error):
 
     def __init__(self, code, blockers=()):
         self.code = code
+        self.half_closed = any(why == "half" for _, why in blockers)
         self.summary = summary(blockers)
         from .session_actions import block_key
         self.members = [block_key(r) for r, _ in blockers if r.get("family")]
@@ -109,6 +112,32 @@ def _reason(data):
     return "udp" if kind == SOCK_DGRAM and proto == IPPROTO_UDP else "other"
 
 
+def half_tuple(data):
+    """A candidate only. A FIN does not disable writes (RFC 9293 §3.6.1)."""
+    if (len(data) != SOCKET_SIZE
+            or struct.unpack_from("=iii", data, 176) != (SOCK_STREAM, IPPROTO_TCP, AF_INET)
+            or struct.unpack_from("=i", data, 256)[0] != SOCKINFO_TCP
+            or data[288] != 1 or struct.unpack_from("=i", data, 344)[0] != 5):
+        return None
+    flags, pending, incomplete = struct.unpack_from("=HHH", data, 192)
+    # Only ISCONNECTED + CANTRCVMORE, optionally PRIV / NBIO / ASYNC.
+    if flags & ~0x380 != 0x22 or pending or incomplete or struct.unpack_from("=I", data, 232)[0]:
+        return None
+    remote, local = struct.unpack_from("=II", data, 264)
+    if not (0 < local <= 65535 and 0 < remote <= 65535):
+        return None
+    return (socket.inet_ntoa(data[324:328]), socket.ntohs(local),
+            socket.inet_ntoa(data[308:312]), socket.ntohs(remote))
+
+
+class _Half(str):
+    """Preserve the original wait code. Only a full FD scan can attach rows."""
+    def __new__(cls, rows):
+        value = super().__new__(cls, "half")
+        value.rows = frozenset(rows)
+        return value
+
+
 def _sockets(pid):
     lib = procs._libproc()
     lib.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
@@ -125,13 +154,80 @@ def _sockets(pid):
             break
         capacity *= 2
     result = ctypes.create_string_buffer(SOCKET_SIZE)
+    halves = set()
     for fd, kind in FD.iter_unpack(buf.raw[:size]):
         _require(fd >= 0)
         if kind == PROX_FDTYPE_SOCKET:
             _require(lib.proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, result, len(result)) == SOCKET_SIZE)
-            if _active(result.raw):
-                return _reason(result.raw)
-    return False
+            data = result.raw
+            if _active(data):
+                key = half_tuple(data)
+                if not key:
+                    return _reason(data)
+                halves.add(key)
+                if len(halves) > pfrules.MAX_RETIRED:
+                    return "half"
+    return _Half(halves) if halves else False
+
+
+class Retirement:
+    """Ephemeral, one handoff only. Never stored in a grant or a journal."""
+    def __init__(self, state):
+        self.targets = frozenset(state.get("iso_addresses", ()))
+        self.candidates = {}
+        self.covered = None
+
+    def accept(self, row, active):
+        from .session_actions import block_key
+        if not isinstance(active, _Half) or not active.rows or not row.get("family"):
+            return False
+        key = block_key(row)
+        if self.covered is not None:
+            return all((key, item) in self.covered for item in active.rows)
+        if any(dst not in self.targets or src in self.targets or sport <= 1024 or dport != 443
+               for src, sport, dst, dport in active.rows):
+            return False
+        try:
+            pfrules.retired_rows(list(active.rows))
+        except pfrules.PFError:
+            return False
+        self.candidates[key] = (row, active)
+        return True
+
+    def confirm(self, svc, state, queues):
+        """Under isolation, corroborate libproc with netstat and the actual utun."""
+        from . import sealed
+        pairs = frozenset((key, item) for key, (_, active) in self.candidates.items()
+                          for item in active.rows)
+        if pairs:
+            try:
+                rows = set(pfrules.retired_rows(queues))
+                expected = {item for _, item in pairs}
+                sources = {dst: sealed._source(svc.probes, svc.cfg, state, dst)
+                           for dst in {item[2] for item in expected}}
+                missing = {item for item in expected if item not in rows or sources[item[2]] != item[0]}
+            except Exception:
+                raise Waiting("unreadable") from None
+            if missing:
+                blockers = [(row, active) for row, active in self.candidates.values() if active.rows & missing]
+                origins = {row["origin"] for row, _ in blockers}
+                raise Waiting(next(iter(origins)) if len(origins) == 1 else "mixed", blockers)
+        self.covered = pairs
+
+    def installed(self, svc, state):
+        if self.covered is None:
+            return False
+        if self.covered:
+            try:
+                rules = state.get("retired_tcp", [])
+                rows = set(pfrules.retired_rows(rules))
+                actual = svc.pf.anchor_rules()
+                pfrules.verify_retired(actual, rules)
+                return (pfrules.fingerprint(actual) == state.get("rules_fp")
+                        and all(item in rows for _, item in self.covered))
+            except Exception:
+                return False
+        return True
 
 
 def _worker(row, held, engine):
@@ -177,12 +273,14 @@ def departed(row):
         return False
 
 
-def _inspect(held, engine, blockers=None):
+def _inspect(held, engine, blockers=None, retirement=None):
     """A socket failure can delay recovery only with verified ownership and stops."""
     workers, live = [], set()
     if blockers is None:
         blockers = []
     unreadable = False
+    if retirement is not None:
+        retirement.candidates.clear()
     for row in held.values():
         stopped = procs.held_if_same(row)
         if stopped is None:
@@ -199,7 +297,7 @@ def _inspect(held, engine, blockers=None):
         _require(after)
         if worker:
             workers.append(row)
-        elif active:
+        elif active and not (retirement is not None and retirement.accept(row, active)):
             blockers.append((row, active))
             unreadable |= active == "unknown"
             live.add(row["origin"])
@@ -208,7 +306,7 @@ def _inspect(held, engine, blockers=None):
     return workers, reason
 
 
-def before_release(manager, seconds=2.0):
+def before_release(manager, seconds=2.0, *, retirement=None):
     """Read-only, while *both* PF isolation and the original lock still apply.
 
     CLI and watch can be different processes. Drop the journal lock between
@@ -228,7 +326,7 @@ def before_release(manager, seconds=2.0):
         # A separate daemon may need the journal every 250 ms. Never hold
         # it across libproc I/O. If the cohort changed, discard the result.
         blockers = []
-        _, reason = _inspect(held, manager.engine, blockers)
+        _, reason = _inspect(held, manager.engine, blockers, retirement)
         if held != snapshot():
             blockers, reason = [], "unreadable"
         if not reason:
@@ -238,17 +336,17 @@ def before_release(manager, seconds=2.0):
         time.sleep(.10)
 
 
-def _check(manager):
+def _check(manager, retirement):
     held, changing = freeze._read()
     _require(not changing)
     # The longer, read-only wait runs outside the journal lock. Never
     # monopolize that lock while a controller or the watchdog needs it.
     blockers = []
-    workers, reason = _inspect(held, manager.engine, blockers)
+    workers, reason = _inspect(held, manager.engine, blockers, retirement)
     if reason:
         time.sleep(.025)  # allow an asynchronous relay reset; re-read every identity
         blockers = []
-        workers, reason = _inspect(held, manager.engine, blockers)
+        workers, reason = _inspect(held, manager.engine, blockers, retirement)
         if reason:
             raise Waiting(reason, blockers)
     if not workers:
@@ -284,7 +382,7 @@ def _check(manager):
     return count
 
 
-def prepare(manager):
+def prepare(manager, *, retirement=None):
     """Under the service's session mutex, before publishing a new grant.
     A verified stop can wait under isolation. Never SIGCONT on an error.
     """
@@ -293,7 +391,7 @@ def prepare(manager):
             return 0
         with freeze._locked(manager.engine):
             _require(not freeze._maintenance())
-            return _check(manager)
+            return _check(manager, retirement)
     except Waiting:
         raise
     except freeze.Busy:

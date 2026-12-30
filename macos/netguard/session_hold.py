@@ -194,6 +194,7 @@ class Sessions:
         message = held_sockets.WAIT[exc.code]
         s._last_origin = None
         guard.update(session_wait=exc.code, session_detail=exc.summary,
+                     session_half_closed=exc.half_closed,
                      session_blockers=exc.members, last_verified=0, session_stage="wait")
         if restore:
             s._timeout_recovery = None
@@ -216,7 +217,8 @@ class Sessions:
         try:
             held_sockets.before_release(self.manager(), seconds=0)
         except held_sockets.Waiting as exc:
-            guard.update(session_wait=exc.code, session_detail=exc.summary, session_blockers=exc.members)
+            guard.update(session_wait=exc.code, session_detail=exc.summary, session_blockers=exc.members,
+                         session_half_closed=exc.half_closed)
         except (freeze.Error, held_sockets.Error, OSError):
             recovery.clear_wait(guard)
             guard["session_note"] = "暂停记录尚未确认，请重新核验"
@@ -261,9 +263,11 @@ class Sessions:
             elif count and isinstance(wait, str) and wait in held_sockets.WAIT and not result.get("session_risk"):
                 reason = guard.get("session_detail") or held_sockets.WAIT[wait]
                 result.update(session_waiting=True, session_wait_reason=reason)
+                if guard.get("session_half_closed") is True:
+                    result["session_half_closed"] = True
         return result
 
-    def publish(self, state, guard, grant):
+    def publish(self, state, guard, grant, *, retirement=None):
         """Called under StateLock only after the regular final path check."""
         s = self.svc
         with self.lock:
@@ -288,7 +292,9 @@ class Sessions:
                 return False
             if self.pending():
                 try:
-                    retired = held_sockets.prepare(self.manager())
+                    if retirement is not None and not retirement.installed(s, state):
+                        return self.waiting(state, guard, held_sockets.Waiting("unreadable"), restore=True)
+                    retired = held_sockets.prepare(self.manager(), retirement=retirement)
                     if retired:
                         recovery.note(guard, "session_network", "已关闭 %d 个仍持有旧连接的网络辅助进程" % retired,
                                       retired=retired)
@@ -304,6 +310,11 @@ class Sessions:
                         or policy.flow_grant(state, guard, s.cfg, s._cfg_stamp, s.clock()) != grant):
                     s._lock(state, guard, [events.finding("unverified", "核对旧连接期间原授权已失效")])
                     return False
+            if retirement is not None and retirement.covered:
+                if not retirement.installed(s, state) or not recovery.route_stable(s):
+                    return self.waiting(state, guard, held_sockets.Waiting("unreadable"), restore=True)
+                recovery.note(guard, "half_retired", "已核实半关闭旧连接的精确拒绝规则，保留原会话",
+                              count=len(retirement.covered))
             releasing = state.pop("session_hold", None)
             attempts = guard.pop("session_attempts", 0)
             snapshots.commit(state, guard, flow_grant=grant)
@@ -312,6 +323,8 @@ class Sessions:
                 current, saved, issued = snapshots.read_with_grant()
                 return (issued == grant and s._config_stamp() == s._cfg_stamp
                         and not current.get("session_hold") and strict.target(s.cfg) == address
+                        and (not retirement or not retirement.covered or
+                             (retirement.installed(s, current) and s.token_live() and recovery.route_stable(s)))
                         and policy.flow_grant(current, saved, s.cfg, s._cfg_stamp, s.clock()) == grant)
 
             try:

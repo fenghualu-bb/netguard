@@ -48,7 +48,8 @@ class Lab:
             patching(patch.object(held_sockets, "_sockets", side_effect=self.socket))
             patching(patch.object(held_sockets, "_gone", side_effect=lambda r: r["pid"] not in self.tab))
             original = held_sockets.before_release
-            patching(patch.object(held_sockets, "before_release", side_effect=lambda m, **_: original(m, seconds=0)))
+            patching(patch.object(held_sockets, "before_release",
+                                  side_effect=lambda m, **kw: original(m, **dict(kw, seconds=0))))
             tc = unittest.TestCase()
             self.stack.callback(tc.doCleanups)
             self.s, self.pf, self.p, self.c, *_ = make_service(

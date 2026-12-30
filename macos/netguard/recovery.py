@@ -12,7 +12,7 @@ from . import direct, events, policy, recheck, state as snapshots, strict, util
 
 
 def clear_wait(guard):
-    for key in ("session_wait", "session_detail", "session_blockers"):
+    for key in ("session_wait", "session_detail", "session_blockers", "session_half_closed"):
         guard.pop(key, None)
 
 
@@ -200,7 +200,7 @@ def progress(svc, state, guard, req):
     return True
 
 
-def prepare(svc, state, guard, obs, req, enrolled):
+def prepare(svc, state, guard, obs, req, enrolled, *, retirement=None):
     """The original PF isolation must still be installed throughout this step."""
     from . import held_sockets
     from .service import UserError
@@ -251,7 +251,7 @@ def prepare(svc, state, guard, obs, req, enrolled):
         raise UserError("会话暂停中断")
     try:
         if svc.sessions.pending():
-            retired = held_sockets.prepare(svc.sessions.manager())
+            retired = held_sockets.prepare(svc.sessions.manager(), retirement=retirement)
             if retired:
                 note(guard, "session_network", "已确认退出 %d 个旧网络助手" % retired, retired=retired)
     except held_sockets.Waiting as exc:
@@ -270,6 +270,15 @@ def prepare(svc, state, guard, obs, req, enrolled):
         note(guard, "transport_waiting", guard["session_note"])
         snapshots.commit(state, guard)
         raise UserError(text)
+    if retirement is not None:
+        try:
+            retirement.confirm(svc, state, queues)
+        except held_sockets.Waiting as exc:
+            svc.sessions.waiting(state, guard, exc)
+            raise UserError(str(exc)) from None
+        if retirement.covered and not svc.sessions.validate(
+                state, guard, dict(svc.integrity(state), token_live=svc.token_live())):
+            raise UserError("未能重新确认半关闭连接已隔离")
     if not valid():
         raise UserError("检查连接队列时保护条件变化")
     # Keep the OLDER measurement timestamp. No new TTL for this handoff.

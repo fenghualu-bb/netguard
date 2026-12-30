@@ -26,6 +26,14 @@ def _groups(held, guard, uid):
         if uid and row["uid"] == uid == row["ruid"]:
             families[row["family"]].append(row)
     blocked = guard.get("session_blockers", [])
+    if not isinstance(blocked, list) or any(
+            not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key) for key in blocked):
+        raise freeze.Error("无法核实旧连接名单")
+    # Authentication may outlast a recheck. Bind the confirmation to the
+    # observed blockers, including changes within a still-blocked group,
+    # without invalidating it for a routine resample or a different FD order.
+    evidence = [sorted(blocked), guard.get("session_half_closed") is True,
+                guard.get("session_wait"), guard.get("session_detail"), guard.get("session_risk")]
     for group in sorted(families.values(), key=lambda seq: min(r["start"] for r in seq)):
         rows = sorted(group, key=lambda r: r["pid"])
         units = defaultdict(list)
@@ -40,7 +48,7 @@ def _groups(held, guard, uid):
         for scope, subset in options:
             # A confirmation is invalid after any change to the family,
             # incident or console user, even if the displayed count is equal.
-            value = [guard["triggers"], guard["since"], uid, scope, rows, [r["pid"] for r in subset]]
+            value = [guard["triggers"], guard["since"], uid, scope, rows, [r["pid"] for r in subset], evidence]
             ticket = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
             yield dict(ticket=ticket, kind=scope, count=len(subset), late=rows[0]["late"],
                        started=min(r["start"][0] for r in subset),
