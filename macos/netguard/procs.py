@@ -230,6 +230,13 @@ def _same_zombie(row, *, was_running=False):
                         return False
                     reads += 1
                     final_read = reads >= 4096 or time.monotonic() >= until
+                    if not final_read and reads % 8 == 0:
+                        # A busy reader can compete with the very worker
+                        # whose death it is trying to prove. Give up the
+                        # CPU without sleeping or resetting the deadline.
+                        # Only a fresh kernel record can prove departure.
+                        os.sched_yield()
+                        final_read = time.monotonic() >= until
                     continue
             attempt += 1
             if attempt == EXIT_SAMPLES:

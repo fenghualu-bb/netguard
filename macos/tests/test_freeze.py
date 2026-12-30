@@ -200,6 +200,22 @@ class TemporaryHold(unittest.TestCase):
         self.assertEqual(call.call_count, 194)
         self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
 
+    def test_yield_never_resets_deadline_or_proves_worker_death(self):
+        call, info = self._unreadable_child()
+        lookup = call.side_effect
+        for phase in (procs.SRUN, procs.SSTOP, procs.SZOMB):
+            call.reset_mock()
+            def boundary(*args):
+                info.status = phase if call.call_count == 9 else procs.SRUN
+                return lookup(*args)
+            call.side_effect = boundary
+            with patch.object(procs.os, "sched_yield") as give_up, \
+                    patch.object(procs.time, "monotonic", side_effect=[1.] * 9 + [1.002]), \
+                    patch.object(procs.time, "sleep", side_effect=AssertionError("live task wait")):
+                self.assertEqual(procs.exited_while_held(self.rows[12]), phase == procs.SZOMB)
+            give_up.assert_called_once_with()
+            self.assertEqual(call.call_count, 9)
+
     def test_sample_once_at_deadline_never_accepts_a_running_or_repaused_task(self):
         call, info = self._unreadable_child()
         lookup = call.side_effect

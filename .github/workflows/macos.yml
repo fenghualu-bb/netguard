@@ -23,7 +23,7 @@ jobs:
       matrix:
         os: >-
           ${{ github.ref == 'refs/heads/codex/exit-20261231' &&
-              fromJSON('["macos-26","macos-15-intel"]') ||
+              fromJSON('["macos-15","macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
                github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
                (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
@@ -110,10 +110,10 @@ jobs:
       # One arm64 guest runs all four stages against the same checkout.
       # The PF install is last; all preceding tests require a clean system.
       - name: Verify Apple silicon guest architecture
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-26'
+        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
         run: test "$(uname -m)" = arm64
       - name: Exercise transport failures and an exit mismatch before any daemon is installed
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-26'
+        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
@@ -130,12 +130,12 @@ jobs:
           echo 'PASS ordinary HTTPS before and after session tests'
           exit "$result"
       - name: Verify signed CLI and exercise receiver-side decisions against loopback
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-26'
+        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash macos/ci/test-cli-peer.sh
       - name: Install, probe, rollback, boot re-apply, recover, uninstall
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-26'
+        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: sudo -E bash macos/ci/integration.sh
