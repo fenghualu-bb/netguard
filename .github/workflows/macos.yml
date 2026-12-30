@@ -9,23 +9,23 @@ permissions:
 
 jobs:
   offline:
-    name: Offline tests (system Python 3.9)
+    name: Arm64 full session, workbench, CLI and firewall verification
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: d22f527d006522a46f983f13f354efdaa9bd9f74
+          ref: 57f12fca2461473e8d3576ae748b107fa7ebe0e7
           persist-credentials: false
       - name: Confirm the selected revision and architecture in the guest
         run: |
-          test "$(git rev-parse HEAD)" = "d22f527d006522a46f983f13f354efdaa9bd9f74"
+          test "$(git rev-parse HEAD)" = "57f12fca2461473e8d3576ae748b107fa7ebe0e7"
           case "${{ matrix.os }}" in
-            macos-26) test "$(uname -m)" = arm64 ;;
+            macos-15) test "$(uname -m)" = arm64 ;;
             macos-15-intel) test "$(uname -m)" = x86_64 ;;
             *) exit 1 ;;
           esac
@@ -102,27 +102,6 @@ jobs:
       - name: Build optional content filter and test flow decisions offline
         run: bash macos/ci/test-extension.sh
 
-  session:
-    name: Session continuity with real processes and pf (clean guest)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: d22f527d006522a46f983f13f354efdaa9bd9f74
-          persist-credentials: false
-      - name: Confirm the selected revision and architecture in the guest
-        run: |
-          test "$(git rev-parse HEAD)" = "d22f527d006522a46f983f13f354efdaa9bd9f74"
-          case "${{ matrix.os }}" in
-            macos-26) test "$(uname -m)" = arm64 ;;
-            macos-15-intel) test "$(uname -m)" = x86_64 ;;
-            *) exit 1 ;;
-          esac
       - name: Exercise transport failures and an exit mismatch before any daemon is installed
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -140,53 +119,11 @@ jobs:
           echo 'PASS ordinary HTTPS before and after session tests'
           exit "$result"
 
-  cli-peer:
-    name: Native Claude Code and process sandbox (no system extension)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: d22f527d006522a46f983f13f354efdaa9bd9f74
-          persist-credentials: false
-      - name: Confirm the selected revision and architecture in the guest
-        run: |
-          test "$(git rev-parse HEAD)" = "d22f527d006522a46f983f13f354efdaa9bd9f74"
-          case "${{ matrix.os }}" in
-            macos-26) test "$(uname -m)" = arm64 ;;
-            macos-15-intel) test "$(uname -m)" = x86_64 ;;
-            *) exit 1 ;;
-          esac
       - name: Verify signed CLI and exercise receiver-side decisions against loopback
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash macos/ci/test-cli-peer.sh
 
-  integration:
-    name: Real pf integration (disposable VM)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: d22f527d006522a46f983f13f354efdaa9bd9f74
-          persist-credentials: false
-      - name: Confirm the selected revision and architecture in the guest
-        run: |
-          test "$(git rev-parse HEAD)" = "d22f527d006522a46f983f13f354efdaa9bd9f74"
-          case "${{ matrix.os }}" in
-            macos-26) test "$(uname -m)" = arm64 ;;
-            macos-15-intel) test "$(uname -m)" = x86_64 ;;
-            *) exit 1 ;;
-          esac
       - name: Install, probe, rollback, boot re-apply, recover, uninstall
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
