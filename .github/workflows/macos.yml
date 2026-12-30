@@ -103,6 +103,8 @@ jobs:
           xcrun swiftc -swift-version 5 -parse-as-library -DNETGUARD_UI_TESTS -target "$(uname -m)-apple-macos13.0" \
             -o /tmp/NetGuardStatusTests macos/app/NetGuardApp.swift macos/tests/StatusTests.swift -framework AppKit -framework SwiftUI
           /tmp/NetGuardStatusTests --guest-panels
+          set -o pipefail
+          /usr/bin/python3 -IB macos/ci/status_interchange.py | /tmp/NetGuardStatusTests --interchange
       - name: Build optional content filter and test flow decisions offline
         run: bash macos/ci/test-extension.sh
 

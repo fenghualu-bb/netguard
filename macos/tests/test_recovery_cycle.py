@@ -214,6 +214,36 @@ class RecoveryCycle(unittest.TestCase):
             self.assertEqual(lab.marked(signal.SIGCONT), [10, 13, 14])
             self.assertTrue(lab.grant())
 
+    def test_cli_status_drops_old_summary_as_soon_as_any_blocker_exits(self):
+        for multiple in (False, True):
+            with self.subTest(multiple=multiple), Lab(10, 11, 12, 13, 14, 15, 16) as lab:
+                lab.live.add(12)
+                if multiple:
+                    lab.live.add(13)
+                lab.trigger()
+                with self.assertRaises(service.UserError):
+                    lab.release()
+                before = lab.controller().write_status()
+                self.assertIn("内置 Code", before["session_wait_reason"])
+                target = next(a for a in before["session_choices"] if a["kind"] == "embedded")
+                session_actions.close(lab.controller(), target["ticket"], quiet)
+                immediate = lab.controller().write_status()
+                self.assertEqual(immediate["session_count"], 4)
+                self.assertNotIn("session_wait_reason", immediate)
+                self.assertIn("暂停名单已变化", immediate["session_note"])
+                self.assertEqual(immediate["session_stage"], "recheck")
+                self.assertEqual(immediate["session_until"], before["session_until"])
+                lab.blocked()
+                lab.advance()
+                if multiple:
+                    lab.blocked()
+                    self.assertIn("独立 Code", lab.status()["session_wait_reason"])
+                    self.assertNotIn("内置 Code", lab.status()["session_wait_reason"])
+                    lab.live.clear()
+                    lab.advance()
+                self.assertTrue(lab.grant())
+                self.assertEqual(lab.marked(signal.SIGKILL), [12, 15])
+
     def test_close_scope_requires_current_console_identity_and_exact_family(self):
         with Lab(10, 12, 13, 16) as lab:
             lab.trigger()

@@ -107,8 +107,8 @@ def run(root, runner):
                 from types import SimpleNamespace
                 user = SimpleNamespace(console_user=lambda: ("runner", runner.pw_uid))
                 guard = dict(triggers=42, since=1200)
-                n, choices = session_actions.describe(manager, user, guard)
-                assert n == len(choices) == 1 and choices[0]["kind"] == "cli"
+                n, choices, complete = session_actions.describe(manager, user, guard)
+                assert complete and n == len(choices) == 1 and choices[0]["kind"] == "cli"
                 data = session_actions._close(manager, user, guard, choices[0]["ticket"])
                 assert child.wait(timeout=4) == -signal.SIGKILL
                 assert data["sent"] == data["exited"] == 1 and not data["pending"] and not manager.pending()

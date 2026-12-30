@@ -244,7 +244,7 @@ class Sessions:
         if guard.get("session_stage"):
             result["session_stage"] = guard["session_stage"]
         try:
-            count, choices = session_actions.describe(self.manager(), self.svc.probes, guard)
+            count, choices, complete = session_actions.describe(self.manager(), self.svc.probes, guard)
             result["session_count"] = count
         except (freeze.Error, OSError):
             result["session_note"] = "无法核实暂停名单，继续保持隔离"
@@ -254,7 +254,13 @@ class Sessions:
                 and integ.get("token_live")):
             result["session_choices"] = choices
             wait = guard.get("session_wait")
-            if count and isinstance(wait, str) and wait in held_sockets.WAIT and not result.get("session_risk"):
+            if wait and not complete and not result.get("session_risk"):
+                # Display only. A disappearing owner never authorizes release.
+                pending = bool(result.get("session_until"))
+                result["session_stage"] = "recheck" if pending else "verify"
+                result.setdefault("session_note", "暂停名单已变化，保持隔离。" +
+                                  ("后台将重新核验剩余连接。" if pending else "请重新核验。"))
+            elif count and isinstance(wait, str) and wait in held_sockets.WAIT and not result.get("session_risk"):
                 reason = guard.get("session_detail") or held_sockets.WAIT[wait]
                 result.update(session_waiting=True, session_wait_reason=reason)
         return result

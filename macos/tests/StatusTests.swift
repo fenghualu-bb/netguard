@@ -173,7 +173,45 @@ struct StatusTests {
         }
     }
 
+    @MainActor static func checkInterchange() throws {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        let cases = try JSONDecoder().decode([String: NGStatus].self, from: data)
+        let model = Model(monitor:false)
+        func check(_ name:String, _ test:(NGStatus)->Bool) {
+            guard let s = cases[name] else {exit(3)}
+            model.status = s
+            let valid = test(s)
+            print(name, model.badge, model.sessionChoices.count, model.heldCount ?? -1, "ok", valid)
+            precondition(valid, "Unexpected recovery status during " + name)
+        }
+        check("hold") { s in
+            s.phase == "isolated" && s.sessionCount == 8 && !model.canLaunchClaude &&
+            model.sessionChoices.count==4 && model.heldCount==8 && s.build==17
+        }
+        check("wait") { s in
+            s.phase == "isolated" && model.sessionRecovery == .waiting &&
+            model.sessionChoices.first?.kind=="embedded" && model.sessionChoices.first?.count==2 &&
+            model.sessionChoices.first?.blocked==true && model.sessionChoices.first?.title.contains("内置 Code")==true &&
+            s.sessionAttempts==1 && model.recoveryInFlight && !model.canLaunchClaude
+        }
+        check("after-close") { s in
+            s.phase == "isolated" && s.flow_authorized == false && model.heldCount == 6 &&
+            model.sessionChoices.count == 3 && s.sessionWaitReason == nil &&
+            model.sessionRecovery == .checking && model.resolution.contains("暂停名单已变化") &&
+            !model.canLaunchClaude
+        }
+        check("ready") { s in
+            s.phase == "protected" && s.flow_authorized==true && model.sessionChoices.isEmpty &&
+            model.heldCount==nil && !model.recoveryInFlight && model.overall == .ok
+        }
+        check("new-risk") { s in
+            s.phase=="isolated" && s.sessionRisk != nil && model.sessionRecovery == nil &&
+            !model.headline.contains("旧连接仍在") && model.headline.contains("不符") && !model.canLaunchClaude
+        }
+    }
+
     @MainActor static func main() throws {
+        if CommandLine.arguments.contains("--interchange") { return try checkInterchange() }
         if CommandLine.arguments.contains("--guest-panels") { AppDelegate.testGuestPanels() }
         checkHostNotices()
         checkAdminInvocations()

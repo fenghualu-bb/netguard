@@ -56,7 +56,12 @@ def describe(manager, probe, guard):
     rows = manager.snapshot()
     choices = [item for item, _ in _groups(rows, guard, _console(probe))]
     choices.sort(key=lambda item: (not item["blocked"], item["count"], item["started"], item["ticket"]))
-    return len(rows), choices
+    # A CLI can publish the new count before the next sampler tick.
+    # Never associate the previous aggregate reason with a different
+    # cohort, even when one of several original blockers is still alive.
+    present = {block_key(row) for row in rows.values() if row.get("family")}
+    complete = all(key in present for key in guard.get("session_blockers", []))
+    return len(rows), choices, complete
 
 
 def _close(manager, probe, guard, ticket):
