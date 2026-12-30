@@ -105,7 +105,7 @@ def main():
     src = Path(__file__).resolve().parents[1]
     assert src == Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "macos"
     sys.path.insert(0, str(src))
-    from netguard import claude, config, paths, pfrules, procs, quick, service, state, strict
+    from netguard import claude, config, paths, pfrules, procs, quick, recovery, service, state, strict
     sys.path.insert(0, str(src / "tests"))
     import fakes
 
@@ -131,7 +131,7 @@ def main():
         alternate = "203.0.113.14"
         svc, _, pr, clock, _, _ = fakes.make_service(
             case, whitelist=[target, alternate], proxy_down="block", exit_check="claude",
-            require_claudeguard=False, require_global_mode=True, claude_cleanup="desktop",
+            require_claudeguard=False, require_global_mode=True, claude_cleanup="full",
             claude_app_paths=[str(root / "Claude.app")])
         sys.path.insert(0, str(src / "ci"))
         import held_sockets_vm
@@ -171,6 +171,23 @@ def main():
         base = pf.anchor_rules()
         assert "ng_block_all" in base and "ng_claude" not in base
         check_alive()
+        previous = state.read_with_grant()[2]
+        before = config.load()
+        assert previous and before["claude_cleanup"] == "full"
+        svc.set_cleanup("desktop", out=lambda *_: None)
+        assert config.load() == dict(before, claude_cleanup="desktop")
+        svc = service.Service(pf=pf, probes=pr, clock=clock, notifier=lambda *_: None, sleeper=clock.advance,
+                              engine=claude.Engine(config.load(), snapshot=snapshot))
+        stack.enter_context(patch.object(svc, "update_summary", return_value=None))
+        recovery.restart(svc)
+        clock.advance(4)
+        svc.tick()
+        fresh = state.read_with_grant()[2]
+        assert fresh and fresh["verified"] > previous["verified"] and fresh["config"] != previous["config"]
+        assert pf.anchor_rules() == base and strict.target(svc.cfg) == target and svc.token_live()
+        check_alive()
+        assert all(procs.stopped_if_same(row) is False for row in identities.values())
+        print("PASS warm restart with fresh grant, same PF, enrolled target and live identities")
         import route_continuity_vm
         route_continuity_vm.run(svc, pr, clock, check_alive, identities)
 

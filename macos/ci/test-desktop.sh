@@ -44,5 +44,8 @@ hdiutil detach "$tmp/disk" >/dev/null
 test -x /Applications/FlClash.app/Contents/MacOS/FlClashCore
 echo 'PASS FlClash 0.9.5 official disk image digest'
 if [ "${1:-}" = --packages-only ]; then exit 0; fi
+if [ "${GITHUB_REF:-}" = refs/heads/codex/recovery-20261230 ]; then
+    sudo -E /usr/bin/python3 -IB ci/sealed_tun.py
+fi
 /usr/bin/python3 -IB ci/desktop.py
 echo 'Partial test only. Independent proxy egress and protected TUN loss remain untested.' >> "$GITHUB_STEP_SUMMARY"

@@ -196,6 +196,14 @@ def _response(tls, deadline):
         raise Unverified("未收到完整的隧道结果") from None
 
 
+def _system_context():
+    # No ambient CA overrides, key logs, cookies, redirects or client identity.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    return context
+
+
 def measure(svc, state, obs):
     """Only the production probe calls this. No proxy, cookie or OS DNS fallback."""
     p, cfg = svc.probes, svc.cfg
@@ -212,10 +220,7 @@ def measure(svc, state, obs):
                 and not svc.foreign_permits(tunnel=state["iso_tun"])
                 and strict.target(cfg) == obs["claude_egress"] and not strict.required())
 
-    # No ambient CA overrides, key logs, cookies, redirects or client identity.
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    context = _system_context()
     with channel(svc.pf, cfg, state, p, dst, valid) as raw:
         try:
             result = _trace(raw, dst, context)

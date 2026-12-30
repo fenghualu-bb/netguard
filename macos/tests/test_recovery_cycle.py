@@ -160,6 +160,29 @@ class Lab:
 
 
 class RecoveryCycle(unittest.TestCase):
+    def test_warm_daemon_rechecks_stamp_without_clearing_target_or_touching_desktop(self):
+        with Lab(10, 11, 16) as lab:
+            lab.s.set_cleanup("full", out=quiet)
+            lab.advance()
+            self.assertTrue(lab.grant())
+            base = lab.pf.anchor_text
+            st, guard, old = state.read_with_grant()
+            before = config.load()
+            lab.s.set_cleanup("desktop", out=quiet)
+            self.assertEqual(config.load(), dict(before, claude_cleanup="desktop"))
+            lab.s = lab.controller()
+            recovery.restart(lab.s)
+            self.assertNotEqual(old, policy.flow_grant(st, guard, lab.s.cfg, lab.s._cfg_stamp, lab.c()))
+            self.assertEqual(strict.target(lab.s.cfg), PIN)
+            lab.advance()
+            self.assertTrue(lab.grant())
+            self.assertEqual(lab.pf.anchor_text, base)
+            self.assertFalse(lab.signals)
+            lab.trigger()
+            lab.resume()
+            self.assertEqual(set(lab.marked(signal.SIGCONT)), {10, 11})
+            self.assertFalse(lab.marked(signal.SIGKILL))
+
     def test_select_embedded_only_and_do_not_restart_or_kill_other_families(self):
         with Lab(10, 11, 12, 13, 14, 16, 20) as lab:
             lab.live.update({11, 12})

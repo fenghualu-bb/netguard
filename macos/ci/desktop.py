@@ -319,6 +319,20 @@ def exercise(core, port, pid, upstream, tmp):
         print('PASS guest proxy HTTPS after restart')
         mark('real daemon, unverified launch refusal, forced non-whitelisted egress')
         require(private_run(['sudo', 'bash', 'install.sh', '--ci', '--no-app'], 120).returncode == 0, 'install')
+        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/recovery-20261230':
+            mark('desktop-only cleanup and warm restart of the guest daemon')
+            original = procs.current(app.pid)
+            require(original and procs.stopped_if_same(original) is False, 'Desktop missing before restart')
+            require(private_run(['sudo', NG, 'cleanup', 'desktop']).returncode == 0, 'narrow cleanup')
+            require(json.loads((ROOT / 'config.json').read_text())['claude_cleanup'] == 'desktop',
+                    'wrong cleanup policy')
+            require(private_run(['sudo', '/bin/launchctl', 'kickstart', '-k',
+                                 'system/com.netguard.daemon']).returncode == 0, 'warm restart')
+            before_cpu = user_cpu(app.pid)
+            wait(lambda: procs.stopped_if_same(original) is False and user_cpu(app.pid) > before_cpu,
+                 12, 'Desktop failed to continue after daemon restart')
+            require(app.poll() is None and procs.current(app.pid) == original, 'Desktop replaced by restart')
+            print('PASS signed Desktop identity and CPU progress across cleanup change and daemon restart')
         # No GUARD overrides, no artificial grant. With a nonmatching documentation address
         # the next real ordinary egress observation must trigger a lockdown.
         require(app.poll() is None, 'app still live before mismatch')
