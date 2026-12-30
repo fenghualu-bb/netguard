@@ -18,6 +18,7 @@ import time
 from . import paths, util
 
 PROC_PIDTBSDINFO = 3
+SRUN = 2
 SSTOP = 4          # sys/proc.h
 SZOMB = 5
 PROC_FLAG_TRACED = 2   # sys/proc_info.h
@@ -205,6 +206,7 @@ def _same_zombie(row, *, was_running=False):
         # Only an irrevocable exit can be followed through the normal
         # bounded wait. A second stop does not undo an observed wake.
         until = time.monotonic() + .001 if was_running else 0
+        final_read = False
         reads = attempt = 0
         while attempt < EXIT_SAMPLES:
             size = lib.proc_pidinfo(row["pid"], PROC_PIDTBSDINFO, 1,
@@ -220,9 +222,14 @@ def _same_zombie(row, *, was_running=False):
                 if was_running and info.status == SSTOP:
                     return False
                 if was_running and not info.flags & PROC_FLAG_INEXIT:
-                    reads += 1
-                    if reads >= 96 or time.monotonic() >= until:
+                    # A count of syscalls is not a clock. On a fast host 96
+                    # reads can finish before the dying worker runs at all.
+                    # Keep the 1 ms bound. Sample once at the boundary, in
+                    # case this thread was descheduled after the last read.
+                    if info.status != SRUN or final_read:
                         return False
+                    reads += 1
+                    final_read = reads >= 4096 or time.monotonic() >= until
                     continue
             attempt += 1
             if attempt == EXIT_SAMPLES:

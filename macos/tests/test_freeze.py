@@ -183,6 +183,39 @@ class TemporaryHold(unittest.TestCase):
         self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
         self.assertFalse(self.h.pending())
 
+    def test_fast_kernel_reads_do_not_shorten_the_existing_exit_check(self):
+        call, info = self._unreadable_child()
+        self._patch(procs, "current", side_effect=lambda pid, **_: self.rows.get(pid))
+        self.rows[12]["stopped"] = False
+        lookup = call.side_effect
+
+        def delayed(*args):
+            info.status = procs.SZOMB if call.call_count == 194 else procs.SRUN
+            info.flags = procs.PROC_FLAG_INEXIT if call.call_count == 193 else 0
+            return lookup(*args)
+
+        call.side_effect = delayed
+        with patch.object(procs.time, "monotonic", return_value=3.0):
+            self.assertEqual(self.h.resume(lambda: True), 3)
+        self.assertEqual(call.call_count, 194)
+        self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
+
+    def test_sample_once_at_deadline_never_accepts_a_running_or_repaused_task(self):
+        call, info = self._unreadable_child()
+        lookup = call.side_effect
+        for phase in (procs.SRUN, procs.SSTOP, procs.SZOMB):
+            call.reset_mock()
+
+            def boundary(*args):
+                info.status = phase if call.call_count == 2 else procs.SRUN
+                return lookup(*args)
+
+            call.side_effect = boundary
+            with patch.object(procs.time, "monotonic", side_effect=[1.0, 1.002]), \
+                    patch.object(procs.time, "sleep", side_effect=AssertionError("live task wait")):
+                self.assertEqual(procs.exited_while_held(self.rows[12]), phase == procs.SZOMB)
+            self.assertEqual(call.call_count, 2)
+
     def test_unexpected_run_must_not_become_a_stop_or_permission(self):
         call, info = self._unreadable_child()
         self._patch(procs, "current", side_effect=lambda pid, **_: self.rows.get(pid))

@@ -23,14 +23,14 @@ jobs:
       matrix:
         os: >-
           ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
-              fromJSON('["macos-15","macos-15-intel"]') ||
+              fromJSON('["macos-26","macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
                github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
                (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
                 github.ref != 'refs/heads/codex/single-egress-hold-20261226')) &&
                fromJSON('["macos-15-intel"]') || fromJSON('["macos-15"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
@@ -107,6 +107,38 @@ jobs:
           /usr/bin/python3 -IB macos/ci/status_interchange.py | /tmp/NetGuardStatusTests --interchange
       - name: Build optional content filter and test flow decisions offline
         run: bash macos/ci/test-extension.sh
+      # One arm64 guest runs all four stages against the same checkout.
+      # The PF install is last; all preceding tests require a clean system.
+      - name: Verify Apple silicon guest architecture
+        if: github.ref == 'refs/heads/codex/restore-20261231' && matrix.os == 'macos-26'
+        run: test "$(uname -m)" = arm64
+      - name: Exercise transport failures and an exit mismatch before any daemon is installed
+        if: github.ref == 'refs/heads/codex/restore-20261231' && matrix.os == 'macos-26'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          online() { /usr/bin/curl -q -fsS --retry 1 -m 15 https://www.apple.com/library/test/success.html | grep -q Success; }
+          online
+          result=0
+          sudo -E /usr/bin/python3 -IB macos/ci/test-flow-cut.py || result=1
+          online
+          sudo -E /usr/bin/python3 -IB macos/ci/browser_hold.py || result=1
+          online
+          sudo -E /usr/bin/python3 -IB macos/ci/session_continuity.py || result=1
+          online
+          echo 'PASS ordinary HTTPS before and after session tests'
+          exit "$result"
+      - name: Verify signed CLI and exercise receiver-side decisions against loopback
+        if: github.ref == 'refs/heads/codex/restore-20261231' && matrix.os == 'macos-26'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash macos/ci/test-cli-peer.sh
+      - name: Install, probe, rollback, boot re-apply, recover, uninstall
+        if: github.ref == 'refs/heads/codex/restore-20261231' && matrix.os == 'macos-26'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: sudo -E bash macos/ci/integration.sh
 
   session:
     name: Session continuity with real processes and pf (clean guest)
@@ -115,7 +147,7 @@ jobs:
       matrix:
         os: >-
           ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
-              fromJSON('["macos-15","macos-15-intel"]') ||
+              fromJSON('["macos-15-intel"]') ||
               github.ref == 'refs/heads/codex/clock-acceptance-20261229' &&
               fromJSON('["macos-15","macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-arm-20261228' ||
@@ -151,7 +183,7 @@ jobs:
       matrix:
         os: >-
           ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
-              fromJSON('["macos-15","macos-15-intel"]') ||
+              fromJSON('["macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-arm-20261228' ||
                github.ref == 'refs/heads/codex/single-egress-compatible-20261223' ||
                github.ref == 'refs/heads/codex/single-egress-hold-20261226') &&
@@ -218,13 +250,12 @@ jobs:
 
   integration:
     name: Real pf integration (disposable VM)
-    needs: offline
     strategy:
       fail-fast: false
       matrix:
         os: >-
           ${{ github.ref == 'refs/heads/codex/restore-20261231' &&
-              fromJSON('["macos-15","macos-15-intel"]') ||
+              fromJSON('["macos-15-intel"]') ||
               (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
                github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
                (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&

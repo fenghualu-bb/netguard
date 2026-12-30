@@ -4,6 +4,7 @@ The parent test already supplied a compiled local stand-in and a relocated
 journal. Enumerate only this test's child process, never arbitrary PIDs.
 """
 from contextlib import ExitStack
+import ctypes
 import os
 from pathlib import Path
 import select
@@ -279,6 +280,22 @@ def _desktop(root, runner, inherited, peer, stack):
             assert procs.current(proc.pid) == window
         assert manager.hold() == 2 and held_sockets.prepare(manager) == 0
         assert procs.signal_if_same(rows[1], signal.SIGKILL) == 0
-        assert manager.resume(lambda: True) in (1, 2) and not manager.pending()
+        checks = []
+        try:
+            assert manager.resume(lambda: checks.append(True) is None) in (1, 2) and not manager.pending()
+        except Exception:
+            # Record only the phase after failure. Never retry, signal or
+            # turn a vanished record into a successful continuation.
+            print("Continuation refused", trial, "authorization checks", len(checks))
+            for name, row in zip(("parent", "worker"), rows):
+                info = procs._BSDInfo()
+                size = procs._libproc().proc_pidinfo(row["pid"], procs.PROC_PIDTBSDINFO, 1,
+                                                    ctypes.byref(info), ctypes.sizeof(info))
+                if (size == ctypes.sizeof(info) and info.pid == row["pid"]
+                        and (info.start_tvsec, info.start_tvusec) == row["start"]):
+                    print(name, "phase", info.status, "exiting", bool(info.flags & procs.PROC_FLAG_INEXIT))
+                else:
+                    print(name, "unconfirmed")
+            raise
     assert proc.wait(timeout=3) == 0
     print("PASS 96 worker exits at continuation boundary, same parent resumed and reaped every worker")
