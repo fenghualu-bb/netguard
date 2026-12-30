@@ -7,7 +7,6 @@ Automatic requests additionally require the original live TimeoutRecovery.
 """
 import hashlib
 import json
-import time
 
 from . import direct, events, policy, recheck, state as snapshots, strict, util
 
@@ -51,36 +50,56 @@ def request(svc, state, guard, obs, retry):
     if retry:
         start, timer = retry.started, retry.timer
     else:
-        start, timer = svc.clock(), time.monotonic()
-    guard["session_request"] = dict(start=start, timer=timer, path=direct.path_key(obs),
+        start, timer = svc.clock(), util.elapsed()
+    guard["session_request"] = dict(start=start, timer=timer, clock_source=util.CLOCK_SOURCE,
+                                    path=direct.path_key(obs),
                                     auto=bool(retry), basis=_basis(svc, state, guard))
     guard.pop("session_note", None)
     return guard["session_request"]
 
 
-def current(svc, state, guard, req, obs=None):
+def rejection(svc, state, guard, req, obs=None):
+    """A stable, non-sensitive reason for rejecting a pending request, or None."""
     from .session_hold import supported
-    if (not isinstance(req, dict) or set(req) != {"start", "timer", "path", "auto", "basis"}
-            or type(req["auto"]) is not bool or not req["path"]
-            or any(type(req[k]) not in (float, int) for k in ("start", "timer"))
-            or not 0 <= svc.clock() - req["start"] < recheck.WINDOW
-            or not 0 <= time.monotonic() - req["timer"] < recheck.WINDOW
-            or not svc._cfg_stamp or svc._cfg_stamp != svc._config_stamp() or svc._path_changed
-            or svc._watch_error or svc._process_error or svc._config_error or svc.sessions.broken
-            or (svc.sessions.repaired_at and req["timer"] <= svc.sessions.repaired_at)
+    # Never reinterpret an untagged, interpreter-relative timestamp on upgrade.
+    if not isinstance(req, dict) or req.get("clock_source") != util.CLOCK_SOURCE:
+        return "clock_source"
+    if (set(req) != {"start", "timer", "clock_source", "path", "auto", "basis"}
+            or type(req["auto"]) is not bool or not isinstance(req["path"], str) or not req["path"]
+            or any(type(req[k]) not in (float, int) or not 0 <= req[k] <= 2**53
+                   for k in ("start", "timer"))):
+        return "invalid_request"
+    try:
+        wall, elapsed = svc.clock() - req["start"], util.elapsed() - req["timer"]
+    except (OSError, ValueError, OverflowError, TypeError, AttributeError):
+        return "clock_invalid"
+    if not (wall >= 0 and elapsed >= 0):
+        return "clock_invalid"
+    if not (wall < recheck.WINDOW and elapsed < recheck.WINDOW):
+        return "expired"
+    if not svc._cfg_stamp or svc._cfg_stamp != svc._config_stamp() or svc._config_error:
+        return "configuration"
+    if svc._path_changed or (obs is not None and (direct.path_key(obs) != req["path"] or obs.get("path_changed"))):
+        return "path_changed"
+    if svc.sessions.repaired_at and req["timer"] <= svc.sessions.repaired_at:
+        return "journal_changed"
+    if (svc._watch_error or svc._process_error or svc.sessions.broken
             or not guard["lockdown"] or not guard["enabled"] or guard.get("check_error")
             or not state.get("session_hold") or not state.get("claude_block") or state.get("iso_unverified")
-            or not supported(svc, state) or req["basis"] != _basis(svc, state, guard)
-            or (obs is not None and (direct.path_key(obs) != req["path"] or obs.get("path_changed")))):
-        return False
+            or not supported(svc, state) or req["basis"] != _basis(svc, state, guard)):
+        return "isolation_changed"
     if req["auto"]:
         retry = svc._timeout_recovery
         if (not retry or not svc._recheck_current(retry) or not retry.isolated(state, guard)
-                or retry.path != req["path"] or retry.started != req["start"]
+                or retry.path != req["path"] or retry.started != req["start"] or retry.timer != req["timer"]
                 or (retry.transfer and not retry.transfer.consistent(retry.exit_ip))
                 or (retry.deadline_evidence and not retry.deadline_evidence.timeouts_only())):
-            return False
-    return True
+            return "automatic_evidence"
+    return None
+
+
+def current(svc, state, guard, req, obs=None):
+    return rejection(svc, state, guard, req, obs) is None
 
 
 def route_stable(svc):
@@ -118,13 +137,27 @@ def restart(svc):
             snapshots.commit(state, guard)
 
 
+_REASONS = {
+    "expired": "本次恢复申请已超过 %d 秒有效期" % recheck.WINDOW,
+    "clock_source": "恢复申请的计时来源已更换或无法确认",
+    "invalid_request": "恢复申请记录不完整",
+    "clock_invalid": "系统计时回退或无法读取",
+    "configuration": "保护配置已变化或无法核对",
+    "path_changed": "核验期间网络路径发生变化",
+    "journal_changed": "暂停名单已复原，原申请失效",
+    "isolation_changed": "隔离状态或保护条件发生变化",
+    "automatic_evidence": "自动复核所需的原始记录已失效",
+    "tunnel_invalid": "隧道核验出现异常",
+}
+
+
 def fail_closed(svc, state, guard, stage):
     # The normal watchdog remains active. Durably refuse release and undo
     # any attempted switch. Never reuse an earlier "clean" state.
     guard["session_stage"] = stage
     guard["manual_required"] = True
     guard["last_verified"] = 0
-    cancel(guard, "恢复条件变化，保持隔离，请重新核验")
+    cancel(guard, _REASONS.get(stage, "恢复条件变化") + "，保持隔离，请重新核验")
     note(guard, "release_refused", guard["session_note"], stage=stage)
     snapshots.commit(state, guard)
     svc._timeout_recovery = None
@@ -146,8 +179,9 @@ def reference_only(svc, state, guard, obs, findings):
 
 def progress(svc, state, guard, req):
     from .service import UserError
-    if not current(svc, state, guard, req) or not route_stable(svc):
-        fail_closed(svc, state, guard, "expired")
+    reason = rejection(svc, state, guard, req)
+    if reason or not route_stable(svc):
+        fail_closed(svc, state, guard, reason or "path_changed")
         return False
     retry = svc._timeout_recovery if req["auto"] else None
     try:
@@ -160,7 +194,7 @@ def progress(svc, state, guard, req):
             if retry:
                 retry.version = recheck.revision()
         elif guard.get("session_request"):
-            fail_closed(svc, state, guard, "rejected")
+            fail_closed(svc, state, guard, rejection(svc, state, guard, req) or "rejected")
         else:
             svc._timeout_recovery = None
     return True

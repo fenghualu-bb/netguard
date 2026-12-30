@@ -105,12 +105,41 @@ def main():
     src = Path(__file__).resolve().parents[1]
     assert src == Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "macos"
     sys.path.insert(0, str(src))
-    from netguard import claude, config, paths, pfrules, procs, quick, recovery, service, state, strict
+    from netguard import claude, config, paths, pfrules, procs, quick, recovery, service, state, strict, util
     sys.path.insert(0, str(src / "tests"))
     import fakes
 
     pf = pfrules.PF()
     assert Path(service.__file__).resolve() == src / "netguard/service.py"
+    if sys.argv[1:] == ["--controller"]:
+        # A real exec, not a fork or a second Service inside the sampler.
+        # Use only the guest's synthetic measurements, known children and test files.
+        data = json.load(sys.stdin)
+        with ExitStack() as stack:
+            case = unittest.TestCase()
+            stack.callback(case.doCleanups)
+            fakes.use_temp_root(case, data["root"])
+            cfg = config.load()
+            target = config.DEFAULTS["bypass_probe_targets"][0]
+            assert strict.target(cfg) == target and state.read()[1]["lockdown"]
+            assert "ng_claude" in pf.anchor_rules() and not state.read_with_grant()[2]
+            pr = fakes.FakeProbes(cfg)
+            pr.egress_ip = pr.claude_ip = pr.cg["ip"] = target
+            clock = fakes.Clock(data["now"])
+
+            def live_children():
+                rows = [procs.current(row["pid"]) for row in data["rows"]]
+                assert len(rows) == 3 and json.loads(json.dumps(rows)) == data["rows"]
+                assert all(r["ppid"] == os.getppid() and r["uid"] == runner.pw_uid for r in rows)
+                return rows
+
+            live_children()
+            ctl = service.Service(cfg=cfg, probes=pr, pf=pf, clock=clock, sleeper=clock.advance,
+                                  notifier=lambda *_: None, engine=claude.Engine(cfg, snapshot=live_children))
+            ctl.release(out=lambda *_: None, require_enrolled=True)
+            assert state.read()[1]["session_request"] and not state.read_with_grant()[2]
+        return
+    assert len(sys.argv) == 1
     assert not pf.anchor_rules().strip()
     def baseline():
         main = subprocess.check_output(["/sbin/pfctl", "-sr"], stderr=subprocess.DEVNULL)
@@ -118,6 +147,12 @@ def main():
         enabled = next(row.split()[1] for row in info.splitlines() if row.startswith(b"Status:"))
         return (main, enabled, Path("/etc/pf.conf").read_bytes(), Path("/etc/hosts").read_bytes())
 
+    # Reproduce a daemon older than an entire request window. No test client,
+    # rule or block is active during the wait.
+    from netguard import recheck
+    launched = util.elapsed()
+    time.sleep(recheck.WINDOW + 1)
+    assert util.elapsed() - launched >= recheck.WINDOW
     original = baseline()
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
@@ -260,9 +295,17 @@ def main():
         assert pf.anchor_rules() == deny_rules and not state.read_with_grant()[2]
         assert svc.read_guard()["triggers"] == triggers
         paused(True)
-        svc.release(out=lambda *_: None)
+        sent = util.elapsed()
+        subprocess.run([sys.executable, "-IB", __file__, "--controller"], check=True, timeout=25,
+                       text=True, input=json.dumps(dict(root=os.path.dirname(paths.STATE), now=clock(),
+                                                        rows=snapshot())))
         assert events.read()[-1]["type"] == "release_pending"
-        svc._resample = False  # Emulate a separate workbench release process.
+        snap, guard, grant = state.read_with_grant()
+        req = guard["session_request"]
+        assert sent <= req["timer"] <= util.elapsed() and recovery.current(svc, snap, guard, req)
+        assert not grant and pf.anchor_rules() == deny_rules
+        paused(True)
+        print("PASS fresh controller handed off to a sampler older than 90s with real PF and stopped clients")
         clock.advance(4)
         with patch.object(pr, "quick_trace", return_value=timeout) as veto_only:
             assert svc.fast_egress_due() and svc._fast_finding is None

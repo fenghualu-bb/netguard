@@ -5,10 +5,9 @@ watchdog may stop a stale client while a full inspection is blocked in I/O.
 Only the sampler can continue it, after a NEW committed, exact-exit TUN grant.
 """
 import threading
-import time
 
 from . import direct, events, flow_cut, freeze, held_sockets, policy, recovery, session_actions
-from . import state as snapshots, strict, util
+from . import recheck, state as snapshots, strict, util
 
 
 def supported(svc, state):
@@ -25,7 +24,6 @@ def expired_candidate(svc, state, guard, obs, findings):
     observed curl timeout since that grant qualifies for post-lock checks.
     No candidate crosses a daemon restart, a route event or an admin edit.
     """
-    from . import recheck
     origin = svc._last_origin
     now = svc.clock()
     if (not origin or not supported(svc, state) or not guard["enabled"] or state["claude_block"]
@@ -39,7 +37,7 @@ def expired_candidate(svc, state, guard, obs, findings):
             or not origin[0] or svc._config_stamp() != svc._cfg_stamp):
         return None
     return recheck.TimeoutRecovery(origin[0], strict.target(svc.cfg), svc._cfg_stamp, recheck.revision(),
-                                   guard["triggers"] + 1, now, time.monotonic(),
+                                   guard["triggers"] + 1, now, util.elapsed(),
                                    svc._isolation_failures, held=True)
 
 
@@ -73,7 +71,7 @@ class Sessions:
                     try:
                         observed = m.hold()
                         if getattr(m, "repaired", False) is True:
-                            self.repaired_at = time.monotonic()
+                            self.repaired_at = util.elapsed()
                             self.svc._timeout_recovery = None
                             self.svc._isolation_failures += 1
                             recovery.note(self.svc.read_guard(), "journal_restored",
@@ -232,7 +230,7 @@ class Sessions:
                       session_attempts=guard.get("session_attempts", 0))
         req = guard.get("session_request")
         if req and recovery.current(self.svc, state, guard, req):
-            result["session_until"] = int(req["start"] + 90)
+            result["session_until"] = int(req["start"] + recheck.WINDOW)
         if guard.get("session_risk"):
             codes = guard["session_risk"]
             if {"egress", "egress_claude", "exit_changed"}.intersection(codes):

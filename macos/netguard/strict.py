@@ -81,13 +81,11 @@ def mode(st):
 
 
 _ANY = object()
-_CLOCK_SOURCE = "clock_gettime_monotonic"
+_CLOCK_SOURCE = util.CLOCK_SOURCE
 
 
 def _lease_clock():
-    # On macOS system Python 3.9 monotonic() uses a per-interpreter
-    # epoch. Only persist a value with the same epoch in all processes.
-    return time.clock_gettime(time.CLOCK_MONOTONIC)
+    return util.elapsed()
 
 
 def current(rec, now):

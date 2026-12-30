@@ -234,11 +234,10 @@ class TimeoutRecovery(unittest.TestCase):
         self.assert_manual_only()
 
     def test_elapsed_monotonic_time_cannot_be_hidden_by_wall_clock(self):
-        with mock.patch.object(recheck, "time") as timer:
-            timer.monotonic.return_value = 0
+        with mock.patch.object(recheck.util, "elapsed", return_value=0) as timer:
             self.isolate()
             self.tick()
-            timer.monotonic.return_value = 91
+            timer.return_value = 91
             self.tick()
         self.assert_manual_only()
 

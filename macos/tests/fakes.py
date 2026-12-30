@@ -10,10 +10,15 @@ sys.path.insert(0, os.path.dirname(HERE))
 from netguard import config, paths  # noqa: E402
 
 
-def use_temp_root(testcase):
-    tmp = tempfile.TemporaryDirectory()
-    testcase.addCleanup(tmp.cleanup)
-    root = tmp.name
+def use_temp_root(testcase, root=None):
+    if root is None:
+        tmp = tempfile.TemporaryDirectory()
+        testcase.addCleanup(tmp.cleanup)
+        root = tmp.name
+    else:
+        # Only the disposable guest controller reopens a parent fixture.
+        assert os.stat(root).st_uid == os.geteuid() and os.path.basename(root).startswith("tmp")
+        assert os.path.realpath(root) != "/Library/NetGuard"
     for name, file in (("CONFIG", "config.json"), ("CONTINUITY", "desktop-continuity.enabled"),
                        ("STATE", "state.json"), ("GUARD", "guard.json"),
                        ("STATUS", "status.json"), ("EVENTS", "events.jsonl"), ("LOG", "netguard.log"),

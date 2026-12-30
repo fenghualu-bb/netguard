@@ -16,6 +16,15 @@ def now():
     return time.time()
 
 
+# macOS Python 3.9 gives time.monotonic() a process-local origin. Persist
+# only elapsed time from this system clock, together with its clock source.
+CLOCK_SOURCE = "clock_gettime_monotonic"
+
+
+def elapsed():
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
 def run(args, input=None, timeout=15, env=None):
     """Run a fixed argv (never a shell string). Returns CompletedProcess; never raises on rc."""
     base = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C"}

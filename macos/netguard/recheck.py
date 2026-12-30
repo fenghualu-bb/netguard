@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import os
 import time
 
-from . import direct, paths, policy
+from . import direct, paths, policy, util
 
 WINDOW = 90  # seconds spent *isolated*, never extra time to use an old grant
 
@@ -26,7 +26,7 @@ class TimeoutRecovery:
     version: tuple
     trigger: int
     started: float
-    timer: float
+    timer: float  # util.elapsed(), from initial capture through the daemon handoff
     failures: int
     first: float = None
     transfer: object = None  # Only the live sampler may evaluate the original transfer evidence.
@@ -44,10 +44,10 @@ class TimeoutRecovery:
                 or (policy.direct_on(state) and not direct.recovered(state["direct_check"], obs))):
             return None
         return cls(path, obs["claude_egress"], stamp, version, guard["triggers"] + 1,
-                   now, time.monotonic(), failures)
+                   now, util.elapsed(), failures)
 
     def within(self, now, seconds=WINDOW):
-        return 0 <= now - self.started < seconds and 0 <= time.monotonic() - self.timer < seconds
+        return 0 <= now - self.started < seconds and 0 <= util.elapsed() - self.timer < seconds
 
     def current(self, stamp, now):
         return bool(self.stamp == stamp and self.version and self.version == revision() and self.within(now))
@@ -109,7 +109,7 @@ class SessionReview:
         now = self.clock()
         if not self.candidate.within(now, REVIEW_SECONDS):
             return 0
-        return min(self.until - now, self.deadline - time.monotonic())
+        return min(self.until - now, self.deadline - util.elapsed())
 
     def measure(self, obs):
         import queue
@@ -127,15 +127,19 @@ class SessionReview:
         # parallel. Every launched request must finish without a veto.
         reserve = .75
         deadline = self.deadline - reserve
-        second_at = time.monotonic() + SECOND_TRACE_AFTER
+        # quick_trace takes a process-local deadline. Convert exactly once
+        # for the entire round. Read the local clock first so scheduling can
+        # only shorten the window. All results still face the shared deadline.
+        local_deadline = time.monotonic() + (deadline - util.elapsed())
+        second_at = util.elapsed() + SECOND_TRACE_AFTER
         rounds = []
 
         def trace(stop):
             try:
-                sample = self.probes.quick_trace(self.cfg["claude_check_url"], obs["tun"], deadline, stop)
+                sample = self.probes.quick_trace(self.cfg["claude_check_url"], obs["tun"], local_deadline, stop)
             except Exception:
                 sample = quick.Sample(changed=True, reason="复核出错")
-            results.put(("claude", sample, time.monotonic()))
+            results.put(("claude", sample, util.elapsed()))
 
         def launch(http1):
             stop = quick.Round(http1=http1)
@@ -166,7 +170,7 @@ class SessionReview:
                     if not self.valid():
                         self.interrupted = True
                         break
-                    if len(rounds) == 1 and results.empty() and second_at <= time.monotonic() < deadline - 1:
+                    if len(rounds) == 1 and results.empty() and second_at <= util.elapsed() < deadline - 1:
                         launch(False)
                     continue
                 if kind == "ordinary":

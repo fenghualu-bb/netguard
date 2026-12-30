@@ -1104,7 +1104,7 @@ class Service:
         finally:
             state.pop("timeout_review_until", None)
             row["outcome"] = outcome
-            row["review_ms"] = max(0, round((time.monotonic() - candidate.timer) * 1000))
+            row["review_ms"] = max(0, round((util.elapsed() - candidate.timer) * 1000))
 
     def _restrict(self, state, guard, *, check_base=False):
         # Commit the restrictive intent FIRST. Process enforcement must not wait
@@ -1770,7 +1770,7 @@ class Service:
             start = self.clock()
             # On macOS CLOCK_MONOTONIC includes sleep and ignores date changes.
             # Never turn an NTP step into a new post-wake grace period.
-            elapsed_at_start = time.clock_gettime(time.CLOCK_MONOTONIC)
+            elapsed_at_start = util.elapsed()
             self._clock_rolled_back(start, prev)
             if prev is not None:
                 wall_gap = start - prev
