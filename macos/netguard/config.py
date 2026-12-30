@@ -44,6 +44,7 @@ DEFAULTS = {
     # After Claude Desktop quits, end what it left behind (from ClaudeExitGuard):
     # "full" = also a stand-alone Claude Code, "desktop" = only Desktop's leftovers, "off".
     "claude_cleanup": "full",
+    "claude_risk_action": "pause",
     "require_claudeguard": True,
     # Which exits must be in the whitelist. "both" = the ordinary exit and claude.ai's exit.
     # "claude" = only claude.ai's exit; the ordinary exit is still shown but never locks Claude.
@@ -113,6 +114,8 @@ def validate(data):
         raise ConfigError('exit_check 只能是 "both" 或 "claude"')
     if cfg["claude_cleanup"] not in ("full", "desktop", "off"):
         raise ConfigError('claude_cleanup 只能是 "full"、"desktop" 或 "off"')
+    if cfg["claude_risk_action"] not in ("pause", "exit"):
+        raise ConfigError('claude_risk_action 只能是 "pause" 或 "exit"')
     if not isinstance(cfg["bypass_probe_targets"], list) or not cfg["bypass_probe_targets"]:
         raise ConfigError("bypass_probe_targets 必须是非空地址列表")
     targets = []

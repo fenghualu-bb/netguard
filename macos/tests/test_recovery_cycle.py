@@ -30,7 +30,8 @@ def quiet(*_):
 
 
 class Lab:
-    def __init__(self, *ids):
+    def __init__(self, *ids, action="pause"):
+        self.action = action
         self.ids = ids
         self.signals, self.tab, self.live = [], {}, set()
         self.ignore_cont, self.delay_kill = set(), set()
@@ -54,7 +55,8 @@ class Lab:
             self.stack.callback(tc.doCleanups)
             self.s, self.pf, self.p, self.c, *_ = make_service(
                 tc, whitelist=[PIN, ALT], proxy_down="block", exit_check="claude",
-                claude_cleanup="desktop", require_claudeguard=False, require_global_mode=True)
+                claude_cleanup="desktop", claude_risk_action=self.action,
+                require_claudeguard=False, require_global_mode=True)
             self.p.egress_ip = self.p.claude_ip = self.p.cg["ip"] = PIN
             self.s._killer = None
             self.s.engine = self.engine()

@@ -369,7 +369,7 @@ def exercise(core, port, pid, upstream, tmp):
         core.call('listener.start')
         require(private_run(request).returncode == 0, 'guest proxy did not recover')
         print('PASS guest proxy HTTPS after restart')
-        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/restore-20261231':
+        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/exit-20261231':
             mark('warm healthy sampler handoff with signed Desktop and a simulated path')
             verify_clean_handoff(app)
         mark('real daemon, unverified launch refusal, forced non-whitelisted egress')
@@ -408,7 +408,7 @@ def exercise(core, port, pid, upstream, tmp):
         require(not desktop(), 'unexpected relaunch')
         require(private_run(['sudo', NG, 'release']).returncode != 0 and locked(), 'unsafe release')
         print('PASS protected launch refused, unsafe unlock refused')
-        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/restore-20261231':
+        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/exit-20261231':
             mark('real daemon restart under an unsafe exit must retain the existing lockdown')
             def daemon_pid():
                 info = private_run(['sudo', '/bin/launchctl', 'print', 'system/com.netguard.daemon'])
@@ -460,7 +460,7 @@ def main():
             and os.environ.get('GITHUB_REF') in (
                 'refs/heads/test/macos-pf-ne-20261217',
                 'refs/heads/codex/clock-acceptance-20261229',
-                'refs/heads/codex/restore-20261231',
+                'refs/heads/codex/exit-20261231',
                 'refs/heads/codex/session-reliability-20261228',
                 'refs/heads/codex/single-egress-hold-20261226',
                 'refs/heads/codex/single-egress-session-20261226',

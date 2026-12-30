@@ -26,7 +26,7 @@ def stop_child(child):
     child.wait(timeout=5)
 
 
-def start_children(stack, root, runner, procs):
+def start_children(stack, root, runner, procs, *, include_browser=False):
     # Use canonical paths, as libproc returns /private/tmp rather than /tmp.
     app = root / "Claude.app"
     for directory in (root, app, app / "Contents", app / "Contents/MacOS"):
@@ -36,13 +36,16 @@ def start_children(stack, root, runner, procs):
     children = {}
     identities = {}
     # Copies of Apple platform executables can be killed by macOS before
-    # classification. Build a non-networked stand-in for these three PIDs.
+    # classification. Build a non-networked stand-in for these guest PIDs.
     program = root / "stand-in"
     subprocess.run(["/usr/bin/clang", "-x", "c", "-", "-o", str(program)],
                    input=b"#include <unistd.h>\nint main(void) { sleep(240); return 0; }\n",
                    check=True, timeout=30)
-    for name, executable in (("main", root / "Claude.app/Contents/MacOS/Claude"),
-                             ("cli", root / "claude"), ("control", root / "unrelated")):
+    binaries = [("main", root / "Claude.app/Contents/MacOS/Claude"),
+                ("cli", root / "claude"), ("control", root / "unrelated")]
+    if include_browser:
+        binaries.append(("browser", root / "Google Chrome"))
+    for name, executable in binaries:
         shutil.copyfile(program, executable)
         executable.chmod(0o755)
         child = subprocess.Popen([str(executable)], user=runner.pw_uid,
@@ -445,6 +448,12 @@ def main():
         print("PASS enrolled release: rejected another allowed IP, required fresh grant on the original exit")
     assert not pf.anchor_rules().strip() and baseline() == original
     print("PASS empty anchor, original firewall state, main rules, configuration and hosts")
+    # Exercise the alternate policy from a fresh, empty state only after
+    # the original pause-and-resume drill has restored the guest baseline.
+    import exit_vm
+    exit_vm.run(runner, pf, start_children)
+    assert not pf.anchor_rules().strip() and baseline() == original
+    print("PASS exit exercise restored the empty anchor and guest firewall baseline")
 
 
 if __name__ == "__main__":

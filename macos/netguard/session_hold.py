@@ -10,7 +10,14 @@ from . import direct, events, flow_cut, freeze, held_sockets, policy, recovery, 
 from . import recheck, state as snapshots, strict, util
 
 
+def exit_mode(svc, state):
+    # An existing pause has explicit ownership. A configuration change alone
+    # must never convert it to a mass termination or authorize continuation.
+    return svc.cfg.get("claude_risk_action") == "exit" and not state.get("session_hold")
+
+
 def supported(svc, state):
+    """Independent pinned-exit and tunnel proofs apply to BOTH policies."""
     cfg = svc.cfg
     return (svc._killer is None and state["killswitch"] and not state.get("direct")
             and not state.get("pending") and "strict" not in state and not strict.required()
@@ -114,6 +121,10 @@ class Sessions:
                 stale = policy.stalled(state, guard, self.svc.clock())
             except snapshots.SnapshotError:
                 return self.svc._enforce_block()
+            if exit_mode(self.svc, state) and not self.pending():
+                if state["claude_block"] or stale:
+                    return self.svc._enforce_block()
+                return 0
             if not (state["claude_block"] or stale or state.get("session_hold")):
                 if not self.pending():
                     return 0
@@ -125,6 +136,18 @@ class Sessions:
                     and guard["enabled"] and supported(self.svc, state) and self.stop()):
                 return 0
             return self.svc._enforce_block()
+
+    def exited(self):
+        """Only a current inventory may confirm exit. Never signal on release."""
+        try:
+            with self.lock, self.svc.engine.lock:
+                if self.pending() or self.broken or self.svc._process_error:
+                    return False
+                # An empty machine inventory cannot establish process death.
+                rows = self.svc.engine.snapshot()
+                return bool(rows) and not self.svc.engine.classify(rows)["entries"]
+        except Exception:
+            return False
 
     def cut(self, state):
         """Caller has loaded and read back the restrictive anchor and token."""
@@ -142,7 +165,8 @@ class Sessions:
                 flow_cut.revoke(s.pf, s.cfg, state)
             except flow_cut.Failure as exc:
                 self.cut_stage = exc.stage
-                if (exc.stage not in ("连接表读取", "连接表复读") or not self.stop()
+                if (exc.stage not in ("连接表读取", "连接表复读")
+                        or not (self.exited() if exit_mode(s, state) else self.stop())
                         or not s.integrity(state)["complete"] or not s.token_live()
                         or s.inspector().identity() != state["iso_identity"]
                         or s.probes.tun_binding(state["iso_tun"]) != state["iso_binding"]
@@ -166,6 +190,16 @@ class Sessions:
         """Re-prove a held isolation on every tick, including refresh,
         replacement and daemon restart. Never leave a soft hold on uncertainty.
         """
+        if (state["claude_block"] and exit_mode(self.svc, state)
+                and state.get("claude_pin_required") and "strict" not in state and not state.get("direct")):
+            if integ and integ.get("complete") and integ.get("token_live") and self.cut(state):
+                return True
+            self.svc._timeout_recovery = None
+            if not guard["manual_required"]:
+                guard.update(manual_required=True, last_verified=0)
+                recovery.note(guard, "release_refused", "旧连接或隔离状态无法核对，继续阻断并要求重新核验")
+                snapshots.commit(state, guard)
+            return False
         if not state.get("session_hold") or not state["claude_block"]:
             return True
         if (not self.broken and integ and integ.get("complete") and integ.get("token_live")

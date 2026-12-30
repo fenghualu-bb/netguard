@@ -191,7 +191,22 @@ struct StatusTests {
             print(name, model.badge, model.sessionChoices.count, model.heldCount ?? -1, "ok", valid)
             precondition(valid, "Unexpected recovery status during " + name)
         }
+        check("exit-locked") { s in
+            s.claudeRiskAction == "exit" && model.exitIsolation &&
+            model.exitPolicyText?.contains("网页版仅隔离网络") == true && model.resolution.contains("手动重开") &&
+            s.sessionHold != true && model.heldCount == nil && model.sessionChoices.isEmpty &&
+            !model.recoveryInFlight && !model.canLaunchClaude
+        }
+        check("exit-rechecking") { s in
+            s.claudeRiskAction == "exit" && s.flow_authorized == false && !model.canLaunchClaude &&
+            model.sessionRecovery == nil && model.sessionChoices.isEmpty && !model.exitIsolation
+        }
+        check("exit-ready") { s in
+            s.phase == "protected" && s.flow_authorized == true && model.canLaunchClaude &&
+            model.exitPolicyText != nil && !model.exitIsolation && model.sessionChoices.isEmpty
+        }
         check("hold") { s in
+            s.claudeRiskAction == "pause" && model.exitPolicyText == nil &&
             s.phase == "isolated" && s.sessionCount == 8 && !model.canLaunchClaude &&
             model.sessionChoices.count==4 && model.heldCount==8
         }
@@ -504,7 +519,23 @@ struct StatusTests {
                                       "quick_checks": history]
         let timeout: [String: Any] = ["lockdown": true, "reason_codes": ["unverified"],
                                      "reasons": ["快速核验超时"], "last_verified": 0]
+        let exitLock = isolated.merging(["flow_authorized": false, "claude_risk_action": "exit"]) { _, v in v }
+        try expect(.bad, exitLock, guardChanges: timeout)
+        precondition(model.exitIsolation && !model.canLaunchClaude && model.sessionRecovery == nil)
+        precondition(model.exitPolicyText?.contains("Claude 桌面版和 Claude Code") == true)
+        precondition(model.exitPolicyText?.contains("独立浏览器") == true)
+        precondition(model.resolution.contains("手动重开") && model.resolution.contains("已退出的进程无法恢复"))
+        precondition(!model.resolution.contains("会话仍暂停") && model.sessionChoices.isEmpty)
+        try expect(.bad, exitLock.merging(["timeout_recovery": 1]) { _, v in v }, guardChanges: timeout)
+        precondition(model.resolution.contains("1/2") && !model.resolution.contains("无需手动操作"))
+        try expect(.stale, exitLock.merging(["updated_at": now - 35]) { _, v in v }, guardChanges: timeout)
+        precondition(!model.exitIsolation && model.exitPolicyText == nil)
+        for action in ["pause", "unknown"] {
+            try expect(.bad, exitLock.merging(["claude_risk_action": action]) { _, v in v }, guardChanges: timeout)
+            precondition(!model.exitIsolation && model.exitPolicyText == nil && !model.resolution.contains("手动重开"))
+        }
         try expect(.bad, isolated, guardChanges: timeout)
+        precondition(!model.exitIsolation && model.exitPolicyText == nil)
         precondition(model.lockCause == .timeout && model.badge == "预防性锁定")
         precondition(model.resolution.contains("仍在隔离") && model.exitVerdict.tone == .neutral)
         precondition(!model.exitVerdict.text.contains("不在白名单"))
@@ -712,6 +743,13 @@ struct StatusTests {
         let halfClosed = waiting.merging(["session_count": 3, "session_choices": [unrelated, parent, choice],
                                           "session_half_closed": true, "session_stage": "expired",
                                           "session_wait_reason": "内置 Code · 半关闭 TCP ×1"]) { _, v in v }
+        // A change in policy must never discard an old held journal.
+        try expect(.bad, halfClosed.merging(["claude_risk_action": "exit"]) { _, v in v }, guardChanges: incident)
+        precondition(!model.exitIsolation && model.exitPolicyText == nil && model.waitingOnHalfClose)
+        precondition(model.blockedChoices.count == 2 && !model.resolution.contains("手动重开"))
+        let emptyJournal = held.merging(["session_count": 0, "claude_risk_action": "exit"]) { _, v in v }
+        try expect(.bad, emptyJournal, guardChanges: incident)
+        precondition(!model.exitIsolation && model.exitPolicyText == nil)
         try expect(.bad, halfClosed, guardChanges: incident)
         let original = model.status!.guardInfo!
         precondition(model.blockedChoices.map(\.kind) == ["embedded", "detached"])

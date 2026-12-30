@@ -6,7 +6,7 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
    [ "${GITHUB_EVENT_NAME:-}" != push ] || [ "$EUID" -eq 0 ] ||
    { [ "${GITHUB_REF:-}" != refs/heads/test/macos-pf-ne-20261217 ] &&
      [ "${GITHUB_REF:-}" != refs/heads/codex/clock-acceptance-20261229 ] &&
-     [ "${GITHUB_REF:-}" != refs/heads/codex/restore-20261231 ] &&
+     [ "${GITHUB_REF:-}" != refs/heads/codex/exit-20261231 ] &&
      [ "${GITHUB_REF:-}" != refs/heads/codex/session-reliability-20261228 ] &&
      [ "${GITHUB_REF:-}" != refs/heads/codex/single-egress-hold-20261226 ] &&
      [ "${GITHUB_REF:-}" != refs/heads/codex/single-egress-session-20261226 ] &&
@@ -44,7 +44,7 @@ hdiutil detach "$tmp/disk" >/dev/null
 test -x /Applications/FlClash.app/Contents/MacOS/FlClashCore
 echo 'PASS FlClash 0.9.5 official disk image digest'
 if [ "${1:-}" = --packages-only ]; then exit 0; fi
-if [ "${GITHUB_REF:-}" = refs/heads/codex/restore-20261231 ]; then
+if [ "${GITHUB_REF:-}" = refs/heads/codex/exit-20261231 ]; then
     sudo -E /usr/bin/python3 -IB ci/sealed_tun.py
 fi
 /usr/bin/python3 -IB ci/desktop.py

@@ -24,6 +24,18 @@ def main():
 
     cases = {}
     with patch.object(fakes, "Clock", Clock), patch.object(service.Service, "update_summary", return_value=None):
+        with Lab(10, 11, 12, 13, 16, 20, action="exit") as lab:
+            lab.trigger()
+            cases["exit-locked"] = lab.status()
+            assert set(lab.tab) == {16, 20}, "expected only the synthetic browser and guard"
+            # The trigger snapshot predates signal delivery. Model the next
+            # enforcer scan, which confirms actual exit before reopening.
+            lab.s.enforce_isolation()
+            lab.release()
+            cases["exit-rechecking"] = lab.controller().write_status()
+            lab.advance()
+            assert lab.grant() and set(lab.tab) == {16, 20}
+            cases["exit-ready"] = lab.status()
         for risk in (False, True):
             with Lab(10, 11, 12, 13, 14, 15, 16, 21, 22) as lab:
                 lab.live.add(12)

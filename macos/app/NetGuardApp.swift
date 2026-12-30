@@ -909,6 +909,7 @@ struct NGStatus: Decodable {
     var update: NGUpdate?
     var quick_checks: [NGQuick]?
     var sessionHold: Bool?
+    var claudeRiskAction: String?
     var sessionCount: Int?
     var sessionWaiting: Bool?
     var sessionHalfClosed: Bool?
@@ -931,6 +932,7 @@ struct NGStatus: Decodable {
         case phase, verification_ttl, version, build, integrity, observations, whitelist, interval, realip, source, claude, direct, update, quick_checks
         case proxyDown = "proxy_down"
         case sessionHold = "session_hold"
+        case claudeRiskAction = "claude_risk_action"
         case sessionCount = "session_count"
         case sessionWaiting = "session_waiting"
         case sessionHalfClosed = "session_half_closed"
@@ -1259,6 +1261,26 @@ final class Model: ObservableObject {
         status?.sessionRecovery(at: Date().timeIntervalSince1970)
     }
 
+    // A policy describes future incidents. An existing hold, even an
+    // empty one pending final verification, always keeps its own UI.
+    var exitPolicyText: String? {
+        guard let s = status, s.status_version == 2, s.claudeRiskAction == "exit",
+              overall != .stale, s.phase != "degraded", s.guardInfo?.check_error == nil,
+              s.sessionHold != true, s.sessionWaiting != true, s.sessionRisk == nil else { return nil }
+        return "触发保护时会结束受保护的 Claude 桌面版和 Claude Code 进程，未保存内容可能丢失。" +
+            "独立浏览器中的网页版仅隔离网络。由 Claude 直接启动的子进程也会结束。"
+    }
+
+    var exitIsolation: Bool {
+        guard let s = status, exitPolicyText != nil else { return false }
+        return s.phase == "isolated" && s.guardInfo?.lockdown == true && s.claudeBlock == true &&
+            s.flow_authorized == false && s.rulesVerified && strictState != .blocked
+    }
+
+    var reopenGuidance: String {
+        "完整核验通过并解除隔离后，请手动重开桌面版或 Code。已退出的进程无法恢复。"
+    }
+
     var sessionChoices: [SessionChoice] {
         guard let s = status, s.phase == "isolated", s.claudeBlock == true, s.guardInfo?.lockdown == true,
               s.direct == false, !s.strictConfigured, let n = heldCount else { return [] }
@@ -1396,6 +1418,11 @@ final class Model: ObservableObject {
     }
 
     var resolution: String {
+        guard exitIsolation else { return recoveryAction }
+        return recoveryAction + reopenGuidance
+    }
+
+    private var recoveryAction: String {
         guard let s = status, let g = s.guardInfo else { return "等待后台返回状态。" }
         if strictState == .blocked || strictState == .unknown { return strictState.message }
         if reviewingDNS {
@@ -1440,6 +1467,9 @@ final class Model: ObservableObject {
         }
         if proxyOffIsolation { return "其他程序可能直连。代理恢复后会重新核验，全部检查通过才会解除隔离。" }
         if let step = timeoutProgress {
+            if exitIsolation {
+                return "仍在隔离，原出口复核 \(step)/2。连续两轮匹配并通过最终检查后自动解除隔离。"
+            }
             return "仍在隔离，原出口复核 \(step)/2。连续两轮匹配并通过最终检查后自动解锁，无需手动操作。"
         }
         if !s.proxyVerified { return "等待代理隧道和出口恢复，再重新核验。" }
@@ -3035,7 +3065,14 @@ struct RecoveryCard: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        if let s = model.status, s.sessionHold == true, s.phase == "isolated", model.overall != .stale {
+        if model.exitIsolation, let policy = model.exitPolicyText {
+            VStack(alignment: .leading, spacing: 9) {
+                Label("隔离期间请勿重开 Claude", systemImage: "lock.shield").font(.headline)
+                Text(policy).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Text(model.reopenGuidance).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading).card(tint: .orange)
+        } else if let s = model.status, s.sessionHold == true, s.phase == "isolated", model.overall != .stale {
             VStack(alignment: .leading, spacing: 9) {
                 Label("隔离中的会话", systemImage: "pause.circle").font(.headline)
                 Text(model.resolution).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -3220,6 +3257,9 @@ struct OverviewView: View {
                             Line(label: "局域网 DNS", value: s?.dnsBlock == true ? "拦截" : "放行（系统 DNS 是路由器时自动放行）")
                         }
                         Line(label: "Claude 隔离", value: isolated ? (rulesOK ? "隔离规则已核验" : "已请求隔离，规则待核验") : "未隔离")
+                        if let policy = model.exitPolicyText {
+                            Line(label: "触发保护时", value: policy + model.reopenGuidance)
+                        }
                         if s?.desktopContinuity == true {
                             Line(label: "桌面会话优先", value: "查不到出口时保留桌面会话并持续复测。期间出口可能变化。确认出口异常或代理断开时仍会隔离。")
                         }
@@ -3711,7 +3751,7 @@ struct MaintenanceView: View {
                             Image(systemName: t.symbol).foregroundStyle(t.color).font(.title3)
                         }
                     }
-                    SettingRow(title: "Claude 退出后清理", detail: (cleanupNames[policy] ?? policy) + "。桌面版运行时一律放行；更新程序不会被打断。") {
+                    SettingRow(title: "Claude 退出后清理", detail: (cleanupNames[policy] ?? policy) + "。仅用于桌面版正常退出后的残留清理。触发保护时按隔离策略处理。") {
                         Picker("", selection: Binding(get: { policy }, set: { p in if p != policy { model.admin(["cleanup", p]) } })) {
                             Text("全部").tag("full")
                             Text("仅桌面版").tag("desktop")
@@ -4145,6 +4185,9 @@ struct MenuHeader: View {
         let o = model.status?.displayedExits
         if model.strictState == .blocked || model.strictState == .unknown {
             Text(model.strictState == .blocked ? "请查看监控台的旧版出口限制。恢复网络可能改变出口，现有 Claude 锁定保留。" : model.strictState.message)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        } else if model.exitIsolation {
+            Text("桌面版和 Code 将退出，网页版仅隔离网络。\n核验通过并解除隔离后请手动重开。")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         } else if model.overall == .stale || model.lockCause != nil || model.reviewingTimeout || model.checkingContinuity || model.sessionRecovery != nil {
             Text(model.overall == .stale ? model.headline : model.resolution)

@@ -735,7 +735,8 @@ class Service:
                 complete = self._lock(state, guard, urgent, check_base=bool(candidate))
                 self._fast_finding = None
                 if (complete and candidate and candidate.isolated(state, guard)
-                        and (not candidate.held or state.get("session_hold"))
+                        and (not candidate.held or state.get("session_hold")
+                             or (session_hold.exit_mode(self, state) and self.sessions.exited()))
                         and (not candidate.transfer or candidate.transfer.consistent(candidate.exit_ip))):
                     candidate.version = recheck.revision()
                     bound = dict(identity=state.get("iso_identity"), tun=state.get("iso_tun"),
@@ -870,7 +871,7 @@ class Service:
                     self._timeout_recovery = None
                 elif findings:
                     retry.first = None
-            if guard["lockdown"] and state.get("session_hold"):
+            if guard["lockdown"] and (state.get("session_hold") or session_hold.exit_mode(self, state)):
                 recovery.risk(self, guard, findings)
             findings = self.settle(findings)
             grace = self.grace_info()
@@ -917,7 +918,9 @@ class Service:
             if policy.advance(guard, findings) and not state["claude_block"]:
                 expired = session_hold.expired_candidate(self, state, guard, obs, findings)
                 if (self._lock(state, guard, findings, check_base=bool(expired))
-                        and expired and state.get("session_hold") and expired.isolated(state, guard)):
+                        and expired and expired.isolated(state, guard)
+                        and (state.get("session_hold") or
+                             (session_hold.exit_mode(self, state) and self.sessions.exited()))):
                     expired.version = recheck.revision()
                     if self._recheck_current(expired):
                         self._timeout_recovery = expired
@@ -1141,6 +1144,13 @@ class Service:
                     guard["manual_required"] = True
                     snapshots.commit(state, guard)
                 complete = False
+        elif session_hold.exit_mode(self, state) and session_hold.supported(self, state):
+            # An exited desktop does not revoke a browser's existing PF states.
+            # Retain the same state-table barrier even without a pause journal.
+            complete = complete and self.sessions.cut(state)
+            if not complete:
+                guard["manual_required"] = True
+                snapshots.commit(state, guard)
         return killed, bool(complete)
 
     @staticmethod
@@ -1159,7 +1169,8 @@ class Service:
         self._lock_reasons(guard, findings)
         guard.update(lockdown=True, since=int(self.clock()), triggers=guard["triggers"] + 1, last_verified=0)
         self._last_origin = None
-        if (session_hold.supported(self, state) and not self.sessions.broken
+        if ((not session_hold.exit_mode(self, state) or self.sessions.pending())
+                and session_hold.supported(self, state) and not self.sessions.broken
                 and guard["enabled"] and not guard["check_error"]
                 and all(x["key"] in ("unverified", "egress_claude", "egress", "exit_changed") for x in findings)):
             state["session_hold"] = True
@@ -1300,6 +1311,13 @@ class Service:
             raise UserError("暂停期间网络隔离未持续核实，保持锁定")
         if not state["claude_block"] or not state["core_gid"]:
             raise UserError("未能核对当前隔离策略，拒绝解锁")
+        exiting = session_hold.exit_mode(self, state)
+        if exiting:
+            if (state.get("claude_pin_required") and
+                    (not enrolled or not session_hold.supported(self, state))):
+                raise UserError("登记出口或独立隧道核验条件不完整，保持隔离")
+            if not self.sessions.exited():
+                raise UserError("仍有受保护进程或退出状态无法确认，保持隔离")
         findings, obs = self.observe(state, integ, require=True)
         if self.direct_on(state) and not self._isolation_dns_current(state, obs):
             findings.append(events.finding("unverified", "主站解析仍未确认，保持隔离"))
@@ -1398,6 +1416,8 @@ class Service:
             # A hard lock may have no journal. The browser still needs the
             # same independent TUN proof before removal of its PF barrier.
             retired = recovery.verify_empty(self, state, guard, obs, enrolled)
+        if exiting and not self.sessions.exited():
+            raise UserError("核验时又出现受保护进程或退出状态无法确认，继续隔离")
         self._require_admin_mode(state, release=kind == "release")
         target = dict(state, claude_block=False)
         if retired is not None:
@@ -1442,6 +1462,10 @@ class Service:
                 guard.clear()
                 guard.update(released)
                 return
+            if exiting and (not self.sessions.exited() or not recovery.route_stable(self)
+                            or not policy.verified(obs, self.clock())
+                            or (retry and not self._recheck_current(retry))):
+                raise UserError("最终提交前进程、网络或授权发生变化")
             snapshots.commit(target, released)
         except Exception as exc:
             # Compensate even when the final disk write failed. A process death
@@ -1548,6 +1572,7 @@ class Service:
         # Read-only assessment. Never use an observation to issue a grant.
         status["egress_review"] = egress_review.assess_snapshot(
             state, guard, self.cfg, target=strict.target(self.cfg), now=self.clock(), status=status)
+        status["claude_risk_action"] = self.cfg["claude_risk_action"]
         status["desktop_continuity"] = bool(self.direct_on(state) and continuity.enabled(self.cfg))
         status["continuity_pending"] = bool(
             status["desktop_continuity"] and status["phase"] == "unverified"
