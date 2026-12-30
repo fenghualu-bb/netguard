@@ -12,6 +12,9 @@ from pathlib import Path
 import pwd
 import re
 import signal
+import select
+import struct
+import time
 import socket
 import subprocess
 import sys
@@ -34,7 +37,7 @@ def main():
     sys.path.insert(0, str(src))
     sys.path.insert(0, str(src / "ci"))
     from strict_pf import wait_for_payload
-    from netguard import config, flow_cut, paths, pfrules, probes, util
+    from netguard import config, flow_cut, paths, pfrules, probes, sealed, util
 
     pf = pfrules.PF()
     cfg = config.validate({})
@@ -56,6 +59,10 @@ def main():
     with ExitStack() as stack:
         tmp = stack.enter_context(tempfile.TemporaryDirectory())
         stack.enter_context(util.StateLock(path=str(Path(tmp) / "scope.lock"), timeout=3))
+        paths.STATE = str(Path(tmp) / "fixture.json")
+        subprocess.run(["/usr/bin/clang", "-x", "c", "-fsyntax-only", "-"],
+                       input=b'#include <netinet/in.h>\n_Static_assert(IP_BOUND_IF == 25, "IP_BOUND_IF");',
+                       check=True, timeout=10)
 
         def utun(src_ip, dst_ip):
             sock = stack.enter_context(socket.socket(socket.AF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL))
@@ -121,7 +128,7 @@ def main():
         stack.callback(pf.flush)
         stack.callback(signal.alarm, 0)
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(25)
+        signal.alarm(50)
         base = pfrules.render(cfg, 0, runner.pw_gid)
         pf.load(base)
         udp = datagram(source, target)
@@ -144,6 +151,49 @@ def main():
         blocked(lambda: udp.send(b"blocked"))
         wait_for_payload(wire, b"blocked", False)
         controls()
+
+        # A real root-owned second socket with the same source and destination
+        # must fail while only the exact TUN check reaches the test utun.
+        state["core_gid"] = runner.pw_gid
+
+        def attempt(stream, expected):
+            stream.setblocking(False)
+            port = stream.getsockname()[1]
+            stream.connect_ex((target, 443))
+            until = time.monotonic() + .45
+            while time.monotonic() < until and select.select([wire], [], [], max(0, until - time.monotonic()))[0]:
+                frame = wire.recv(65536)[4:]
+                if len(frame) >= 40 and frame[0] >> 4 == 4 and frame[9] == 6:
+                    offset = (frame[0] & 15) * 4
+                    if (struct.unpack_from("!HH", frame, offset) == (port, 443)
+                            and frame[12:20] == socket.inet_aton(source) + socket.inet_aton(target)):
+                        assert expected, "an unapproved TCP connection passed isolation"
+                        return
+            assert not expected, "the isolated exact-tuple TUN check did not reach the guest wire"
+
+        def blocked_peer():
+            with socket.socket() as other:
+                other.bind((source, 0))
+                attempt(other, False)
+
+        for interrupt in (False, True):
+            try:
+                with sealed.channel(pf, cfg, state, probe, target, lambda: True) as only:
+                    assert 'label "ng_claude"' in pf.anchor_rules() and pf.table_addresses() == [target]
+                    blocked_peer()
+                    attempt(only, True)
+                    assert (source, target) not in states()
+                    controls()
+                    if interrupt:
+                        raise InterruptedError("intentional cancellation")
+            except InterruptedError:
+                assert interrupt
+            assert pf.integrity(state["rules_fp"], isolate=True, addresses=[target])["complete"]
+            assert sealed.LABEL not in pf.anchor_rules()
+            blocked_peer()
+            controls()
+        print("PASS sealed check SYN reached utun, independent TCP refused, cancellation restored exact PF")
+
         pf.load(base)
         pf.drop_claude_table()
         udp.send(b"restored")
