@@ -155,6 +155,35 @@ class TemporaryHold(unittest.TestCase):
         self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
         self.assertEqual(call.call_count, 3)
 
+    def test_helper_between_live_and_zombie_never_receives_cont(self):
+        call, _ = self._unreadable_child()
+        lookup = call.side_effect
+        def delayed(*args):
+            return 0 if call.call_count < 3 else lookup(*args)
+        call.side_effect = delayed
+        self.assertEqual(self.h.resume(lambda: True), 3)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual([p for p, sig in self.signals if sig == signal.SIGCONT], [10, 11, 14])
+
+    def test_missing_record_with_no_exit_proof_never_wakes_a_sibling(self):
+        call, _ = self._unreadable_child()
+        call.side_effect = None
+        call.return_value = 0
+        with self.assertRaises(freeze.Error):
+            self.h.resume(lambda: True)
+        self.assertEqual(call.call_count, 5)
+        self.assertTrue(self.h.pending())
+        self.assertFalse(any(sig == signal.SIGCONT for _, sig in self.signals))
+
+    def test_vanished_during_missing_zombie_record_requires_kernel_confirmation(self):
+        call, _ = self._unreadable_child()
+        call.side_effect = None
+        call.return_value = 0
+        self.kill.side_effect = [None, ProcessLookupError()]
+        self.assertIsNone(procs.stopped_if_same(self.rows[12]))
+        self.assertEqual(call.call_count, 1)
+        self.assertTrue(self.h.pending())
+
     def test_live_unknown_and_unreadable_children_never_count_as_zombies(self):
         call, zombie = self._unreadable_child()
         for attr, value in (("status", procs.SSTOP), ("pid", 13), ("uid", 502), ("ruid", 502),

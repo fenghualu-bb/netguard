@@ -13,6 +13,7 @@ import errno
 import os
 import signal
 import sys
+import time
 
 from . import paths, util
 
@@ -192,8 +193,20 @@ def _same_zombie(row):
     # succeed, and normal libproc lookups omit zombies. Ask for them explicitly.
     info = _BSDInfo()
     try:
-        size = _libproc().proc_pidinfo(row["pid"], PROC_PIDTBSDINFO, 1,
-                                       ctypes.byref(info), ctypes.sizeof(info))
+        lib = _libproc()
+        for attempt in range(5):
+            size = lib.proc_pidinfo(row["pid"], PROC_PIDTBSDINFO, 1,
+                                    ctypes.byref(info), ctypes.sizeof(info))
+            if size or attempt == 4:
+                break
+            # A dying helper can disappear from the live table a few ms
+            # before a zombie record is available. Only retry a zero-byte
+            # record. This path cannot authorize a signal or a continuation.
+            time.sleep(.004)
+            try:
+                os.kill(row["pid"], 0)
+            except ProcessLookupError:
+                return True
     except OSError:
         return False
     return (size == ctypes.sizeof(info) and info.status == SZOMB

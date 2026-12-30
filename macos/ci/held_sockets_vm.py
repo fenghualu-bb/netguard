@@ -229,3 +229,11 @@ def _desktop(root, runner, inherited, peer, stack):
     assert manager.resume(lambda: True) == 2 and not manager.pending()
     assert all(procs.current(row["pid"]) == row for row in rows)
     print("PASS old worker and stream retired, same window rebuilt an idle network worker")
+    # A worker can die exactly between descriptor validation and resume.
+    # The frozen parent will reap it and finish normally, without an
+    # assumption that a missing/short record alone proves its death.
+    assert manager.hold() == 2 and held_sockets.prepare(manager) == 0
+    assert procs.signal_if_same(new, signal.SIGKILL) == 0
+    assert manager.resume(lambda: True) in (1, 2) and not manager.pending()
+    assert proc.wait(timeout=3) == 0
+    print("PASS exit at continuation boundary, parent resumed and reaped its own worker")

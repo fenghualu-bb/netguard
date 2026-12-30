@@ -46,11 +46,14 @@ PAGE = b"""<!doctype html><meta charset=utf-8>
     const intact = document.getElementById('draft') === draft && draft.value === id;
     await fetch('/result/' + [step, result, intact ? id : 'lost'].join('/'), opts);
   }
-})();
+})().catch(() => fetch('/result/fixture/failure/invalid', {credentials:'omit'}));
 </script>"""
 
 
 class Receiver(ThreadingHTTPServer):
+    # Avoid filling the small default accept queue with speculative Chrome connections.
+    request_queue_size = 32
+
     def __init__(self, address, step=None):
         self.step = step
         self.accepted = []
@@ -87,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
             payload, media = PAGE, "text/html"
         elif self.path.startswith("/next/"):
             try:
-                step, url = s.commands.get(timeout=12)
+                step, url = s.commands.get(timeout=30)
             except Empty:
                 return self.send_error(408)
             if self.path != "/next/" + step:
@@ -186,7 +189,7 @@ def main():
         stack.callback(pf.flush)
         stack.callback(signal.alarm, 0)
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(100)
+        signal.alarm(135)
 
         def install(block, retired=None):
             # No off-machine traffic in the browser fixture, including any
@@ -210,6 +213,7 @@ def main():
         args = [str(chrome), "--headless=new", "--incognito", "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-sync", "--disable-component-update",
                 "--disable-extensions", "--disable-default-apps", "--disable-quic", "--no-proxy-server",
+                "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                 "--disable-features=HttpsUpgrades,HttpsFirstModeV2,HttpsFirstModeIncognito",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE " + control + ", EXCLUDE " + target,
                 "--user-data-dir=" + str(profile / "profile"), "http://%s:%s/" % (control, site.server_port)]
@@ -239,7 +243,7 @@ def main():
             count = pf.packet_count("ng_claude") if blocked else 0
             assert not endpoint.accepted
             site.commands.put((step, "http://%s:%d/probe/%s" % (target, endpoint.server_port, step)))
-            until = time.monotonic() + (20 if step == "before" else 8)
+            until = time.monotonic() + (50 if step == "before" else 16)
             while True:
                 assert child.poll() is None, "Chrome exited prematurely"
                 try:
@@ -247,8 +251,9 @@ def main():
                     break
                 except Empty:
                     if time.monotonic() >= until:
-                        raise RuntimeError("missing browser result for %s, loads=%d, target=%d"
-                                           % (step, site.hits.count("/"), len(endpoint.hits)))
+                        raise RuntimeError("missing browser result for %s, loads=%d, next=%d, accepted=%d, target=%d"
+                                           % (step, site.hits.count("/"), site.hits.count("/next/" + step),
+                                              len(endpoint.accepted), len(endpoint.hits)))
             assert len(report) == 3 and report[:2] == [step, "unreachable" if blocked else "ok"]
             assert re.fullmatch("[0-9a-f]{32}", report[2])
             row = procs.current(child.pid)

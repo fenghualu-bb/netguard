@@ -97,6 +97,7 @@ def main():
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
         paths.STATE, paths.CONFIG, paths.TOKEN = [str(root / item) for item in ("state", "settings", "token")]
+        paths.LOG, paths.EVENTS = str(root / "log"), str(root / "events")
         stack.enter_context(util.StateLock(path=str(root / "control.lock"), timeout=1))
         config.save(cfg)
         util.write_text(strict.path("target"), hashlib.sha256(expected.encode("ascii")).hexdigest(), mode=0o600)
@@ -183,7 +184,47 @@ def main():
             assert result == answer
             assert pf.anchor_rules() == original and svc.integrity(snap)["complete"] and svc.token_live()
         assert server.requests == server.opens == 3 and server.errors == 0
-        print("PASS three TLS traces over real guest TUN including a different address, PF restored each time")
+        print("PASS three TLS traces over real guest TUN including a different address, PF restored each time", flush=True)
+        # A pending TCP open that was never a PF state must not get through
+        # when the browser barrier is removed. The local peer cannot forward.
+        address = sealed._source(pr, cfg, snap, dst)
+        def reserved():
+            sock = stack.enter_context(socket.socket())
+            sock.setsockopt(socket.IPPROTO_IP, sealed.IP_BOUND_IF, socket.if_nametoindex(tun))
+            sock.bind((address, 0))
+            return sock
+
+        connecting, replay, fresh = reserved(), reserved(), reserved()
+        baseline_packets = pf.packet_count("ng_claude")
+        connecting.settimeout(.4)
+        result = connecting.connect_ex((dst, 443))
+        assert result != 0
+        assert pf.packet_count("ng_claude") > baseline_packets
+        assert svc.sessions.cut(snap), svc.sessions.cut_stage
+        queues = pr.handoff_tcp(snap)
+        assert isinstance(queues, list)
+        old = [address, connecting.getsockname()[1], dst, 443]
+        if old not in queues:
+            # Some kernels return a synchronous final refusal. Only a
+            # terminal socket error or a confirmed TCP close is equivalent.
+            import errno
+            assert result in (errno.ECONNRESET, errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH) or (
+                connecting.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in (errno.ECONNRESET, errno.ECONNREFUSED))
+        print("TUN pending open in exact deny set:", old in queues, flush=True)
+        queues.append([address, replay.getsockname()[1], dst, 443])
+        normal = pfrules.render(cfg, 0, runner.pw_gid, dns_block=True)
+        pf.load(pfrules.with_retired(normal, queues))
+        pf.drop_claude_table()
+        pfrules.verify_retired(pf.anchor_rules(), queues)
+        label = "ng_retired_%d" % (len(queues) - 1)
+        count = pf.packet_count(label)
+        replay.settimeout(.7)
+        assert replay.connect_ex((dst, 443)) != 0 and pf.packet_count(label) > count
+        assert server.opens == server.requests == 3
+        assert sealed._trace(fresh, dst, context()) == expected
+        time.sleep(1.2)
+        assert server.opens == server.requests == 4 and server.errors == 0
+        print("PASS real TUN handoff kept old tuples closed and accepted a new TLS socket on the same endpoint")
     desktop.wait(lambda: not pr.tun_interface() and not pr.find_core(), 10, "guest TUN did not stop")
     assert not pf.anchor_rules().strip() and baseline() == before
     print("PASS real TUN guest cleanup, no account, routes and PF baseline restored")
