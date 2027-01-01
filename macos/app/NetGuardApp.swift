@@ -3607,28 +3607,51 @@ func relativeDay(_ ts: Double) -> String {
 /// How often Claude was stopped on each of the last seven days. A day outside the log stays empty.
 struct WeekStrip: View {
     let week: [(day: Date, count: Int?)]
+    private var top: Int { max(1, week.compactMap { $0.count }.max() ?? 1) }
+
     var body: some View {
-        let top = max(1, week.compactMap(\.count).max() ?? 1)
         HStack(alignment: .bottom, spacing: 6) {
-            ForEach(week, id: \.day) { item in
-                let today = Calendar.current.isDateInToday(item.day)
-                VStack(spacing: 4) {
-                    Spacer(minLength: 0)
-                    Text(item.count.map { $0 > 0 ? "\($0)" : "" } ?? "").font(.system(size: 10, weight: .semibold)).monospacedDigit()
-                        .foregroundStyle(today ? processAccent : quietText)
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(item.count == nil ? hairline : (item.count == 0 ? Tone.ok.color.opacity(0.35) : processAccent.opacity(today ? 1 : 0.5)))
-                        .frame(height: item.count == nil || item.count == 0 ? 3 : 5 + 29 * CGFloat(item.count!) / CGFloat(top))
-                    Text(weekday(item.day)).font(.system(size: 10, weight: today ? .semibold : .regular))
-                        .foregroundStyle(today ? Color.primary : quietText)
-                }
-                .frame(maxWidth: .infinity)
-                .help(dayTitle(item.day) + "：" + (item.count.map { $0 == 0 ? "没有拦过 Claude" : "拦住 \($0) 次" } ?? "没有这天的记录"))
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(dayTitle(item.day) + "，" + (item.count.map { "拦住 \($0) 次" } ?? "没有记录"))
-            }
+            ForEach(week, id: \.day) { item in column(item.day, item.count) }
         }
     }
+
+    // Small typed steps: the older compiler on the build server gives up on one large expression.
+    private func column(_ day: Date, _ count: Int?) -> some View {
+        let today: Bool = Calendar.current.isDateInToday(day)
+        let number: String = (count ?? 0) > 0 ? String(count ?? 0) : ""
+        let title: String = dayTitle(day)
+        return VStack(spacing: 4) {
+            Spacer(minLength: 0)
+            Text(number).font(.system(size: 10, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(today ? processAccent : quietText)
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(tint(count, today: today))
+                .frame(height: height(count))
+            Text(weekday(day)).font(.system(size: 10, weight: today ? .semibold : .regular))
+                .foregroundStyle(today ? Color.primary : quietText)
+        }
+        .frame(maxWidth: .infinity)
+        .help(title + "：" + told(count))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title + "，" + told(count))
+    }
+
+    private func height(_ count: Int?) -> CGFloat {
+        guard let count, count > 0 else { return 3 }
+        return 5 + 29 * CGFloat(count) / CGFloat(top)
+    }
+
+    private func tint(_ count: Int?, today: Bool) -> Color {
+        guard let count else { return hairline }
+        if count == 0 { return Tone.ok.color.opacity(0.35) }
+        return processAccent.opacity(today ? 1 : 0.5)
+    }
+
+    private func told(_ count: Int?) -> String {
+        guard let count else { return "没有这天的记录" }
+        return count == 0 ? "没有拦过 Claude" : "拦住 \(count) 次"
+    }
+
     private func weekday(_ day: Date) -> String {
         ["日", "一", "二", "三", "四", "五", "六"][Calendar.current.component(.weekday, from: day) - 1]
     }
