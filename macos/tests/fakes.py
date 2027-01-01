@@ -239,6 +239,11 @@ class FakeProbes:
         from netguard.quick import Sample
         return Sample(ip=self.claude_egress(url, max_time=2) or "", reason="超时")
 
+    def peer_trace(self, url, tun, deadline, stop):
+        from netguard.quick import Sample
+        ip = getattr(self, "peer_ip", None)
+        return Sample(ip=ip) if ip else Sample(reason="超时", timed_out=True)
+
     def find_core(self):
         return [dict(c) for c in self.cores]
 

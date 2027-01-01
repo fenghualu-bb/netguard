@@ -258,12 +258,141 @@ struct StatusTests {
         }
     }
 
+    /// Every record must say what happened and why, in words that match what the log really holds.
+    private static func checkRecordStories() {
+        func event(_ type: String, _ ts: Double, _ summary: String = "", _ reasons: [(String, String)] = [],
+                   killed: Int? = nil) -> NGEvent {
+            var line: [String: Any] = ["ts": ts, "type": type, "summary": summary, "reasons": reasons.map { ["code": $0.0, "text": $0.1] }]
+            if let killed { line["detail"] = ["killed": killed, "isolated": true] }
+            return try! JSONDecoder().decode(NGEvent.self, from: JSONSerialization.data(withJSONObject: line))
+        }
+        func kind(_ code: String, _ text: String) -> PlainCause.Kind { PlainCause(code: code, text: text).kind }
+        // A missing answer is never told as a changed IP.
+        precondition(kind("egress_claude", "未取得 claude.ai 出口") != .wrongExit)
+        precondition(kind("unverified", "claude.ai 出口请求超时") == .timeout)
+        precondition(kind("unverified", "TLS 连接中断") == .broken)
+        precondition(kind("unverified", "出口复核期间收到路由通知，需重新验证路径") == .pathChanged)
+        precondition(kind("unverified", "出口复核期间线路确有变化，保持隔离") == .pathChanged)
+        precondition(kind("unverified", "出口复核期间反复收到网络变动通知，未能完成核验") == .unsettled)
+        precondition(kind("unverified", "claude.ai 持续没有回应，上次核验即将过期") == .timeout)
+        for (code, text) in [("egress_claude", "第二检测点发现出口不在白名单"), ("exit_changed", "第二检测点发现出口与登记地址不一致")] {
+            let cause = PlainCause(code: code, text: text)
+            precondition(cause.kind == .wrongExit && cause.why.contains("另一个官方地址") && !cause.why.hasPrefix("claude.ai 看到"))
+        }
+        let wrong = PlainCause(code: "egress_claude", text: "claude.ai 出口 198.51.100.7 不在白名单")
+        precondition(wrong.kind == .wrongExit && wrong.address == "198.51.100.7" && wrong.why.contains("198.51.100.7"))
+        precondition(PlainCause.ranked([NGReason(code: "unverified", text: "超时"),
+                                        NGReason(code: "egress_claude", text: "claude.ai 出口 198.51.100.7 不在白名单")]).first?.kind == .wrongExit)
+        for code in ["egress_claude", "exit_changed", "egress", "killswitch", "pf_bypass", "anthropic_moved", "proxy_down", "core", "tun",
+                     "mode", "guard_daemon", "guard_helper", "guard_egress", "guard_off", "guard_mode", "claude_path", "unverified",
+                     "user", "error", "something_new", ""] {
+            let cause = PlainCause(code: code, text: "")
+            precondition(!cause.short.isEmpty && !cause.why.isEmpty && !cause.advice.isEmpty, code)
+        }
+
+        // One protection is one record, however many lines it left in the log.
+        let base = 1_700_000_000.0
+        let day = [event("release", base + 28, "检查全部通过，已解除自动防护锁定"),
+                   event("kill", base + 4, "已结束", killed: 2),
+                   event("trigger", base, "已触发保护", [("unverified", "TLS 连接中断")], killed: 3)]
+        let merged = RecordStory.build(day)
+        precondition(merged.count == 1 && merged[0].kind == .blocked && merged[0].raw.count == 3)
+        precondition(merged[0].stopped == 5 && merged[0].title.contains("关掉") && merged[0].outcome?.contains("28 秒") == true)
+        precondition(merged[0].brief?.contains("。") == false && !merged[0].sawOtherExit)
+        let selfLifted = RecordStory.build([event("release", base + 40, "没有回应的情况已恢复，登记出口持续匹配，完整核验通过，自动解锁")] + day.dropFirst())
+        precondition(selfLifted[0].outcome?.contains("自动解锁") == true && merged[0].outcome?.contains("自动") == false)
+        // The 24-hour line: cut to the window, and never an invented end.
+        let line = RecordDigest(merged, oldest: base - 90_000)
+        let marks = line.day(now: base + 3_600, live: false)
+        precondition(marks.count == 1 && marks[0].from == base && marks[0].to == base + 28)
+        precondition(line.daySentence(marks, now: base + 3_600) == "拦住 1 次，共 28 秒")
+        let cut = line.day(now: base + 86_410, live: false)
+        precondition(cut.count == 1 && cut[0].from == base + 10 && cut[0].to == base + 28)
+        precondition(line.day(now: base + 86_400 + 29, live: false).isEmpty && line.daySentence([], now: base) == "没有拦过 Claude")
+        // With no process running, the record does not claim that Claude was closed.
+        let idle = RecordStory.build([event("trigger", base, "已触发保护", [("unverified", "超时")], killed: 0)])
+        precondition(idle.count == 1 && idle[0].stopped == 0 && !idle[0].title.contains("关掉") && idle[0].outcome == nil)
+        let unfinished = RecordDigest(idle, oldest: base - 60)
+        precondition(unfinished.day(now: base + 50, live: true).first?.to == base + 50)
+        let untold = unfinished.day(now: base + 50, live: false)
+        precondition(untold.count == 1 && untold[0].to == nil && unfinished.daySentence(untold, now: base + 50).contains("没记下何时解除"))
+        // A later trigger is a story of its own.
+        precondition(RecordStory.build([event("trigger", base + 5_000, "", [("unverified", "超时")]),
+                                        event("trigger", base, "", [("unverified", "超时")])]).count == 2)
+        let exits = RecordStory.build([event("trigger", base, "", [("killswitch", "规则缺失"),
+                                                                   ("egress_claude", "claude.ai 出口 198.51.100.7 不在白名单")])])
+        precondition(exits[0].sawOtherExit && exits[0].matches("198.51.100.7"))
+        // Short hiccups of one day are counted together and never look like a stop.
+        let waves = RecordStory.build([event("recovered", base + 60, "出口快检超时，原出口和防护复核通过，未触发隔离"),
+                                       event("recovered", base, "出口快检连接中断，原出口和防护复核通过，未触发隔离")])
+        precondition(waves.count == 1 && waves[0].kind == .blip && waves[0].count == 2)
+        // No type may end up without a title or a reason, known or not.
+        let types = Array(eventNames.keys) + ["future_type", ""]
+        for type in types {
+            let stories = RecordStory.build([event(type, base)])
+            precondition(!stories.isEmpty && stories.allSatisfy { !$0.title.isEmpty && !$0.why.isEmpty }, type)
+        }
+        let all = RecordStory.build(types.enumerated().map { event($0.element, base + Double($0.offset) * 4_000) }.reversed())
+        precondition(Set(all.map(\.id)).count == all.count)
+        precondition(RecordStory.build([]).isEmpty)
+        // The sentence starts where the log starts, so its total equals the list and the filter.
+        let now = base + 2.4 * 86_400
+        let told = RecordDigest(exits + idle, oldest: base)
+        precondition(told.sentence(now: now).contains(relativeDay(base) + "以来拦住 Claude \(told.blocked.count) 次"))
+        let asked = RecordStory.build([event("isolate", base + 90)])
+        let listed = exits + idle + asked
+        precondition(RecordDigest(listed, oldest: base).blocked.count == RecordsView.counts(listed)["blocked"])
+        precondition(RecordDigest([], oldest: base).sentence(now: now).contains("没有拦过 Claude"))
+        precondition(told.sentence(now: base + 3_600).contains("拦住 Claude 2 次") && told.sentence(now: base + 3_600).contains("1 次查到了白名单以外"))
+        precondition(RecordDigest(idle, oldest: base - 86_400).sentence(now: base + 60).contains("没有查到过白名单以外"))
+    }
+
+    /// The stations answer exactly when the light reaches them.
+    private static func checkRouteLight() {
+        for share in stride(from: 0.0, through: 1.0, by: 0.05) {
+            precondition(abs(RouteLight.Surface.way(RouteLight.Surface.time(share)) - share) < 1e-9)
+        }
+        precondition(RouteLight.Surface.way(0) == 0 && RouteLight.Surface.way(1) == 1)
+    }
+
+    @MainActor private static func checkNavMenu() {
+        let menu = NavMenu()
+        func wait(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+        // Crossing the bar quickly opens nothing. Resting does.
+        menu.enter(.records); menu.leave(.records); wait(NavMenu.grace + 0.1)
+        precondition(menu.open == nil)
+        menu.enter(.records); wait(NavMenu.settle + 0.08)
+        precondition(menu.open == .records)
+        // The way from the item into the menu crosses a gap without closing it.
+        menu.leave(.records); wait(NavMenu.grace / 3); menu.hold(); wait(NavMenu.grace + 0.1)
+        precondition(menu.open == .records)
+        menu.enter(.whitelist); wait(NavMenu.switching + 0.08)
+        precondition(menu.open == .whitelist)
+        // The dashboard has no menu of its own.
+        menu.enter(.overview); wait(NavMenu.grace + 0.1)
+        precondition(menu.open == nil && !WorkbenchPage.overview.hasMenu)
+        // After a click the menu stays away until the pointer has left the item.
+        menu.choose(.records); menu.enter(.records); wait(NavMenu.settle + 0.08)
+        precondition(menu.open == nil)
+        menu.leave(.records); menu.enter(.records); wait(NavMenu.settle + 0.08)
+        precondition(menu.open == .records)
+        menu.close(); menu.toggle(.maintenance)
+        precondition(menu.open == .maintenance)
+        menu.toggle(.maintenance)
+        precondition(menu.open == nil && !menu.parked)   // still on its way out
+        wait(0.5)
+        precondition(menu.parked)
+    }
+
     @MainActor static func main() throws {
         if CommandLine.arguments.contains("--interchange") { return try checkInterchange() }
         if CommandLine.arguments.contains("--guest-panels") { AppDelegate.testGuestPanels() }
         checkHostNotices()
         checkAdminInvocations()
         checkProcessSamples()
+        checkRecordStories()
+        checkRouteLight()
+        checkNavMenu()
         precondition(clockWarning(at: 197_164_800)?.contains("日期与时间") == true)
         precondition(clockWarning(at: 1_577_836_800) == nil)
         precondition(clockWarning(at: 1_800_000_000) == nil)
@@ -545,6 +674,25 @@ struct StatusTests {
         precondition(checks[1].stageDetail == "单次请求 · 路由与解析 23 ms · TCP 连接 0 ms · TLS 握手 2143 ms · 等待首字节 64 ms")
         precondition(checks[2].stageDetail == "单次请求 · 路由与解析 9 ms · TCP 连接 15 ms")
         precondition(checks[2].descriptionText.contains("两次超时") && checks[2].descriptionText.contains("15 ms"))
+        // The daemon's own unlock is announced only while every condition for it holds.
+        func waiting(_ clean: Int, _ need: Int, _ more: [String: Any] = [:]) -> [String: Any] {
+            exitLock.merging(["auto_unlock": ["clean": clean, "need": need]]) { _, v in v }.merging(more) { _, v in v }
+        }
+        precondition(model.autoUnlock == nil && model.stageTone == .warn && model.stageTitle == "已拦住 Claude")
+        try expect(.bad, waiting(0, 5), guardChanges: timeout)
+        precondition(model.autoUnlock == NGAutoUnlock(clean: 0, need: 5) && model.resolution.contains("不用你动手") && model.resolution.contains("5 秒"))
+        try expect(.bad, waiting(38, 60), guardChanges: timeout)
+        precondition(model.resolution.contains("22 秒") && model.resolution.contains("自动解锁"))
+        for (fields, extra) in [(waiting(61, 60), [:]), (waiting(0, 0), [:]), (waiting(0, 5, ["claude_block": false]), [:]),
+                                (waiting(0, 5), ["manual_required": true]), (waiting(0, 5), ["reason_codes": ["egress_claude"]])]
+            as [([String: Any], [String: Any])] {
+            try expect(.bad, fields, guardChanges: timeout.merging(extra) { _, v in v })
+            precondition(model.autoUnlock == nil && !model.resolution.contains("不用你动手"))
+        }
+        try expect(.bad, isolated, guardChanges: timeout)
+        let second = try JSONDecoder().decode(NGQuick.self, from: JSONSerialization.data(withJSONObject:
+            history[0].merging(["outcome": "reverified", "peer": "matched"]) { _, v in v }))
+        precondition(second.plainLabel.contains("第二检测点") && checks[1].plainLabel == "卡了一下，出口正确")
         let third = history[2].merging(["attempts": 3, "timeouts": 3]) { _, new in new }
         let reviewHistory = ["reverified", "reviewing"].map { outcome in
             third.merging(["outcome": outcome]) { _, new in new }

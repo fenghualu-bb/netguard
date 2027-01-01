@@ -264,7 +264,9 @@ def main():
                     return interruptions[len(seen) - 1]
                 return quick.Sample(ip=target)
 
-            with patch.object(pr, "quick_trace", side_effect=retry):
+            # The second check point stays silent, so only claude.ai's own answers count here.
+            with patch.object(pr, "quick_trace", side_effect=retry), \
+                    patch.object(pr, "peer_trace", return_value=timeout):
                 svc.tick()
             assert len(seen) == len(interruptions) + 1, name
             for (snap, guard, grant), status, rules in seen:

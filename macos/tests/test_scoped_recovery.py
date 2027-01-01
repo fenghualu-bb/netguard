@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fakes import make_service
-from netguard import cli, config, paths, policy, quick, service, state, strict
+from netguard import cli, config, paths, policy, quick, recheck, service, state, strict
 from test_quick_budget import Schedule
 
 
@@ -142,6 +142,9 @@ class ScopedRecovery(unittest.TestCase):
             require_global_mode=True, require_claudeguard=False)
         override = patch.object(paths, "ROOT", str(Path(paths.STATE).parent))
         update = patch.object(service.Service, "update_summary", return_value=None)
+        pause = patch.object(recheck, "EMPTY_PAUSE", 0)  # real seconds, covered on its own
+        pause.start()
+        self.addCleanup(pause.stop)
         target = patch.object(strict, "target", return_value=A)
         self.target = target.start()
         override.start()

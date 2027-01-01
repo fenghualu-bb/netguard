@@ -190,6 +190,27 @@ class SessionReview(unittest.TestCase):
         listener.wait.return_value = False
         self.s._route_events = listener
         self.review(change=lambda: setattr(listener.wait, "return_value", True))
+        # The path is proved unchanged, but the answer given meanwhile is void.
+        state, guard, grant = snapshots.read_with_grant()
+        self.assertFalse(grant or state["claude_block"])
+        self.assertEqual(guard["last_verified"], self.before["verified"])
+        # Further notices never buy more than the one review's time.
+        for _ in range(8):
+            self.clock.advance(1)
+            self.s.tick()
+            if snapshots.read_with_grant()[0]["claude_block"]:
+                break
+        self.assert_locked()
+
+    def test_changed_path_behind_a_route_notification_locks_at_once(self):
+        listener = mock.Mock()
+        listener.wait.return_value = False
+        self.s._route_events = listener
+
+        def change():
+            self.p.tun_id = "replaced"
+            listener.wait.return_value = True
+        self.review(change=change)
         self.assert_locked()
 
     def test_firewall_damage_during_request(self):

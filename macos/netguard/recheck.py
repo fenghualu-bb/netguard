@@ -84,6 +84,76 @@ class TimeoutRecovery:
 # to it. A review is only for a lost response on an otherwise intact path.
 REVIEW_SECONDS = 8
 SECOND_TRACE_AFTER = 2
+EMPTY_PAUSE = 1.2  # spread the three empty-reply attempts over the same cap
+
+# Anthropic's own API host. A node may route by domain, so a generic trace page
+# would say less about Claude's traffic. It can veto at once. Its agreement only
+# lets the sampler keep asking claude.ai until the ORIGINAL proof expires: it
+# never renews a grant, starts a client or unlocks anything.
+PEER_URL = "https://api.anthropic.com/cdn-cgi/trace"
+
+# Automatic unlock after a lock whose only cause was silence.
+QUIET_HOLD = 5            # first short silence: two clean full checks this far apart
+QUIET_HOLD_LONG = 60      # anything less clear-cut needs a stable minute
+QUIET_SHORT = 90          # a longer lock is no longer a short silence
+QUIET_REPEAT = 15 * 60    # locks this close together are not a one-off
+
+
+@dataclass
+class QuietRecovery:
+    """Eligibility of ONE lock for an automatic, fully checked unlock.
+
+    It is created only where the sampler has classified the failure as pure
+    silence on an unchanged path. It lives in this process only: a restart, an
+    admin command, a config edit, a wrong address or a moved path ends it, and
+    the lock then waits for the user. It is never evidence by itself. Every
+    unlock still goes through the same gate as a manual one.
+    """
+    trigger: int
+    exit_ip: str
+    path: tuple  # core identity, tunnel and binding at the moment of the lock
+    stamp: tuple
+    version: tuple
+    started: float
+    timer: float
+    slow: bool = False
+    first: tuple = None
+
+    def unsettle(self):
+        """A route notice while locked: count again, and for a full minute."""
+        self.first, self.slow = None, True
+
+    def eligible(self, state, guard, stamp):
+        return bool(state["killswitch"] and state["claude_block"] and not state["pending"]
+                    and guard["enabled"] and guard["lockdown"] and guard["triggers"] == self.trigger
+                    and not guard["manual_required"] and not guard.get("session_risk")
+                    and not guard["check_error"] and guard["reason_codes"] == ["unverified"]
+                    and stamp == self.stamp)
+
+    def moved(self, obs):
+        """The isolation follows a replaced core or tunnel. This permission does not."""
+        return (obs.get("identity"), obs.get("tun"), obs.get("tun_binding")) != self.path
+
+    def ready(self, obs, now):
+        """Clean full checks only, measured on both clocks. One miss starts over."""
+        timer = util.elapsed()
+        if (obs.get("claude_egress") != self.exit_ip or not obs.get("egress")
+                or obs.get("path_changed") or not policy.verified(obs, now)):
+            self.first = None
+            return False
+        if self.first is None or now < self.first[0] or timer < self.first[1]:
+            self.first = (now, timer)
+            return False
+        if not 0 <= now - self.started <= QUIET_SHORT or not 0 <= timer - self.timer <= QUIET_SHORT:
+            self.slow = True
+        hold = QUIET_HOLD_LONG if self.slow else QUIET_HOLD
+        return min(now - self.first[0], timer - self.first[1]) >= hold
+
+    def progress(self, now):
+        """For the status file only: seconds of clean checks so far, and how many it takes."""
+        need = QUIET_HOLD_LONG if self.slow else QUIET_HOLD
+        clean = min(now - self.first[0], util.elapsed() - self.first[1]) if self.first else 0
+        return {"clean": int(min(max(0, clean), need)), "need": need}
 
 
 class SessionReview:
@@ -104,6 +174,8 @@ class SessionReview:
         self.deadline = candidate.timer + (self.until - candidate.started)
         self.sample = None
         self.interrupted = False
+        self.peer = None      # second point: its address, "" = no answer, None = still asking
+        self.noticed = False  # a route notice arrived, and the path was proved unchanged
 
     def remaining(self):
         now = self.clock()
@@ -158,9 +230,20 @@ class SessionReview:
                 ip = None
             results.put(("ordinary", ip, None))
 
+        def second():
+            # Also starts after this inspection, on the same tunnel. Its errors
+            # say nothing about Claude's exit. They count as "no answer".
+            try:
+                sample = self.probes.peer_trace(PEER_URL, obs["tun"], local_deadline, quick.Round())
+            except Exception:
+                sample = None
+            results.put(("peer", sample, util.elapsed()))
+
         ip = None
         answers = []
+        silent = None  # claude.ai is done and did not answer: wait for the second point only
         launch(True)
+        threading.Thread(target=second, name="netguard-peer", daemon=True).start()
         threading.Thread(target=ordinary, name="netguard-ordinary", daemon=True).start()
         try:
             while self.remaining() > .15:
@@ -170,11 +253,22 @@ class SessionReview:
                     if not self.valid():
                         self.interrupted = True
                         break
-                    if len(rounds) == 1 and results.empty() and second_at <= util.elapsed() < deadline - 1:
+                    if silent is None and len(rounds) == 1 and results.empty() and second_at <= util.elapsed() < deadline - 1:
                         launch(False)
                     continue
                 if kind == "ordinary":
                     ip = result
+                    continue
+                if kind == "peer":
+                    address = result.ip if result else ""
+                    if address and address != self.candidate.exit_ip:
+                        # A conflicting address is decisive even when late.
+                        self.peer, self.sample = address, result
+                        break
+                    self.peer = address if completed < deadline else ""
+                    if silent is not None:
+                        self.sample = silent
+                        break
                     continue
                 # Only the original, enrolled path can treat a verified 200
                 # with no body as a transport interruption here. A partial
@@ -200,6 +294,9 @@ class SessionReview:
                 match = next((a for a in answers if a.ip), None)
                 failure = next((a for a in answers if not a.timed_out), answers[0])
                 if match or failure.timed_out or len(rounds) >= (3 if self.retry_empty else 2):
+                    if not match and self.peer is None:
+                        silent = failure
+                        continue
                     self.sample = match or failure
                     break
                 # One final fresh transport after two empty attempts. All
@@ -208,9 +305,25 @@ class SessionReview:
                     self.interrupted = True
                     break
                 if self.remaining() <= reserve + 1:
+                    if self.peer is None:
+                        silent = failure
+                        continue
                     self.sample = failure
                     break
+                # Connections cut within milliseconds would otherwise spend all
+                # three attempts at once. Same cap, same attempts, spread out.
+                resume = util.elapsed() + min(EMPTY_PAUSE, max(0, self.remaining() - reserve - 2.6))
+                while util.elapsed() < resume and self.valid():
+                    time.sleep(.1)
+                if not self.valid():
+                    self.interrupted = True
+                    break
                 launch(len(rounds) == 2)
+            else:
+                # The cap passed with a request still open. Nothing received so
+                # far contradicts the exit: that is silence, not a changed path.
+                self.sample = (silent or next((a for a in answers if not a.timed_out), None)
+                               or quick.Sample(reason="超时", timed_out=True))
         finally:
             for stop in rounds:
                 stop.set()

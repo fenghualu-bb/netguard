@@ -691,6 +691,10 @@ class Probes:
             return quick.Sample(stages=stages, reason="目标路由变化", changed=True)
         return quick.Sample(stages=stages, ip=ip)
 
+    def peer_trace(self, url, tun, deadline, stop):
+        """The second check point: same binding, certificate and route rules."""
+        return self.quick_trace(url, tun, deadline, stop)
+
     def claude_egress(self, url, isolated=False, max_time=8):
         """Check the same HTTPS endpoint without lifting Claude's isolation first.
 

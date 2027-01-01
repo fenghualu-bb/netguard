@@ -48,6 +48,19 @@ def expired_candidate(svc, state, guard, obs, findings):
                                    svc._isolation_failures, held=True)
 
 
+def expired_silence(svc, state, guard, obs, findings):
+    """The proof ran out while claude.ai gave no answer on an unchanged path."""
+    origin = svc._silent_origin
+    return bool(origin and exit_mode(svc, state) and supported(svc, state)
+                and not obs.get("claude_egress") and obs.get("proxy_up") and not obs.get("mode_unknown")
+                and not obs.get("path_changed") and not obs.get("foreign_permits") and not svc._path_changed
+                and obs.get("claude_peer") != "differs"
+                and [f["key"] for f in findings] == ["unverified"] and not guard["check_error"]
+                and policy.EXIT_TTL <= svc.clock() - guard["last_verified"] < 2 * policy.EXIT_TTL
+                and origin == (direct.path_key(obs), guard["last_verified"], svc._cfg_stamp, guard["triggers"])
+                and svc._config_stamp() == svc._cfg_stamp)
+
+
 class Sessions:
     def __init__(self, svc):
         self.svc = svc
@@ -195,6 +208,12 @@ class Sessions:
             if integ and integ.get("complete") and integ.get("token_live") and self.cut(state):
                 return True
             self.svc._timeout_recovery = None
+            if (self.svc._quiet and integ and integ.get("complete") and integ.get("token_live")
+                    and self.cut_stage in ("连接表读取", "连接表复读")):
+                # The table could not be read this once. The rules are intact and
+                # nothing is unlocked on it: start counting again, do not give up.
+                self.svc._quiet.first = None
+                return False
             if not guard["manual_required"]:
                 guard.update(manual_required=True, last_verified=0)
                 recovery.note(guard, "release_refused", "旧连接或隔离状态无法核对，继续阻断并要求重新核验")

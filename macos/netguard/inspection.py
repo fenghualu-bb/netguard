@@ -7,7 +7,10 @@ import os
 import stat
 import time
 
-from . import config, events, pfrules, policy, quick
+from . import config, events, pfrules, policy, quick, recheck
+
+PEER_AFTER = 3     # claude.ai normally answers a full check in about two seconds
+PEER_SECONDS = 4
 
 
 def enrolled_exit(cfg, state):
@@ -116,8 +119,64 @@ class Inspector:
         if veto is not None:
             veto(reason, obs)
 
-    def _overlap(self, state, obs, findings, veto):
-        """Only the informational request runs off the sampler thread. Join before deciding."""
+    def _second_point(self, tun, limit):
+        """Ask the second check point only if claude.ai is slow or fails.
+
+        Same rule as in a review: a conflicting address is a veto, agreement is
+        information. It never fills in for claude.ai or extends its last proof.
+        """
+        import queue
+        import threading
+        peer = copy.copy(self.probes)
+        peer.why = {}
+        settled, stop, box = threading.Event(), quick.Round(), queue.Queue()
+        end = time.monotonic() + limit
+
+        def ask():
+            settled.wait(PEER_AFTER)
+            sample = None
+            deadline = min(end, time.monotonic() + PEER_SECONDS)
+            if not stop.is_set() and deadline - time.monotonic() > .5:
+                try:
+                    sample = peer.peer_trace(recheck.PEER_URL, tun, deadline, stop)
+                except Exception:
+                    sample = None
+            box.put(sample.ip if sample else "")
+
+        threading.Thread(target=ask, name="netguard-peer", daemon=True).start()
+
+        def answer(answered):
+            if answered:
+                stop.set()
+            settled.set()
+            if answered:
+                return None
+            try:
+                return box.get(timeout=max(.05, min(PEER_SECONDS, end - time.monotonic()) + .6))
+            except queue.Empty:
+                return ""
+        return answer
+
+    def _record_second(self, state, obs, findings, address, veto):
+        pinned = enrolled_exit(self.cfg, state)
+        obs["claude_peer"] = ("silent" if not address else
+                              "matched" if address == pinned else "differs")
+        if not address or address == pinned:
+            return
+        if not config.ip_in_whitelist(address, self.cfg["whitelist"]):
+            reason = events.finding("egress_claude", "第二检测点发现出口不在白名单")
+        else:
+            reason = events.finding("exit_changed", "第二检测点发现出口与登记地址不一致")
+        findings.append(reason)
+        if veto is not None:
+            veto(reason, obs)
+
+    def _overlap(self, state, obs, findings, veto, limit=None):
+        """Only informational requests run off the sampler thread. Join before deciding.
+
+        limit: seconds left on the last proof. A full check that outlives it would
+        leave the network open after the watchdog has already ended the clients.
+        """
         tun, binding = obs["tun"], obs["tun_binding"]
         url = self.cfg["check_url"]
         # The sampler owns Claude diagnostics, including evidence of an empty timeout.
@@ -138,11 +197,21 @@ class Inspector:
             job = pool.submit(ordinary)
             current = same_tunnel(self.probes)
             if current:
-                ip = self.probes.claude_egress(self.cfg["claude_check_url"], isolated=False)
+                second = self._second_point(tun, limit or 8) if enrolled_exit(self.cfg, state) else None
+                bound = {} if limit is None else {"max_time": limit}
+                try:
+                    ip = self.probes.claude_egress(self.cfg["claude_check_url"], isolated=False, **bound)
+                except BaseException:
+                    if second:
+                        second(True)
+                    raise
                 why = self.probes.why.get("claude") if not ip else None
                 # Persist a wrong Claude address before any other I/O, even if
                 # the informational request is slow or raises an exception.
                 self._record_claude(state, obs, findings, ip, why, False, veto)
+                address = second(bool(ip)) if second else None
+                if address is not None:
+                    self._record_second(state, obs, findings, address, veto)
                 current = same_tunnel(self.probes)
             ordinary_ip, reason, ordinary_current = job.result()
         if not current or not ordinary_current:
@@ -154,7 +223,7 @@ class Inspector:
                    egress_ok=config.ip_in_whitelist(ordinary_ip, self.cfg["whitelist"]))
 
     def observe(self, state, integ=None, require=False, *, review=None, continuity=False, strict_pair=None,
-                on_mismatch=None):
+                on_mismatch=None, limit=None):
         f = []
         obs = {"checked_at": int(self.clock())}
         cfg = self.cfg
@@ -191,7 +260,7 @@ class Inspector:
             f.append(events.finding("proxy_down", "代理已断开（直连模式）：其他程序可用真实 IP 上网，Claude 保持隔离"))
         elif (on_mismatch is not None and not continuity and not f and proxy_up and obs["tun_binding"]
               and self._can_overlap(state, integ, initial_cores, initial_profile)):
-            self._overlap(state, obs, f, on_mismatch)
+            self._overlap(state, obs, f, on_mismatch, limit)
         else:
             if strict_pair is not None:
                 if review or continuity or state["claude_block"] or not require or not proxy_up:
