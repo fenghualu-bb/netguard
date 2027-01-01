@@ -18,18 +18,14 @@ permissions:
 jobs:
   offline:
     name: Offline tests (system Python 3.9)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: >-
-          ${{ github.ref == 'refs/heads/codex/exit-20261231' &&
-              fromJSON('["macos-15","macos-15-intel"]') ||
-              (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
-               github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
-               (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
-                github.ref != 'refs/heads/codex/single-egress-hold-20261226')) &&
-               fromJSON('["macos-15-intel"]') || fromJSON('["macos-15"]') }}
-    runs-on: ${{ matrix.os }}
+    # The updater checks these job names literally. Keep the delivery jobs
+    # outside a matrix so Actions cannot append a runner suffix.
+    runs-on: >-
+      ${{ (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
+           github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
+           (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
+            github.ref != 'refs/heads/codex/single-egress-hold-20261226')) &&
+           'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
@@ -42,6 +38,9 @@ jobs:
           ref: 61b61e11a4e05d86a75213abecceb13d80e8acbf
           path: .upstream-compat
           persist-credentials: false
+      - name: Check published versions, build and local badges
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+        run: /usr/bin/python3 -IB docs/check_versions.py
       - name: Python unit tests with /usr/bin/python3
         env:
           CG_SRC: ${{ github.workspace }}/.upstream-compat
@@ -110,10 +109,10 @@ jobs:
       # One arm64 guest runs all four stages against the same checkout.
       # The PF install is last; all preceding tests require a clean system.
       - name: Verify Apple silicon guest architecture
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
+        if: github.ref == 'refs/heads/codex/exit-20261231' || github.ref == 'refs/heads/main'
         run: test "$(uname -m)" = arm64
       - name: Exercise transport failures and an exit mismatch before any daemon is installed
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
+        if: github.ref == 'refs/heads/codex/exit-20261231' || github.ref == 'refs/heads/main'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
@@ -130,12 +129,12 @@ jobs:
           echo 'PASS ordinary HTTPS before and after session tests'
           exit "$result"
       - name: Verify signed CLI and exercise receiver-side decisions against loopback
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
+        if: github.ref == 'refs/heads/codex/exit-20261231' || github.ref == 'refs/heads/main'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash macos/ci/test-cli-peer.sh
       - name: Install, probe, rollback, boot re-apply, recover, uninstall
-        if: github.ref == 'refs/heads/codex/exit-20261231' && matrix.os == 'macos-15'
+        if: github.ref == 'refs/heads/codex/exit-20261231' || github.ref == 'refs/heads/main'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: sudo -E bash macos/ci/integration.sh
@@ -178,17 +177,13 @@ jobs:
 
   cli-peer:
     name: Native Claude Code and process sandbox (no system extension)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: >-
-          ${{ github.ref == 'refs/heads/codex/exit-20261231' &&
-              fromJSON('["macos-15-intel"]') ||
-              (github.ref == 'refs/heads/codex/session-arm-20261228' ||
-               github.ref == 'refs/heads/codex/single-egress-compatible-20261223' ||
-               github.ref == 'refs/heads/codex/single-egress-hold-20261226') &&
-               fromJSON('["macos-15"]') || fromJSON('["macos-15-intel"]') }}
-    runs-on: ${{ matrix.os }}
+    # Exercise Apple Silicon on the independent CLI job without adding a matrix
+    # or putting the PF job behind an additional ARM runner.
+    runs-on: >-
+      ${{ (github.ref == 'refs/heads/codex/session-arm-20261228' ||
+           github.ref == 'refs/heads/codex/single-egress-compatible-20261223' ||
+           github.ref == 'refs/heads/codex/single-egress-hold-20261226') &&
+           'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -250,18 +245,16 @@ jobs:
 
   integration:
     name: Real pf integration (disposable VM)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: >-
-          ${{ github.ref == 'refs/heads/codex/exit-20261231' &&
-              fromJSON('["macos-15-intel"]') ||
-              (github.ref == 'refs/heads/codex/session-reliability-20261228' ||
-               github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
-               (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
-                github.ref != 'refs/heads/codex/single-egress-hold-20261226')) &&
-               fromJSON('["macos-15-intel"]') || fromJSON('["macos-15"]') }}
-    runs-on: ${{ matrix.os }}
+    needs: offline
+    runs-on: >-
+      ${{ (github.ref == 'refs/heads/main' ||
+           github.ref_type == 'tag' ||
+           github.ref == 'refs/heads/codex/exit-20261231' ||
+           github.ref == 'refs/heads/codex/session-reliability-20261228' ||
+           github.ref == 'refs/heads/test/macos-pf-ne-20261217' ||
+           (startsWith(github.ref, 'refs/heads/codex/single-egress-') &&
+            github.ref != 'refs/heads/codex/single-egress-hold-20261226')) &&
+           'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5

@@ -16,13 +16,20 @@ PLATFORMS = {
 }
 
 
-def version(path):
+def literal(path, key):
     tree = ast.parse((ROOT / path).read_text(encoding="utf-8-sig"))
     values = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
-              and any(isinstance(t, ast.Name) and t.id == "VERSION" for t in n.targets)]
-    if len(values) != 1 or not re.fullmatch(r"\d+\.\d+\.\d+[-.a-zA-Z0-9]*", values[0]):
-        raise ValueError("Expected one literal VERSION in " + path)
+              and any(isinstance(t, ast.Name) and t.id == key for t in n.targets)]
+    if len(values) != 1:
+        raise ValueError(f"Expected one literal {key} in {path}")
     return values[0]
+
+
+def version(path):
+    value = literal(path, "VERSION")
+    if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+[-.a-zA-Z0-9]*", value):
+        raise ValueError("Invalid version in " + path)
+    return value
 
 
 def badge(label, value, split, color):
@@ -69,6 +76,17 @@ def check(write_badges):
             info = plistlib.loads((ROOT / "macos/app/Info.plist").read_bytes())
             if info.get("CFBundleShortVersionString") != value.split("-")[0]:
                 errors.append(f"macOS app version must match {value}")
+            build = literal(source, "BUILD")
+            if type(build) is not int or build < 1 or info.get("CFBundleVersion") != str(build):
+                errors.append(f"macOS app build must match BUILD = {build}")
+            for name, build_label in (
+                ("README.md", "构建"), ("README.en.md", "Build"),
+                ("macos/README.md", "构建"), ("CHANGELOG.md", "构建"),
+            ):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                first = re.search(rf"{build_label} (\d+)", text)
+                if not first or first.group(1) != str(build):
+                    errors.append(f"{name} must show macOS build {build} first")
             tags = re.findall(r"^git clone --branch (\S+)", guide.read_text(encoding="utf-8"), re.M)
             if tags != ["v" + value]:
                 errors.append(f"macOS source checkout must use tag v{value}")
